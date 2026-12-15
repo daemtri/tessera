@@ -1,0 +1,6 @@
+# runtime data & local artifacts
+/data/
+/.tmp/
+/.fontvenv/
+/.cache/
+*.log

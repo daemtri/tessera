@@ -1,0 +1,30 @@
+{{template "head" .}}
+
+<section class="notfound">
+  <div class="notfound-bg" aria-hidden="true">
+    <svg viewBox="0 0 800 520" preserveAspectRatio="xMidYMax slice">
+      <g fill="none" stroke="#122C25" stroke-opacity=".1" stroke-width="1.2">
+        <path d="M-20 450C80 360 180 390 270 300s170-160 280-150 160 70 290 20"/>
+        <path d="M-60 500C50 400 160 428 260 335s180-160 290-150 170 70 310 10"/>
+        <path d="M-100 550C20 440 140 468 250 370s190-160 300-150 180 70 320 0"/>
+      </g>
+      <circle cx="600" cy="130" r="86" fill="#E2643C" fill-opacity=".9"/>
+      <circle cx="600" cy="130" r="120" fill="none" stroke="#E2643C" stroke-opacity=".3" stroke-dasharray="3 9"/>
+    </svg>
+  </div>
+  <div class="container notfound-inner">
+    <div class="notfound-code reveal" aria-hidden="true">4<span>0</span>4</div>
+    <p class="eyebrow reveal">PAGE NOT FOUND / 页面未找到</p>
+    <h1 class="page-title reveal" style="--delay:.06s">山重水复，<em>此路未通</em>。</h1>
+    <p class="notfound-lead reveal" style="--delay:.1s">您访问的页面不存在或已被移动。不如回到首页，或者直接告诉我们您想解决的问题。</p>
+    <div class="hero-actions reveal" style="--delay:.14s">
+      <a class="btn btn--primary" href="/">返回首页<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-right"></use></svg></a>
+      <a class="btn btn--ghost" href="/contact">联系馨抚<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
+    </div>
+    <div class="notfound-links reveal" style="--delay:.18s">
+      <a href="/services">服务矩阵</a><span>·</span><a href="/scope">经营范围</a><span>·</span><a href="/about">关于我们</a>
+    </div>
+  </div>
+</section>
+
+{{template "footer" .}}
