@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,7 +28,14 @@ func writeSite(t *testing.T, root, id string, meta SiteRuntimeMeta, files map[st
 	if err := os.WriteFile(filepath.Join(dir, "site.json"), b, 0o644); err != nil {
 		t.Fatalf("write site.json: %v", err)
 	}
-	for rel, content := range files {
+	all := make(map[string]string, len(files)+1)
+	for k, v := range files {
+		all[k] = v
+	}
+	if _, ok := all["index.js"]; !ok {
+		all["index.js"] = `app.static("/", "public");`
+	}
+	for rel, content := range all {
 		full := filepath.Join(dir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", rel, err)
@@ -37,12 +46,19 @@ func writeSite(t *testing.T, root, id string, meta SiteRuntimeMeta, files map[st
 	}
 }
 
-func newTestServer(root string, modify ...func(*ServerConfig)) *SiteServer {
-	cfg := ServerConfig{SitesRoot: root, Version: "test-ver"}
+func newTestServer(t *testing.T, root string, modify ...func(*ServerConfig)) *SiteServer {
+	t.Helper()
+	cfg := ServerConfig{
+		SitesRoot: root,
+		Version:   "test-ver",
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
 	for _, fn := range modify {
 		fn(&cfg)
 	}
-	return NewSiteServer(cfg)
+	srv := NewSiteServer(cfg)
+	t.Cleanup(srv.Stop)
+	return srv
 }
 
 func doRequest(h http.Handler, method, host, target string, headers map[string]string) *httptest.ResponseRecorder {
@@ -54,6 +70,26 @@ func doRequest(h http.Handler, method, host, target string, headers map[string]s
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func doJSONRequest(h http.Handler, method, host, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Host = host
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func decodeServerJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("response is not JSON (code=%d): %v body=%q", rec.Code, err, rec.Body.String())
+	}
+	return out
 }
 
 func TestNormalizeRequestHost(t *testing.T) {
@@ -80,8 +116,7 @@ func TestSiteServerHostRouting(t *testing.T) {
 	writeSite(t, root, "site-b", SiteRuntimeMeta{Hosts: []string{"b.com"}, Default: true}, map[string]string{
 		"public/index.html": "B-home",
 	})
-	srv := newTestServer(root)
-	h := srv.Handler()
+	h := newTestServer(t, root).Handler()
 
 	cases := []struct {
 		host string
@@ -99,17 +134,21 @@ func TestSiteServerHostRouting(t *testing.T) {
 		}
 	}
 
-	// 无默认站点时未知 Host 返回 404。
 	root2 := t.TempDir()
 	writeSite(t, root2, "only-a", SiteRuntimeMeta{Hosts: []string{"a.com"}}, map[string]string{
 		"public/index.html": "A-only",
 	})
-	h2 := newTestServer(root2).Handler()
+	h2 := newTestServer(t, root2).Handler()
 	if rec := doRequest(h2, http.MethodGet, "unknown.example.com", "/", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown host without default = %d, want 404", rec.Code)
 	}
+	if rec := doRequest(h2, http.MethodGet, "unknown.example.com", "/api/x", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown API host without default = %d, want 404", rec.Code)
+	}
+	if body := decodeServerJSON(t, doRequest(h2, http.MethodGet, "unknown.example.com", "/api/x", nil)); body["ok"] != false || body["error"] != "接口不存在" {
+		t.Fatalf("unknown API host body = %#v", body)
+	}
 
-	// 新增站点目录后，未知 Host 触发重扫即可访问，无需重建 server。
 	writeSite(t, root, "site-c", SiteRuntimeMeta{Hosts: []string{"c.com"}}, map[string]string{
 		"public/index.html": "C-home",
 	})
@@ -128,10 +167,13 @@ func TestSiteServerStaticCleanURLsAnd404(t *testing.T) {
 		"public/404.html":            "custom-404",
 		"public/static/img/logo.svg": "<svg/>",
 	})
-	h := newTestServer(root).Handler()
+	h := newTestServer(t, root).Handler()
 
 	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != 200 || rec.Body.String() != "home" {
 		t.Fatalf("/ => %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Header().Get("Cache-Control") != "no-cache" || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("html headers cache=%q content-type=%q", rec.Header().Get("Cache-Control"), rec.Header().Get("Content-Type"))
 	}
 	for _, target := range []string{"/services", "/services/"} {
 		if rec := doRequest(h, http.MethodGet, "a.com", target, nil); rec.Code != 200 || rec.Body.String() != "services-page" {
@@ -152,13 +194,15 @@ func TestSiteServerStaticCleanURLsAnd404(t *testing.T) {
 	if rec := doRequest(h, http.MethodHead, "a.com", "/missing", nil); rec.Code != 404 || rec.Body.Len() != 0 {
 		t.Fatalf("HEAD missing => %d len=%d", rec.Code, rec.Body.Len())
 	}
+	if rec := doRequest(h, http.MethodPost, "a.com", "/", nil); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST static => %d allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
 
-	// 无 404.html 的站点回退到默认 404。
 	root2 := t.TempDir()
 	writeSite(t, root2, "site-b", SiteRuntimeMeta{Hosts: []string{"b.com"}}, map[string]string{
 		"public/index.html": "home-b",
 	})
-	rec = doRequest(newTestServer(root2).Handler(), http.MethodGet, "b.com", "/missing", nil)
+	rec = doRequest(newTestServer(t, root2).Handler(), http.MethodGet, "b.com", "/missing", nil)
 	if rec.Code != 404 || strings.Contains(rec.Body.String(), "home-b") {
 		t.Fatalf("no-404-file => %d %q", rec.Code, rec.Body.String())
 	}
@@ -170,13 +214,14 @@ func TestSiteServerBlocksServerAndTraversal(t *testing.T) {
 		"public/index.html":   "home",
 		"public/404.html":     "not-found",
 		"public/static/a.svg": "<svg/>",
-		"server/contact.js":   "module.exports = { secret: 'server-code' };",
+		"lib/contact.js":      "module.exports = { secret: 'server-code' };",
 	})
-	// 在站点根目录放 site.json 已在 writeSite 中写入。
-	h := newTestServer(root).Handler()
+	h := newTestServer(t, root).Handler()
 	for _, target := range []string{
 		"/server/contact.js",
 		"/site.json",
+		"/index.js",
+		"/lib/contact.js",
 		"/../site.json",
 		"/%2e%2e/site.json",
 		"/..%5Csite.json",
@@ -201,7 +246,7 @@ func TestSiteServerSecurityGzipRedirectHealthz(t *testing.T) {
 		"public/index.html":          "<html><body>" + strings.Repeat("hello ", 100) + "</body></html>",
 		"public/services/index.html": "services",
 	})
-	h := newTestServer(root, func(c *ServerConfig) {
+	h := newTestServer(t, root, func(c *ServerConfig) {
 		c.BaseURL = "https://example.com"
 		c.Version = "9.9.9"
 	}).Handler()
@@ -247,62 +292,112 @@ func TestSiteServerSecurityGzipRedirectHealthz(t *testing.T) {
 	}
 }
 
-func TestSiteServerAPIPlaceholder(t *testing.T) {
+func TestSiteServerAPIRouting(t *testing.T) {
 	root := t.TempDir()
 	writeSite(t, root, "site-a", SiteRuntimeMeta{Hosts: []string{"a.com"}}, map[string]string{
 		"public/index.html": "home",
+		"index.js": `
+app.static("/", "public");
+app.get("/api/hello", function (ctx) { return { method: ctx.method, path: ctx.path, q: ctx.query.q }; });
+app.post("/api/hello", function (ctx) { return ctx.json(201, { got: ctx.body }); });
+app.any("/api/any", function (ctx) { return { any: ctx.method }; });`,
+		"server/healthz.js": `module.exports = {};`,
 	})
-	h := newTestServer(root).Handler()
+	h := newTestServer(t, root, func(c *ServerConfig) { c.Version = "1.2.3" }).Handler()
+
+	rec := doRequest(h, http.MethodGet, "a.com", "/api/hello?q=x", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/hello => %d %q", rec.Code, rec.Body.String())
+	}
+	if got := decodeServerJSON(t, rec); got["method"] != "GET" || got["path"] != "/api/hello" || got["q"] != "x" {
+		t.Fatalf("GET /api/hello body = %#v", got)
+	}
+
+	rec = doJSONRequest(h, http.MethodPost, "a.com", "/api/hello", `{"a":1}`, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/hello => %d %q", rec.Code, rec.Body.String())
+	}
+	if got := decodeServerJSON(t, rec); got["got"].(map[string]any)["a"] != float64(1) {
+		t.Fatalf("POST /api/hello body = %#v", got)
+	}
+
+	rec = doRequest(h, http.MethodPut, "a.com", "/api/hello", nil)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD, POST" {
+		t.Fatalf("PUT /api/hello => %d allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+	if body := decodeServerJSON(t, rec); body["ok"] != false {
+		t.Fatalf("PUT /api/hello body = %#v", body)
+	}
+
+	rec = doRequest(h, http.MethodDelete, "a.com", "/api/any", nil)
+	if rec.Code != http.StatusOK || decodeServerJSON(t, rec)["any"] != "DELETE" {
+		t.Fatalf("DELETE /api/any => %d %q", rec.Code, rec.Body.String())
+	}
+
 	for _, target := range []string{"/api/x", "/api"} {
-		rec := doRequest(h, http.MethodGet, "a.com", target, nil)
+		rec = doRequest(h, http.MethodGet, "a.com", target, nil)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s => %d, want 404", target, rec.Code)
 		}
-		var body map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["ok"] != false {
-			t.Fatalf("%s body = %q, err=%v", target, rec.Body.String(), err)
+		if body := decodeServerJSON(t, rec); body["ok"] != false || body["error"] != "接口不存在" {
+			t.Fatalf("%s body = %#v", target, body)
 		}
 	}
-	rec := doRequest(h, http.MethodGet, "a.com", "/api/healthz", nil)
-	if rec.Code != 200 {
-		t.Fatalf("healthz => %d", rec.Code)
+	rec = doRequest(h, http.MethodGet, "a.com", "/api/healthz", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"version":"1.2.3"`) {
+		t.Fatalf("healthz => %d %q", rec.Code, rec.Body.String())
 	}
 }
 
-func TestResolveStaticFile(t *testing.T) {
-	public := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(public, "services"), 0o755); err != nil {
+func TestSiteServerPreservesRuntimeStateOnRescan(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "site-a", SiteRuntimeMeta{Hosts: []string{"a.com"}}, map[string]string{
+		"public/index.html": "home",
+		"index.js": `
+var starts = 0;
+starts++;
+var hits = 0;
+app.static("/", "public");
+app.get("/api/state", function () { hits++; return { starts: starts, hits: hits }; });`,
+	})
+	h := newTestServer(t, root).Handler()
+	if got := decodeServerJSON(t, doRequest(h, http.MethodGet, "a.com", "/api/state", nil)); got["hits"] != float64(1) || got["starts"] != float64(1) {
+		t.Fatalf("first state = %#v", got)
+	}
+
+	writeSite(t, root, "site-c", SiteRuntimeMeta{Hosts: []string{"c.com"}}, map[string]string{
+		"public/index.html": "C-home",
+	})
+	if rec := doRequest(h, http.MethodGet, "c.com", "/", nil); rec.Code != http.StatusOK || rec.Body.String() != "C-home" {
+		t.Fatalf("rescan c.com => %d %q", rec.Code, rec.Body.String())
+	}
+	if got := decodeServerJSON(t, doRequest(h, http.MethodGet, "a.com", "/api/state", nil)); got["hits"] != float64(2) || got["starts"] != float64(1) {
+		t.Fatalf("state after rescan = %#v, want preserved hits=2 starts=1", got)
+	}
+}
+
+func TestSiteServerMissingIndexReturns500(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "broken")
+	if err := os.MkdirAll(filepath.Join(dir, "public"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(public, "index.html"), []byte("i"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "site.json"), []byte(`{"id":"broken","hosts":["broken.local"],"default":false}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(public, "services", "index.html"), []byte("s"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "public", "index.html"), []byte("home"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct {
-		target string
-		ok     bool
-		want   string
-	}{
-		{"/", true, "index.html"},
-		{"/services", true, filepath.Join("services", "index.html")},
-		{"/services/", true, filepath.Join("services", "index.html")},
-		{"/../index.html", false, ""},
-		{"/missing", false, ""},
-		{"/static/", false, ""},
-		{"/..\\index.html", false, ""},
+	h := newTestServer(t, root).Handler()
+	rec := doRequest(h, http.MethodGet, "broken.local", "/", nil)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "站点服务暂不可用") {
+		t.Fatalf("missing index / => %d %q", rec.Code, rec.Body.String())
 	}
-	for _, tc := range cases {
-		got, ok := resolveStaticFile(public, tc.target)
-		if ok != tc.ok {
-			t.Fatalf("resolveStaticFile(%q) ok=%v, want %v (path=%q)", tc.target, ok, tc.ok, got)
-		}
-		if ok {
-			rel, _ := filepath.Rel(public, got)
-			if rel != tc.want {
-				t.Fatalf("resolveStaticFile(%q) = %q, want rel %q", tc.target, rel, tc.want)
-			}
-		}
+	rec = doRequest(h, http.MethodGet, "broken.local", "/api/x", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("missing index /api/x => %d", rec.Code)
+	}
+	if body := decodeServerJSON(t, rec); body["ok"] != false || body["error"] != "站点服务不可用" {
+		t.Fatalf("missing index api body = %#v", body)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,20 +19,21 @@ type ServerConfig struct {
 	Version    string
 	SitesRoot  string
 	Logger     *slog.Logger
+
+	watchInterval time.Duration
+	scanInterval  time.Duration
 }
 
 type SiteServer struct {
 	cfg      ServerConfig
 	log      *slog.Logger
 	registry *siteRegistry
-	js       *jsServer
 }
 
 type staticSite struct {
-	meta   SiteRuntimeMeta
-	dir    string
-	public string
-	server string
+	meta SiteRuntimeMeta
+	dir  string
+	rt   *siteRuntime
 }
 
 func NewSiteServer(cfg ServerConfig) *SiteServer {
@@ -48,18 +48,33 @@ func NewSiteServer(cfg ServerConfig) *SiteServer {
 		root = abs
 	}
 	cfg.SitesRoot = root
+	if cfg.watchInterval <= 0 {
+		cfg.watchInterval = time.Second
+	}
+	if cfg.scanInterval <= 0 {
+		cfg.scanInterval = time.Second
+	}
 	reg := &siteRegistry{
-		root:   root,
-		log:    cfg.Logger,
-		byHost: map[string]*staticSite{},
-		sites:  map[string]*staticSite{},
+		root:          root,
+		log:           cfg.Logger,
+		byHost:        map[string]*staticSite{},
+		sites:         map[string]*staticSite{},
+		watchInterval: cfg.watchInterval,
+		scanInterval:  cfg.scanInterval,
+		now:           time.Now,
 	}
 	reg.reload()
-	return &SiteServer{cfg: cfg, log: cfg.Logger, registry: reg, js: newJSServer(cfg.Logger)}
+	return &SiteServer{cfg: cfg, log: cfg.Logger, registry: reg}
 }
 
 func (s *SiteServer) Handler() http.Handler {
 	return securityHeaders(gzipHandler(httpsRedirectHandler(http.HandlerFunc(s.route), s.cfg.BaseURL), s.log))
+}
+
+func (s *SiteServer) Stop() {
+	if s.registry != nil {
+		s.registry.stop()
+	}
 }
 
 func (s *SiteServer) route(w http.ResponseWriter, r *http.Request) {
@@ -80,19 +95,15 @@ func (s *SiteServer) route(w http.ResponseWriter, r *http.Request) {
 	}
 
 	site := s.registry.match(normalizeRequestHost(r.Host))
-	if isAPIPath(p) {
-		if site == nil {
+	if site == nil {
+		if isAPIPath(p) {
 			writeAPIError(w, http.StatusNotFound, "接口不存在")
 			return
 		}
-		s.js.ServeAPI(w, r, site)
-		return
-	}
-	if site == nil {
 		http.NotFound(w, r)
 		return
 	}
-	s.serveStatic(site, w, r)
+	site.rt.ServeHTTP(w, r)
 }
 
 func isAPIPath(p string) bool {
@@ -100,12 +111,16 @@ func isAPIPath(p string) bool {
 }
 
 type siteRegistry struct {
-	mu     sync.RWMutex
-	root   string
-	log    *slog.Logger
-	byHost map[string]*staticSite
-	sites  map[string]*staticSite
-	def    *staticSite
+	mu            sync.RWMutex
+	root          string
+	log           *slog.Logger
+	byHost        map[string]*staticSite
+	sites         map[string]*staticSite
+	def           *staticSite
+	watchInterval time.Duration
+	scanInterval  time.Duration
+	now           func() time.Time
+	lastScan      time.Time
 }
 
 func (r *siteRegistry) reload() {
@@ -137,21 +152,26 @@ func (r *siteRegistry) reload() {
 		if strings.TrimSpace(meta.ID) == "" {
 			meta.ID = entry.Name()
 		}
-		publicDir := filepath.Join(siteDir, "public")
-		if info, err := os.Stat(publicDir); err != nil || !info.IsDir() {
-			r.log.Error("站点缺少 public 目录", "site", meta.ID)
-			continue
-		}
 		absDir, err := filepath.Abs(siteDir)
 		if err != nil {
 			r.log.Error("解析站点目录失败", "site", meta.ID, "err", err)
 			continue
 		}
-		site := &staticSite{
-			meta:   meta,
-			dir:    absDir,
-			public: filepath.Join(absDir, "public"),
-			server: filepath.Join(absDir, "server"),
+		var site *staticSite
+		if existing, ok := r.sites[meta.ID]; ok && existing.dir == absDir {
+			existing.meta = meta
+			site = existing
+		} else {
+			rt := newSiteRuntime(runtimeConfig{
+				SiteID:        meta.ID,
+				SiteDir:       absDir,
+				Logger:        r.log,
+				WatchInterval: r.watchInterval,
+			})
+			if err := rt.Load(); err != nil {
+				r.log.Error("加载站点 JS 失败", "site", meta.ID, "err", err)
+			}
+			site = &staticSite{meta: meta, dir: absDir, rt: rt}
 		}
 		for _, rawHost := range meta.Hosts {
 			host, err := normalizeCertDomain(strings.TrimSpace(rawHost))
@@ -174,9 +194,28 @@ func (r *siteRegistry) reload() {
 		}
 		newSites[meta.ID] = site
 	}
+	for id, old := range r.sites {
+		if _, still := newSites[id]; !still {
+			old.rt.Stop()
+		}
+	}
 	r.byHost = newByHost
 	r.sites = newSites
 	r.def = newDef
+	if r.now != nil {
+		r.lastScan = r.now()
+	}
+}
+
+func (r *siteRegistry) stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, site := range r.sites {
+		site.rt.Stop()
+		delete(r.sites, id)
+	}
+	r.byHost = map[string]*staticSite{}
+	r.def = nil
 }
 
 func (r *siteRegistry) match(host string) *staticSite {
@@ -221,48 +260,6 @@ func isWithinDir(dir, file string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func resolveStaticFile(publicDir, urlPath string) (string, bool) {
-	if publicDir == "" || strings.ContainsAny(urlPath, "\\\x00") {
-		return "", false
-	}
-	if urlPath == "" {
-		urlPath = "/"
-	}
-	if !strings.HasPrefix(urlPath, "/") {
-		urlPath = "/" + urlPath
-	}
-	for _, seg := range strings.Split(urlPath, "/") {
-		if seg == ".." {
-			return "", false
-		}
-	}
-	cleaned := path.Clean(urlPath)
-	publicAbs, err := filepath.Abs(publicDir)
-	if err != nil {
-		return "", false
-	}
-	rel := strings.TrimPrefix(cleaned, "/")
-	var candidates []string
-	if rel == "" {
-		candidates = []string{"index.html"}
-	} else if strings.HasSuffix(urlPath, "/") {
-		candidates = []string{rel + "/index.html"}
-	} else {
-		candidates = []string{rel, rel + "/index.html"}
-	}
-	for _, candidate := range candidates {
-		full := filepath.Join(publicAbs, filepath.FromSlash(candidate))
-		if !isWithinDir(publicAbs, full) {
-			continue
-		}
-		info, err := os.Stat(full)
-		if err == nil && info.Mode().IsRegular() {
-			return full, true
-		}
-	}
-	return "", false
-}
-
 func staticCacheControl(ext string) string {
 	switch ext {
 	case ".html":
@@ -273,50 +270,6 @@ func staticCacheControl(ext string) string {
 		return "public, max-age=3600"
 	default:
 		return "public, max-age=604800"
-	}
-}
-
-func (s *SiteServer) serveStatic(site *staticSite, w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	filePath, ok := resolveStaticFile(site.public, r.URL.Path)
-	if !ok {
-		s.serveNotFound(site, w, r)
-		return
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		s.serveNotFound(site, w, r)
-		return
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		s.serveNotFound(site, w, r)
-		return
-	}
-	ext := strings.ToLower(filepath.Ext(filePath))
-	if ct, ok := staticContentTypes[ext]; ok {
-		w.Header().Set("Content-Type", ct)
-	}
-	w.Header().Set("Cache-Control", staticCacheControl(ext))
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
-}
-
-func (s *SiteServer) serveNotFound(site *staticSite, w http.ResponseWriter, r *http.Request) {
-	data, err := os.ReadFile(filepath.Join(site.public, "404.html"))
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusNotFound)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
 	}
 }
 
