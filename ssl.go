@@ -35,7 +35,7 @@ type sslCertStore interface {
 }
 
 type sslALB interface {
-	ListListenerCertificates(ctx context.Context, listenerID string) (string, error)
+	ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error)
 	UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error
 }
 
@@ -219,7 +219,14 @@ func (m *sslManager) syncALB(ctx context.Context, certIdentifier string) error {
 	if err != nil {
 		return fmt.Errorf("查询 ALB 监听证书: %w", err)
 	}
-	if current == certIdentifier {
+	defaultCert := ""
+	for _, cert := range current {
+		if cert.IsDefault {
+			defaultCert = cert.CertificateID
+			break
+		}
+	}
+	if defaultCert == certIdentifier {
 		return nil
 	}
 	if err := m.alb.UpdateListenerAttribute(ctx, m.cfg.ALBListenerID, certIdentifier); err != nil {

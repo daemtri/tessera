@@ -55,13 +55,13 @@ type fakeALB struct {
 	updatedCert string
 }
 
-func (f *fakeALB) ListListenerCertificates(ctx context.Context, listenerID string) (string, error) {
+func (f *fakeALB) ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error) {
 	f.listCalls.Add(1)
 	f.listenerID = listenerID
 	if f.listErr != nil {
-		return "", f.listErr
+		return nil, f.listErr
 	}
-	return f.current, nil
+	return []ListenerCertificate{{CertificateID: f.current, IsDefault: true}}, nil
 }
 
 func (f *fakeALB) UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error {

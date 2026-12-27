@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -174,19 +175,84 @@ func TestListListenerCertificates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListListenerCertificates: %v", err)
 	}
-	if got != "222-cn-hangzhou" {
-		t.Fatalf("default cert = %q", got)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	if got[0].CertificateID != "111-cn-hangzhou" || got[0].IsDefault {
+		t.Fatalf("cert[0] = %#v", got[0])
+	}
+	if got[1].CertificateID != "222-cn-hangzhou" || !got[1].IsDefault {
+		t.Fatalf("cert[1] = %#v", got[1])
 	}
 	if cap.form.Get("Action") != "ListListenerCertificates" || cap.form.Get("ListenerId") != "lsn-test" || cap.form.Get("Version") != "2020-06-16" {
 		t.Fatalf("form = %v", cap.form)
 	}
 }
 
-func TestListListenerCertificatesNoDefault(t *testing.T) {
+func TestListListenerCertificatesEmptyAndMalformed(t *testing.T) {
 	srv, _ := newCaptureServer(t, http.StatusOK, `{"Certificates":[]}`)
 	c := newTestAliyunClient(srv.URL)
-	if _, err := c.ListListenerCertificates(context.Background(), "lsn-test"); err == nil {
-		t.Fatal("expected error when listener has no default certificate")
+	got, err := c.ListListenerCertificates(context.Background(), "lsn-test")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty list = %#v, %v; want empty slice, nil", got, err)
+	}
+
+	srv2, _ := newCaptureServer(t, http.StatusOK, `{"RequestId":"r"}`)
+	c2 := newTestAliyunClient(srv2.URL)
+	if _, err := c2.ListListenerCertificates(context.Background(), "lsn-test"); err == nil {
+		t.Fatal("expected error when Certificates field is missing")
+	}
+}
+
+func TestAssociateAdditionalCertificates(t *testing.T) {
+	srv, cap := newCaptureServer(t, http.StatusOK, `{"RequestId":"r1","JobId":"job-1"}`)
+	c := newTestAliyunClient(srv.URL)
+	if err := c.AssociateAdditionalCertificatesWithListener(context.Background(), "lsn-test", []string{"111-cn-hangzhou", "222-cn-hangzhou"}); err != nil {
+		t.Fatalf("AssociateAdditionalCertificatesWithListener: %v", err)
+	}
+	for k, v := range map[string]string{
+		"Action": "AssociateAdditionalCertificatesWithListener", "Version": "2020-06-16",
+		"ListenerId": "lsn-test", "Certificates.1.CertificateId": "111-cn-hangzhou", "Certificates.2.CertificateId": "222-cn-hangzhou",
+	} {
+		if cap.form.Get(k) != v {
+			t.Fatalf("form[%s] = %q, want %q", k, cap.form.Get(k), v)
+		}
+	}
+}
+
+func TestDissociateAdditionalCertificates(t *testing.T) {
+	srv, cap := newCaptureServer(t, http.StatusOK, `{"RequestId":"r1","JobId":"job-1"}`)
+	c := newTestAliyunClient(srv.URL)
+	if err := c.DissociateAdditionalCertificatesFromListener(context.Background(), "lsn-test", []string{"111-cn-hangzhou"}); err != nil {
+		t.Fatalf("DissociateAdditionalCertificatesFromListener: %v", err)
+	}
+	for k, v := range map[string]string{
+		"Action": "DissociateAdditionalCertificatesFromListener", "Version": "2020-06-16",
+		"ListenerId": "lsn-test", "Certificates.1.CertificateId": "111-cn-hangzhou",
+	} {
+		if cap.form.Get(k) != v {
+			t.Fatalf("form[%s] = %q, want %q", k, cap.form.Get(k), v)
+		}
+	}
+}
+
+func TestAdditionalCertificatesEmptyNoRequest(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"RequestId":"r1"}`)
+	}))
+	defer srv.Close()
+	c := newTestAliyunClient(srv.URL)
+	if err := c.AssociateAdditionalCertificatesWithListener(context.Background(), "lsn-test", nil); err != nil {
+		t.Fatalf("associate empty: %v", err)
+	}
+	if err := c.DissociateAdditionalCertificatesFromListener(context.Background(), "lsn-test", []string{}); err != nil {
+		t.Fatalf("dissociate empty: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("requests = %d, want 0", calls.Load())
 	}
 }
 

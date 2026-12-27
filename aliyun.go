@@ -256,27 +256,64 @@ func (c *AliyunClient) UploadUserCertificate(ctx context.Context, name, certPEM,
 	return certID + "-" + certIDSiteSuffix, nil
 }
 
-func (c *AliyunClient) ListListenerCertificates(ctx context.Context, listenerID string) (string, error) {
+type ListenerCertificate struct {
+	CertificateID string
+	IsDefault     bool
+}
+
+func (c *AliyunClient) ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error) {
 	res, err := c.callRPC(ctx, c.endpoints.alb, albVersion, "ListListenerCertificates", map[string]string{
 		"ListenerId": listenerID,
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	list, _ := res["Certificates"].([]any)
+	raw, ok := res["Certificates"]
+	if !ok {
+		return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应缺少 Certificates")
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应 Certificates 格式无效")
+	}
+	certs := make([]ListenerCertificate, 0, len(list))
 	for _, item := range list {
 		entry, ok := item.(map[string]any)
 		if !ok {
-			continue
+			return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应证书条目格式无效")
+		}
+		certID := anyToString(entry["CertificateId"])
+		if certID == "" {
+			return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应缺少 CertificateId")
 		}
 		isDefault, _ := entry["IsDefault"].(bool)
-		if isDefault {
-			if certID := anyToString(entry["CertificateId"]); certID != "" {
-				return certID, nil
-			}
-		}
+		certs = append(certs, ListenerCertificate{CertificateID: certID, IsDefault: isDefault})
 	}
-	return "", fmt.Errorf("阿里云 ListListenerCertificates 未找到监听 %s 的默认证书", listenerID)
+	return certs, nil
+}
+
+func additionalCertificateParams(listenerID string, certIdentifiers []string) map[string]string {
+	params := map[string]string{"ListenerId": listenerID}
+	for idx, certID := range certIdentifiers {
+		params[fmt.Sprintf("Certificates.%d.CertificateId", idx+1)] = certID
+	}
+	return params
+}
+
+func (c *AliyunClient) AssociateAdditionalCertificatesWithListener(ctx context.Context, listenerID string, certIdentifiers []string) error {
+	if len(certIdentifiers) == 0 {
+		return nil
+	}
+	_, err := c.callRPC(ctx, c.endpoints.alb, albVersion, "AssociateAdditionalCertificatesWithListener", additionalCertificateParams(listenerID, certIdentifiers))
+	return err
+}
+
+func (c *AliyunClient) DissociateAdditionalCertificatesFromListener(ctx context.Context, listenerID string, certIdentifiers []string) error {
+	if len(certIdentifiers) == 0 {
+		return nil
+	}
+	_, err := c.callRPC(ctx, c.endpoints.alb, albVersion, "DissociateAdditionalCertificatesFromListener", additionalCertificateParams(listenerID, certIdentifiers))
+	return err
 }
 
 func (c *AliyunClient) UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error {
