@@ -45,6 +45,12 @@ func main() {
 		baseURL     = flag.String("base-url", envOr("XF_BASE_URL", ""), "站点对外访问地址，例如 https://www.example.com（用于 canonical、sitemap）")
 		trustProxy  = flag.Bool("trust-proxy", envBool("XF_TRUST_PROXY"), "信任反向代理的 X-Real-IP / X-Forwarded-For（同机回环代理默认信任）")
 		showVersion = flag.Bool("version", false, "打印版本号后退出")
+
+		sslDomain        = flag.String("ssl-domain", envOr("XF_SSL_DOMAIN", ""), "自动 SSL 主域名，例如 guizhouxinfu.com（证书同时覆盖 www 子域名）")
+		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "Let's Encrypt 账户联系邮箱（可选）")
+		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "需要更新默认证书的 ALB HTTPS 监听 ID")
+		sslRegion        = flag.String("ssl-region", envOr("XF_SSL_REGION", "cn-hangzhou"), "阿里云地域")
+		sslACMEDirectory = flag.String("ssl-acme-directory", envOr("XF_SSL_ACME_DIRECTORY", ""), "ACME 目录地址（默认 Let's Encrypt 生产环境）")
 	)
 	flag.Parse()
 
@@ -66,6 +72,42 @@ func main() {
 		os.Exit(1)
 	}
 
+	var sslMgr *sslManager
+	if strings.TrimSpace(*sslDomain) != "" {
+		domain, err := normalizeDomain(*sslDomain)
+		if err != nil {
+			logger.Error("自动 SSL 域名无效", "domain", *sslDomain, "err", err)
+			os.Exit(1)
+		}
+		ak := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"))
+		sk := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
+		if ak == "" || sk == "" {
+			logger.Error("自动 SSL 需要 ALIBABA_CLOUD_ACCESS_KEY_ID 和 ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+			os.Exit(1)
+		}
+		aliyun := NewAliyunClient(ak, sk, *sslRegion)
+		issuer, err := newACMEIssuer(ACMEConfig{
+			DirectoryURL: *sslACMEDirectory,
+			Email:        *sslEmail,
+			DataDir:      *dataDir,
+			Zone:         domain,
+			UserAgent:    "xinfu-site/" + version,
+		}, aliyun, logger)
+		if err != nil {
+			logger.Error("初始化自动 SSL 失败", "err", err)
+			os.Exit(1)
+		}
+		sslMgr = newSSLManager(SSLConfig{
+			Domain:        domain,
+			Email:         *sslEmail,
+			ALBListenerID: strings.TrimSpace(*albListenerID),
+			Region:        strings.TrimSpace(*sslRegion),
+			ACMEDirectory: *sslACMEDirectory,
+			DataDir:       *dataDir,
+			Version:       version,
+		}, logger, issuer, aliyun, aliyun)
+	}
+
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           app.Handler(),
@@ -73,6 +115,13 @@ func main() {
 		ReadTimeout:       20 * time.Second,
 		WriteTimeout:      40 * time.Second,
 		IdleTimeout:       90 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if sslMgr != nil {
+		go sslMgr.Run(ctx)
 	}
 
 	errCh := make(chan error, 1)
@@ -85,9 +134,6 @@ func main() {
 		)
 		errCh <- srv.ListenAndServe()
 	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	select {
 	case err := <-errCh:

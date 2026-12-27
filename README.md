@@ -1,6 +1,6 @@
 # 馨抚科技企业官网（Go 单二进制版）
 
-贵州馨抚网络科技有限公司贵阳第二分公司企业官网。后端仅使用 Go 标准库，**模板、CSS、JavaScript、字体、图标与品牌图片全部通过 `go:embed` 编译进二进制**；部署时只需要一个可执行文件，不依赖 Node.js、数据库、Nginx 静态目录或外部 CDN。
+贵州馨抚网络科技有限公司贵阳第二分公司企业官网。后端使用 Go 标准库 + `golang.org/x/crypto/acme`，**模板、CSS、JavaScript、字体、图标与品牌图片全部通过 `go:embed` 编译进二进制**；部署时只需要一个可执行文件，不依赖 Node.js、数据库、Nginx 静态目录或外部 CDN。
 
 > **登记信息与合规口径**
 > - 网站中的企业名称、统一社会信用代码、类型、负责人、成立日期、经营场所与经营范围，均依据用户提供的营业执照（副本）整理。
@@ -14,7 +14,7 @@
 ## 1. 功能与技术特点
 
 - **7 个页面**：首页、服务矩阵、关于我们、经营范围、联系我们、隐私说明、自定义 404。
-- **Go 标准库实现**：`net/http`（Go 1.22+ 方法路由）、`html/template`、`embed`、`log/slog`，`go.mod` 零第三方依赖。
+- **Go 标准库实现**：`net/http`（Go 1.22+ 方法路由）、`html/template`、`embed`、`log/slog`；仅新增官方扩展模块 `golang.org/x/crypto`（`acme` 包）用于自动 SSL 证书申请。
 - **真正的单文件交付**：`//go:embed web` 嵌入全部页面模板与静态资源；启动时不读取外部模板、CSS、JS、字体。
 - **内容与合规**：六大服务方向逐项映射经营范围；经营范围页包含分类展示、许可项目提示、营业执照登记原文与一键复制。
 - **品牌视觉**：暖纸色、松柏绿与柿子橙的“山城质感 × 现代编辑设计”，全部插画、图标、Logo、OG 封面均由项目自行生成，运行时**不请求任何外部图片 / 字体 / 脚本**。
@@ -74,7 +74,17 @@ go run . -addr 127.0.0.1:8080 -data .\.tmp\data
 | `-data` | `XF_DATA_DIR` | `data` | 留言数据目录（自动创建，保存 `leads.jsonl`） |
 | `-base-url` | `XF_BASE_URL` | 空 | 站点对外地址，例如 `https://www.example.com`。用于 canonical、Open Graph URL、JSON-LD 与 sitemap。为空时按请求的 Host / X-Forwarded-Proto 推导，**生产环境强烈建议显式设置** |
 | `-trust-proxy` | `XF_TRUST_PROXY` | `false` | 信任反向代理的 `X-Real-IP` / `X-Forwarded-For` 作为限流来源 IP。同机回环代理（如本机 Nginx，`127.0.0.1` / `::1`）默认已信任，无需开启；反向代理位于其他主机或容器网络时开启 |
+| `-ssl-domain` | `XF_SSL_DOMAIN` | 空 | 自动 SSL 主域名（如 `guizhouxinfu.com`）；配置后证书同时覆盖主域名与 `www.<域名>`；留空关闭自动 SSL |
+| `-ssl-email` | `XF_SSL_EMAIL` | 空 | Let's Encrypt 账户联系邮箱，可选 |
+| `-alb-listener-id` | `XF_ALB_LISTENER_ID` | 空 | 自动更新默认证书的 ALB HTTPS 监听 ID；留空时只签发并上传 CAS，不更新 ALB（首次签发引导用） |
+| `-ssl-region` | `XF_SSL_REGION` | `cn-hangzhou` | 阿里云地域（CAS/ALB） |
+| `-ssl-acme-directory` | `XF_SSL_ACME_DIRECTORY` | 空 | ACME 目录地址；为空使用 Let's Encrypt 生产环境，测试时可填 Staging 地址 |
 | `-version` | — | — | 打印版本后退出 |
+
+自动 SSL 还需要环境变量凭证（不通过命令行参数传递）：
+
+- `ALIBABA_CLOUD_ACCESS_KEY_ID`
+- `ALIBABA_CLOUD_ACCESS_KEY_SECRET`
 
 查看版本：`./xinfu-site-linux-amd64 -version`
 
@@ -86,7 +96,7 @@ go run . -addr 127.0.0.1:8080 -data .\.tmp\data
 
 ```powershell
 # Windows PowerShell（在项目根目录执行）
-.\build.ps1 -Version 1.0.0
+.\build.ps1 -Version 1.0.2
 ```
 
 生成三个目标（`CGO_ENABLED=0`，`-trimpath`，`-s -w`）：
@@ -212,6 +222,66 @@ Get-Content .\data\leads.jsonl -Encoding UTF8 | Select-Object -Last 10 | ForEach
 - 留言只保存在本机文件中，**不会自动发送邮件或短信**。请将 `leads.jsonl` 纳入备份，并定期查看；如需邮件通知，可在 `handleContact` 成功保存后接入企业邮箱 / 消息队列。
 - 升级：替换二进制并重启服务即可，数据目录独立保留。
 
+### 6.5 自动 SSL 证书（ACME + 阿里云 DNS/CAS/ALB）
+
+程序内置自动证书管理（`acme.go` / `ssl.go` / `aliyun.go`）：使用 Let's Encrypt ACME DNS-01 申请证书，调用阿里云接口添加/删除验证 TXT 记录、上传证书到 CAS，并更新 ALB HTTPS 监听的默认证书；后台协程每 12 小时检查一次，证书到期前 30 天自动续签。不需要外部脚本或 cron。
+
+**工作流程**
+
+1. 启动时与每 12 小时读取 `data/ssl-state.json`；状态有效（域名匹配、证书 ID 非空、剩余有效期 > 30 天）时仅校验/同步 ALB 监听证书。
+2. 需要签发/续期时：生成 ACME 订单（主域名 + `www.<域名>`）→ 经 Alidns 添加 `_acme-challenge` TXT → 查询权威 NS 等待生效 → 完成 DNS-01 验证 → 在权威 NS 上确认后清理 TXT → 生成 ECDSA P-256 私钥与 CSR → 完成订单。
+3. 将新证书（完整链）与私钥上传到阿里云 CAS（名称 `<domain>-<UTC时间>`），获得全局证书 ID 并原子写入 `ssl-state.json`。
+4. 如配置了 `-alb-listener-id`，调用 ALB `UpdateListenerAttribute` 将监听默认证书切换为新证书；若 ALB 更新失败，状态已保存，下周期只重试 ALB 同步（不重复签发）。
+5. 失败只记录日志并等待下个周期，旧证书和 HTTP 服务不受影响。
+
+**数据文件（均在 `-data` 目录，权限 0600）**
+
+- `acme-account.key`：ACME 账户私钥（ECDSA P-256，PKCS#8 PEM），首次运行自动生成，请勿删除或泄露。
+- `ssl-state.json`：`domain`、`domains`、`cert_identifier`、`not_after`、`issued_at`；证书私钥不落盘。
+
+**首次签发引导**
+
+1. 创建最小权限 RAM 用户并写入 `/etc/xinfu-site/aliyun.env`（`root:root`，0600）：
+   ```bash
+   ALIBABA_CLOUD_ACCESS_KEY_ID=...
+   ALIBABA_CLOUD_ACCESS_KEY_SECRET=...
+   ```
+   RAM 自定义策略只需以下动作：
+   - 云解析 DNS：`alidns:AddDomainRecord`、`alidns:DeleteDomainRecord`、`alidns:DescribeDomainInfo`
+   - 数字证书管理服务：`yundun-cert:UploadUserCertificate`
+   - 应用型负载均衡：`alb:ListListenerCertificates`、`alb:UpdateListenerAttribute`（建议将资源限定到目标 ALB/监听 ARN）
+2. systemd 增加 `EnvironmentFile=/etc/xinfu-site/aliyun.env`，启动参数先不填 `-alb-listener-id`：
+   ```ini
+   EnvironmentFile=/etc/xinfu-site/aliyun.env
+   ExecStart=/opt/xinfu-site/xinfu-site -addr 127.0.0.1:8080 -data /var/lib/xinfu-site \
+     -base-url https://guizhouxinfu.com -trust-proxy -ssl-domain guizhouxinfu.com -ssl-region cn-hangzhou
+   ```
+3. 启动后日志出现 `SSL 证书已更新`，从 `data/ssl-state.json` 读取 `cert_identifier`；用它在阿里云创建 ALB HTTPS 监听（也可以把已签发证书用于已有监听）。
+4. 在启动参数追加 `-alb-listener-id lsn-xxxx` 并重启，程序会核对监听默认证书，一致后进入日常续期检查（日志 `ALB 监听证书已同步` 表示已更新）。
+
+**HTTP→HTTPS 跳转**
+
+当 `-base-url` 以 `https://` 开头且请求头 `X-Forwarded-Proto: http`（由 ALB 监听开启注入）时，程序返回 301（GET/HEAD）或 308（其他方法）跳转到 `-base-url` 下的同一路径与查询串；`/api/healthz` 豁免，避免健康检查被重定向。ALB 需开启 `X-Forwarded-Proto` 与 `X-Forwarded-For`。
+
+**测试（Let's Encrypt Staging）**
+
+使用临时数据目录与临时端口、且不配置 `-alb-listener-id`，避免影响线上监听与正常数据：
+
+```bash
+set -a; . /etc/xinfu-site/aliyun.env; set +a
+/mnt/app/website/xinfu-site -addr 127.0.0.1:18081 -data /tmp/xinfu-ssl-staging \
+  -ssl-domain guizhouxinfu.com -ssl-region cn-hangzhou \
+  -ssl-acme-directory https://acme-staging-v02.api.letsencrypt.org/directory
+```
+
+验证后清理临时目录（Staging 证书也会上传到 CAS 一条测试记录，可手动删除）。
+
+**说明**
+
+- Let's Encrypt 证书有效期 90 天，续期阈值为 30 天；Let's Encrypt 要求每域名每周签发次数有限，请避免频繁删除 `ssl-state.json` 触发重签。
+- 证书由 Let's Encrypt 免费签发；阿里云「个人测试证书（免费版）」目前没有公开的自动下单接口，因此未采用。
+- `go.mod` 中 `golang.org/x/crypto` 固定为 `v0.48.0`（兼容 Go 1.24）。
+
 ---
 
 ## 7. 联系表单 API
@@ -243,12 +313,17 @@ Get-Content .\data\leads.jsonl -Encoding UTF8 | Select-Object -Last 10 | ForEach
 
 ```text
 .
-├── main.go                      # 入口：参数、embed、HTTP 服务、优雅关闭
-├── app.go                       # 路由、模板渲染、页面元数据、JSON-LD、静态资源、gzip、安全头
+├── main.go                      # 入口：参数、embed、HTTP 服务、SSL 协程、优雅关闭
+├── app.go                       # 路由、模板渲染、页面元数据、JSON-LD、静态资源、gzip、安全头、HTTPS 重定向
 ├── contact.go                   # 表单 API、校验、限流、蜜罐、留言 JSONL 存储
 ├── content.go                   # 公司信息、六大服务、经营范围（24 + 6）、流程、原则、价值观
-├── go.mod
+├── aliyun.go / aliyun_test.go   # 阿里云 RPC 客户端（DNS/CAS/ALB）及测试
+├── acme.go / acme_test.go       # ACME DNS-01 证书签发及测试
+├── ssl.go / ssl_test.go         # SSL 状态机与定时续期及测试
+├── app_test.go                  # HTTP→HTTPS 重定向测试
+├── go.mod / go.sum
 ├── build.ps1                    # 一键构建 Windows / Linux amd64 / Linux arm64
+├── docs/superpowers/            # 自动 SSL 设计文档与实现计划
 ├── scripts/
 │   └── fetch-fonts.mjs          # 按站点实际用字抓取并生成字体子集（需 Node 18+ 与外网）
 ├── web/

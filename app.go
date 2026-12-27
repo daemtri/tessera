@@ -163,7 +163,29 @@ func (a *App) AssetVersion() string { return a.assetVersion }
 
 // Handler returns the fully wrapped HTTP handler.
 func (a *App) Handler() http.Handler {
-	return a.withSecurity(a.withGzip(a.mux))
+	return a.withSecurity(a.withGzip(a.withHTTPSRedirect(a.mux)))
+}
+
+func firstHeaderToken(raw string) string {
+	return strings.TrimSpace(strings.Split(raw, ",")[0])
+}
+
+// withHTTPSRedirect sends plain-HTTP proxy requests to the canonical HTTPS URL.
+func (a *App) withHTTPSRedirect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(strings.ToLower(a.cfg.BaseURL), "https://") &&
+			r.URL.Path != "/api/healthz" &&
+			strings.EqualFold(firstHeaderToken(r.Header.Get("X-Forwarded-Proto")), "http") {
+			target := a.cfg.BaseURL + r.URL.RequestURI()
+			code := http.StatusMovedPermanently
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				code = http.StatusPermanentRedirect
+			}
+			http.Redirect(w, r, target, code)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *App) routes() *http.ServeMux {
