@@ -88,6 +88,18 @@ func TestCronScheduleNext(t *testing.T) {
 			after: time.Date(2026, 1, 1, 0, 0, 0, 0, loc),
 			want:  time.Time{},
 		},
+		{
+			name:  "star-step-dom-unrestricted-with-dow",
+			expr:  "0 0 */1 * 1",
+			after: time.Date(2026, 12, 29, 0, 0, 0, 0, loc), // Tuesday
+			want:  time.Date(2027, 1, 4, 0, 0, 0, 0, loc),   // Monday
+		},
+		{
+			name:  "star-step-dom-restricted-with-dow",
+			expr:  "0 0 */2 * 1",
+			after: time.Date(2026, 12, 29, 0, 0, 0, 0, loc), // Tuesday
+			want:  time.Date(2027, 1, 11, 0, 0, 0, 0, loc),  // odd day + Monday
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

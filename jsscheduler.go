@@ -129,7 +129,7 @@ func parseCronField(field string, min, max int, sundayAlias bool) (cronField, er
 			}
 		}
 	}
-	return cronField{mask: mask}, nil
+	return cronField{mask: mask, star: strings.HasPrefix(field, "*")}, nil
 }
 
 func (f cronField) has(v int) bool {

@@ -17,27 +17,45 @@ type jsModule struct {
 }
 
 type moduleLoader struct {
-	vm      *goja.Runtime
-	siteDir string
-	cache   map[string]*jsModule
-	files   map[string]struct{}
-	loading bool
+	vm        *goja.Runtime
+	siteDir   string
+	cache     map[string]*jsModule
+	files     map[string]struct{}
+	snapshots map[string]string
+	loading   bool
 }
 
 func newModuleLoader(vm *goja.Runtime, siteDir string) *moduleLoader {
 	return &moduleLoader{
-		vm:      vm,
-		siteDir: siteDir,
-		cache:   make(map[string]*jsModule),
-		files:   make(map[string]struct{}),
+		vm:        vm,
+		siteDir:   siteDir,
+		cache:     make(map[string]*jsModule),
+		files:     make(map[string]struct{}),
+		snapshots: make(map[string]string),
 	}
+}
+
+func (l *moduleLoader) record(path string) {
+	clean := filepath.Clean(path)
+	l.files[clean] = struct{}{}
+	if _, exists := l.snapshots[clean]; !exists {
+		l.snapshots[clean] = runtimePathSnapshot(clean)
+	}
+}
+
+func (l *moduleLoader) snapshotMap() map[string]string {
+	out := make(map[string]string, len(l.snapshots))
+	for k, v := range l.snapshots {
+		out[k] = v
+	}
+	return out
 }
 
 func (l *moduleLoader) loadEntry() error {
 	l.loading = true
 	defer func() { l.loading = false }()
 	entryAbs := filepath.Join(l.siteDir, "index.js")
-	l.files[entryAbs] = struct{}{}
+	l.record(entryAbs)
 	info, err := os.Stat(entryAbs)
 	if err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("站点缺少根目录 index.js: %s", l.siteDir)
@@ -46,7 +64,7 @@ func (l *moduleLoader) loadEntry() error {
 	if err != nil || !isWithinDir(l.siteDir, realEntry) {
 		return fmt.Errorf("index.js 路径无效或越界: %s", entryAbs)
 	}
-	l.files[realEntry] = struct{}{}
+	l.record(realEntry)
 	if _, err := l.loadModule(realEntry); err != nil {
 		return err
 	}
@@ -77,7 +95,7 @@ func (l *moduleLoader) resolveModule(fromDir, spec string) (string, error) {
 		if !isWithinDir(l.siteDir, cand) {
 			continue
 		}
-		l.files[cand] = struct{}{}
+		l.record(cand)
 		info, err := os.Stat(cand)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
@@ -86,7 +104,7 @@ func (l *moduleLoader) resolveModule(fromDir, spec string) (string, error) {
 		if err != nil || !isWithinDir(l.siteDir, realPath) {
 			return "", fmt.Errorf("require 模块越界或无法解析: %q", spec)
 		}
-		l.files[realPath] = struct{}{}
+		l.record(realPath)
 		return realPath, nil
 	}
 	return "", fmt.Errorf("找不到模块 %q（相对 %s）", spec, fromDir)
@@ -96,6 +114,7 @@ func (l *moduleLoader) loadModule(absPath string) (goja.Value, error) {
 	if mod, ok := l.cache[absPath]; ok {
 		return mod.exports, nil
 	}
+	l.record(absPath)
 	src, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, err

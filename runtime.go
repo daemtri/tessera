@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"log/slog"
 	"math"
@@ -29,6 +30,9 @@ type runtimeConfig struct {
 	Timeout       time.Duration
 	MaxBody       int64
 	WatchInterval time.Duration
+	BaseURL       string
+	AssetVersion  string
+	SiteData      map[string]any
 }
 
 type runtimeResponse struct {
@@ -60,6 +64,7 @@ type siteRuntime struct {
 
 	watchMu   sync.Mutex
 	watched   map[string]struct{}
+	loadedFP  string
 	watchStop chan struct{}
 	watchDone chan struct{}
 }
@@ -106,16 +111,27 @@ func (rt *siteRuntime) Load() error {
 		return errors.New("runtime stopped")
 	}
 
+	templateFiles := listTemplateFiles(rt.realSiteDir)
+	templateSnaps := make(map[string]string, len(templateFiles))
+	for _, p := range templateFiles {
+		templateSnaps[filepath.Clean(p)] = runtimePathSnapshot(p)
+	}
+
 	inst, err := newRuntimeInstance(rt.cfg, rt.siteDir, rt.realSiteDir)
 	if err != nil {
+		files := append([]string{filepath.Join(rt.realSiteDir, "index.js")}, templateFiles...)
+		rt.updateWatched(files, false)
+		rt.setLoadedFingerprint("")
 		return err
 	}
 	if err := inst.loadScript(); err != nil {
 		inst.stop()
-		rt.updateWatched(inst.loader.watchFiles(), false)
+		files := append(inst.loader.watchFiles(), templateFiles...)
+		rt.updateWatched(files, false)
+		rt.setLoadedFingerprint("")
 		return err
 	}
-	attemptFiles := inst.loader.watchFiles()
+	attemptFiles := append(inst.loader.watchFiles(), templateFiles...)
 
 	rt.mu.Lock()
 	if rt.stopped {
@@ -127,12 +143,41 @@ func (rt *siteRuntime) Load() error {
 	rt.active = inst
 	rt.mu.Unlock()
 
-	inst.startTimers()
 	if old != nil {
 		old.stop()
 	}
+	inst.startTimers()
+	snaps := inst.loader.snapshotMap()
+	for k, v := range templateSnaps {
+		snaps[k] = v
+	}
 	rt.updateWatched(attemptFiles, true)
+	rt.setLoadedFingerprint(fingerprintSnapshots(snaps))
 	return nil
+}
+
+func runtimePathSnapshot(p string) string {
+	info, err := os.Stat(p)
+	if err != nil {
+		return "missing"
+	}
+	return fmt.Sprintf("%d|%d", info.ModTime().UnixNano(), info.Size())
+}
+
+func fingerprintSnapshots(snaps map[string]string) string {
+	paths := make([]string, 0, len(snaps))
+	for p := range snaps {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	var b strings.Builder
+	for _, p := range paths {
+		b.WriteString(p)
+		b.WriteByte('|')
+		b.WriteString(snaps[p])
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func (rt *siteRuntime) updateWatched(files []string, replace bool) {
@@ -149,6 +194,18 @@ func (rt *siteRuntime) updateWatched(files []string, replace bool) {
 	}
 }
 
+func (rt *siteRuntime) setLoadedFingerprint(fp string) {
+	rt.watchMu.Lock()
+	rt.loadedFP = fp
+	rt.watchMu.Unlock()
+}
+
+func (rt *siteRuntime) loadedFingerprint() string {
+	rt.watchMu.Lock()
+	defer rt.watchMu.Unlock()
+	return rt.loadedFP
+}
+
 func (rt *siteRuntime) watchFingerprint() string {
 	rt.watchMu.Lock()
 	paths := make([]string, 0, len(rt.watched))
@@ -156,18 +213,11 @@ func (rt *siteRuntime) watchFingerprint() string {
 		paths = append(paths, p)
 	}
 	rt.watchMu.Unlock()
-	sort.Strings(paths)
-	var b strings.Builder
+	snaps := make(map[string]string, len(paths))
 	for _, p := range paths {
-		info, err := os.Stat(p)
-		if err != nil {
-			b.WriteString(p)
-			b.WriteString("|missing\n")
-			continue
-		}
-		fmt.Fprintf(&b, "%s|%d|%d\n", p, info.ModTime().UnixNano(), info.Size())
+		snaps[p] = runtimePathSnapshot(p)
 	}
-	return b.String()
+	return fingerprintSnapshots(snaps)
 }
 
 func (rt *siteRuntime) StartWatcher() {
@@ -190,9 +240,11 @@ func (rt *siteRuntime) StartWatcher() {
 	if interval <= 0 {
 		interval = time.Second
 	}
+	initial := rt.loadedFP
 	rt.watchMu.Unlock()
-
-	initial := rt.watchFingerprint()
+	if initial == "" {
+		initial = rt.watchFingerprint()
+	}
 	go rt.watchLoop(interval, initial, stopCh, doneCh)
 }
 
@@ -209,10 +261,21 @@ func (rt *siteRuntime) watchLoop(interval time.Duration, last string, stopCh, do
 			if fp == last {
 				continue
 			}
-			if err := rt.Load(); err != nil {
-				rt.log.Error("站点 JS 热重载失败", "site", rt.cfg.SiteID, "err", err)
+			err := rt.Load()
+			if err != nil {
+				rt.mu.RLock()
+				stopped := rt.stopped
+				rt.mu.RUnlock()
+				if !stopped {
+					rt.log.Error("站点 JS 热重载失败", "site", rt.cfg.SiteID, "err", err)
+				}
+				last = rt.watchFingerprint()
+				continue
 			}
-			last = rt.watchFingerprint()
+			last = rt.loadedFingerprint()
+			if last == "" {
+				last = rt.watchFingerprint()
+			}
 		}
 	}
 }
@@ -235,6 +298,9 @@ func (rt *siteRuntime) stopWatcher() {
 func (rt *siteRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rt.mu.RLock()
 	inst := rt.active
+	if inst != nil && !inst.acquire() {
+		inst = nil
+	}
 	rt.mu.RUnlock()
 	if inst == nil {
 		if isAPIPath(r.URL.Path) {
@@ -244,6 +310,7 @@ func (rt *siteRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	defer inst.release()
 	inst.serveHTTP(w, r)
 }
 
@@ -285,26 +352,41 @@ type runtimeHandlerResult struct {
 	err  error
 }
 
-type runtimeInstance struct {
-	siteID      string
-	siteDir     string
-	realSiteDir string
-	log         *slog.Logger
-	timeout     time.Duration
-	maxBody     int64
-	vm          *goja.Runtime
-	loader      *moduleLoader
-	routes      map[string]map[string]goja.Callable
-	mounts      []staticMount
-	timers      []timerSpec
-	loading     bool
-	phase       string
-	detail      string
+type runtimeJob struct {
+	fn   func()
+	done chan struct{}
+	ran  atomic.Bool
+}
 
-	jobs     chan func()
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	stopOnce sync.Once
+type runtimeInstance struct {
+	siteID       string
+	siteDir      string
+	realSiteDir  string
+	log          *slog.Logger
+	timeout      time.Duration
+	maxBody      int64
+	baseURL      string
+	assetVersion string
+	siteData     map[string]any
+	vm           *goja.Runtime
+	loader       *moduleLoader
+	tpl          *template.Template
+	routes       map[string]map[string]goja.Callable
+	notFound     goja.Callable
+	mounts       []staticMount
+	timers       []timerSpec
+	loading      bool
+	phase        string
+	detail       string
+
+	jobs       chan *runtimeJob
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	stopOnce   sync.Once
+	refMu      sync.Mutex
+	refCond    *sync.Cond
+	refs       int
+	refClosing bool
 
 	timersMu     sync.Mutex
 	timerCancels map[uint64]*time.Timer
@@ -313,6 +395,10 @@ type runtimeInstance struct {
 }
 
 func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtimeInstance, error) {
+	tpl, _, err := loadSiteTemplates(realSiteDir)
+	if err != nil {
+		return nil, err
+	}
 	vm := goja.New()
 	loader := newModuleLoader(vm, realSiteDir)
 	inst := &runtimeInstance{
@@ -322,20 +408,53 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		log:          cfg.Logger,
 		timeout:      cfg.Timeout,
 		maxBody:      cfg.MaxBody,
+		baseURL:      cfg.BaseURL,
+		assetVersion: cfg.AssetVersion,
+		siteData:     cfg.SiteData,
 		vm:           vm,
 		loader:       loader,
+		tpl:          tpl,
 		routes:       make(map[string]map[string]goja.Callable),
-		jobs:         make(chan func()),
+		jobs:         make(chan *runtimeJob),
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 		timerCancels: make(map[uint64]*time.Timer),
 	}
+	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.installRuntimeConsole()
 	if err := inst.installRuntimeApp(); err != nil {
 		return nil, err
 	}
 	go inst.run()
 	return inst, nil
+}
+
+func (inst *runtimeInstance) acquire() bool {
+	inst.refMu.Lock()
+	defer inst.refMu.Unlock()
+	if inst.refClosing {
+		return false
+	}
+	inst.refs++
+	return true
+}
+
+func (inst *runtimeInstance) release() {
+	inst.refMu.Lock()
+	inst.refs--
+	if inst.refs == 0 && inst.refClosing {
+		inst.refCond.Broadcast()
+	}
+	inst.refMu.Unlock()
+}
+
+func (inst *runtimeInstance) waitRefsClosed() {
+	inst.refMu.Lock()
+	inst.refClosing = true
+	for inst.refs > 0 {
+		inst.refCond.Wait()
+	}
+	inst.refMu.Unlock()
 }
 
 func (inst *runtimeInstance) run() {
@@ -352,42 +471,36 @@ func (inst *runtimeInstance) run() {
 		case job := <-inst.jobs:
 			select {
 			case <-inst.stopCh:
+				close(job.done)
 				return
 			default:
 			}
 			func() {
+				job.ran.Store(true)
+				defer close(job.done)
 				defer func() {
 					if rec := recover(); rec != nil {
 						inst.log.Error("站点 JS 事件循环发生 panic", "site", inst.siteID, "panic", rec)
 					}
 				}()
-				job()
+				job.fn()
 			}()
 		}
 	}
 }
 
 func (inst *runtimeInstance) call(fn func()) bool {
-	done := make(chan struct{})
-	job := func() {
-		defer close(done)
-		fn()
-	}
+	job := &runtimeJob{fn: fn, done: make(chan struct{})}
 	select {
 	case inst.jobs <- job:
 	case <-inst.stopCh:
 		return false
 	}
 	select {
-	case <-done:
-		return true
-	case <-inst.stopCh:
-		select {
-		case <-done:
-			return true
-		case <-time.After(inst.timeout + time.Second):
-			return false
-		}
+	case <-job.done:
+		return job.ran.Load()
+	case <-time.After(inst.timeout + time.Second):
+		return false
 	}
 }
 
@@ -406,6 +519,7 @@ func (inst *runtimeInstance) stop() {
 		case <-inst.doneCh:
 		case <-time.After(inst.timeout + time.Second):
 		}
+		inst.waitRefsClosed()
 		for i := range inst.mounts {
 			if inst.mounts[i].root != nil {
 				_ = inst.mounts[i].root.Close()
@@ -444,9 +558,17 @@ func (inst *runtimeInstance) setPhase(phase, detail string) {
 }
 
 func (inst *runtimeInstance) runJS(fn func() (goja.Value, error)) (goja.Value, error) {
-	var interrupted atomic.Bool
+	inst.vm.ClearInterrupt()
+	var mu sync.Mutex
+	finished := false
+	interrupted := false
 	timer := time.AfterFunc(inst.timeout, func() {
-		interrupted.Store(true)
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return
+		}
+		interrupted = true
 		inst.vm.Interrupt("timeout")
 	})
 	var result goja.Value
@@ -460,9 +582,13 @@ func (inst *runtimeInstance) runJS(fn func() (goja.Value, error)) (goja.Value, e
 		result, err = fn()
 	}()
 	timer.Stop()
+	mu.Lock()
+	finished = true
+	wasInterrupted := interrupted
+	mu.Unlock()
 	inst.vm.ClearInterrupt()
 	if err != nil {
-		if interrupted.Load() {
+		if wasInterrupted {
 			return nil, errRuntimeTimeout
 		}
 		var ie *goja.InterruptedError
@@ -521,10 +647,34 @@ func (inst *runtimeInstance) installRuntimeConsole() {
 	_ = inst.vm.Set("console", console)
 }
 
+func cloneRuntimeData(data map[string]any) map[string]any {
+	if len(data) == 0 {
+		return map[string]any{}
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
 func (inst *runtimeInstance) installRuntimeApp() error {
 	appObj := inst.vm.NewObject()
 	set := func(name string, value any) error {
 		return appObj.Set(name, value)
+	}
+	if err := set("data", inst.vm.ToValue(cloneRuntimeData(inst.siteData))); err != nil {
+		return err
+	}
+	if err := set("baseURL", inst.baseURL); err != nil {
+		return err
+	}
+	if err := set("assetVersion", inst.assetVersion); err != nil {
+		return err
 	}
 	if err := set("static", func(call goja.FunctionCall) goja.Value {
 		inst.requireLoadingPhase()
@@ -584,6 +734,17 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 			desc:     "cron:" + expr,
 			handler:  handler,
 		})
+		return goja.Undefined()
+	}); err != nil {
+		return err
+	}
+	if err := set("notFound", func(call goja.FunctionCall) goja.Value {
+		inst.requireLoadingPhase()
+		handler := inst.jsCallableArg(call, 0, "handler")
+		if inst.notFound != nil {
+			panic(inst.vm.NewGoError(errors.New("app.notFound 重复注册")))
+		}
+		inst.notFound = handler
 		return goja.Undefined()
 	}); err != nil {
 		return err
@@ -768,6 +929,10 @@ func (inst *runtimeInstance) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if inst.notFound != nil {
+		inst.handleRoute(inst.notFound, w, r)
+		return
+	}
 	inst.serveNotFound(w, r)
 }
 
@@ -881,17 +1046,22 @@ func isRuntimeJSONMediaType(header string) bool {
 func (inst *runtimeInstance) executeHandler(handler goja.Callable, rc runtimeRequestContext) runtimeHandlerResult {
 	inst.setPhase("request", rc.path)
 	defer inst.setPhase("", "")
-	value, err := inst.runJS(func() (goja.Value, error) {
+	var resp *runtimeResponse
+	_, err := inst.runJS(func() (goja.Value, error) {
 		ctxObj, err := inst.buildContext(rc)
 		if err != nil {
 			return nil, err
 		}
-		return handler(goja.Undefined(), ctxObj)
+		value, err := handler(goja.Undefined(), ctxObj)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = inst.responseFromValue(value)
+		if err != nil {
+			return nil, err
+		}
+		return value, nil
 	})
-	if err != nil {
-		return runtimeHandlerResult{err: err}
-	}
-	resp, err := inst.responseFromValue(value)
 	if err != nil {
 		return runtimeHandlerResult{err: err}
 	}
@@ -990,7 +1160,85 @@ func (inst *runtimeInstance) buildContext(rc runtimeRequestContext) (*goja.Objec
 	}); err != nil {
 		return nil, err
 	}
+	if err := set("render", func(call goja.FunctionCall) goja.Value {
+		templateName := ""
+		if len(call.Arguments) > 0 && !isNilRuntimeJSValue(call.Argument(0)) {
+			if s, ok := call.Argument(0).Export().(string); ok {
+				templateName = s
+			}
+		}
+		if templateName == "" {
+			inst.log.Error("模板名为空或不是字符串", "site", inst.siteID, "route", rc.path)
+			return inst.vm.ToValue(runtimeErrorResponse(http.StatusInternalServerError, "接口处理失败", nil))
+		}
+		status := http.StatusOK
+		if len(call.Arguments) > 2 && !isNilRuntimeJSValue(call.Argument(2)) {
+			st, ok := runtimeStatusArg(call.Argument(2))
+			if !ok {
+				inst.log.Error("模板渲染状态码无效", "site", inst.siteID, "route", rc.path, "template", templateName)
+				return inst.vm.ToValue(runtimeErrorResponse(http.StatusInternalServerError, "接口处理失败", nil))
+			}
+			status = st
+		}
+		passed := map[string]any(nil)
+		if len(call.Arguments) > 1 && !isNilRuntimeJSValue(call.Argument(1)) {
+			exported := call.Argument(1).Export()
+			m, ok := exported.(map[string]any)
+			if !ok {
+				inst.log.Error("模板数据必须是对象", "site", inst.siteID, "route", rc.path, "template", templateName)
+				return inst.vm.ToValue(runtimeErrorResponse(http.StatusInternalServerError, "接口处理失败", nil))
+			}
+			passed = m
+		}
+		merged := make(map[string]any, len(inst.siteData)+len(passed)+7)
+		for k, v := range inst.siteData {
+			merged[k] = v
+		}
+		base := strings.TrimRight(inst.baseURL, "/")
+		canonical := rc.path
+		ogImage := "/static/img/og-cover.png"
+		if base != "" {
+			canonical = base + rc.path
+			ogImage = base + ogImage
+		}
+		merged["BaseURL"] = inst.baseURL
+		merged["AssetVersion"] = inst.assetVersion
+		merged["Year"] = time.Now().Year()
+		merged["Path"] = rc.path
+		merged["Canonical"] = canonical
+		merged["OGImage"] = ogImage
+		for k, v := range passed {
+			merged[k] = v
+		}
+		if v, ok := merged["JSONLD"]; ok && v != nil {
+			merged["JSONLD"] = runtimeTemplateJS(v)
+		}
+		body, err := renderSiteTemplate(inst.tpl, templateName, merged)
+		if err != nil {
+			inst.log.Error("模板渲染失败", "site", inst.siteID, "route", rc.path, "template", templateName, "err", err)
+			return inst.vm.ToValue(runtimeErrorResponse(http.StatusInternalServerError, "接口处理失败", nil))
+		}
+		return inst.vm.ToValue(&runtimeResponse{
+			Status:      status,
+			Header:      map[string]string{"Cache-Control": "no-cache"},
+			ContentType: "text/html; charset=utf-8",
+			Body:        body,
+		})
+	}); err != nil {
+		return nil, err
+	}
 	return ctxObj, nil
+}
+
+func runtimeTemplateJS(v any) template.JS {
+	if s, ok := v.(string); ok {
+		return template.JS(s)
+	}
+	b, err := marshalRuntimeJSON(v)
+	if err != nil {
+		return template.JS("")
+	}
+	return template.JS(b)
 }
 
 func runtimeStatusArg(v goja.Value) (int, bool) {
@@ -1320,7 +1568,7 @@ func (inst *runtimeInstance) timerFired(id uint64, spec timerSpec) {
 	if closed {
 		return
 	}
-	job := func() {
+	inst.call(func() {
 		inst.timersMu.Lock()
 		closed := inst.timersClosed
 		inst.timersMu.Unlock()
@@ -1329,11 +1577,7 @@ func (inst *runtimeInstance) timerFired(id uint64, spec timerSpec) {
 		}
 		inst.executeTimerTask(spec)
 		inst.scheduleTimer(spec)
-	}
-	select {
-	case inst.jobs <- job:
-	case <-inst.stopCh:
-	}
+	})
 }
 
 func (inst *runtimeInstance) executeTimerTask(spec timerSpec) {
