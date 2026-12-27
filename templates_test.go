@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -269,6 +274,231 @@ app.get("/api/jsongetter", function (ctx) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("getter error log missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestRenderTemplateHotReloadNewTemplate(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"templates/existing.html": `existing`,
+		"index.js": `
+app.get("/existing", function (ctx) { return ctx.render("existing.html", {}); });
+app.get("/new", function (ctx) { return ctx.render("new.html", { Title: "N" }); });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	})
+	rt.StartWatcher()
+	if rec := runtimeRequest(rt, http.MethodGet, "/new", "", ""); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("before new template exists /new => %d, want 500", rec.Code)
+	}
+	writeRuntimeFileChanged(t, dir, "templates/new.html", `new-template {{.Title}}`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/new", "", "")
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "new-template N")
+	})
+	if err := os.Remove(filepath.Join(dir, "templates", "new.html")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/new", "", "")
+		return rec.Code == http.StatusInternalServerError
+	})
+}
+
+func TestNotFoundHotReload(t *testing.T) {
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `app.notFound(function (ctx) { return ctx.text(404, "nf1"); });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.WatchInterval = 20 * time.Millisecond })
+	rt.StartWatcher()
+	if rec := runtimeRequest(rt, http.MethodGet, "/missing", "", ""); rec.Code != http.StatusNotFound || rec.Body.String() != "nf1" {
+		t.Fatalf("initial notFound => %d %q", rec.Code, rec.Body.String())
+	}
+	writeRuntimeFileChanged(t, dir, "index.js", `app.notFound(function (ctx) { return ctx.text(404, "nf2"); });`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/missing", "", "")
+		return rec.Code == http.StatusNotFound && rec.Body.String() == "nf2"
+	})
+}
+
+func TestRuntimeWatcherRefreshesSiteJSON(t *testing.T) {
+	dir := writeRuntimeSite(t, map[string]string{
+		"site.json":           `{"id":"testsite","hosts":["test.local"],"base_url":"https://old.example","asset_version":"v1","data":{"Company":{"Name":"old"}}}`,
+		"templates/info.html": `{{.Company.Name}}|{{.AssetVersion}}|{{.BaseURL}}|{{.Title}}`,
+		"index.js": `
+app.get("/", function (ctx) { return ctx.render("info.html", { Title: "t" }); });
+app.get("/api/data", function () {
+  return { company: app.data.Company.Name, base: app.baseURL, asset: app.assetVersion };
+});`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.BaseURL = "https://old.example"
+		c.AssetVersion = "v1"
+		c.SiteData = map[string]any{"Company": map[string]any{"Name": "old"}}
+	})
+	rt.StartWatcher()
+	if rec := runtimeRequest(rt, http.MethodGet, "/", "", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "old|v1|https://old.example|t") {
+		t.Fatalf("initial / => %d %q", rec.Code, rec.Body.String())
+	}
+	writeRuntimeFileChanged(t, dir, "site.json", `{"id":"testsite","hosts":["test.local"],"base_url":"https://new.example","asset_version":"v2","data":{"Company":{"Name":"new"}}}`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/", "", "")
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "new|v2|https://new.example|t")
+	})
+	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/data", "", ""))
+	if got["company"] != "new" || got["base"] != "https://new.example" || got["asset"] != "v2" {
+		t.Fatalf("app.data after site.json reload = %#v", got)
+	}
+}
+
+type blockingResponseWriter struct {
+	mu           sync.Mutex
+	header       http.Header
+	status       int
+	body         bytes.Buffer
+	writeStarted chan struct{}
+	release      chan struct{}
+	once         sync.Once
+}
+
+func newBlockingResponseWriter() *blockingResponseWriter {
+	return &blockingResponseWriter{
+		header:       make(http.Header),
+		writeStarted: make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+}
+
+func (w *blockingResponseWriter) Header() http.Header { return w.header }
+
+func (w *blockingResponseWriter) WriteHeader(status int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = status
+	}
+	w.mu.Unlock()
+}
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.writeStarted)
+		<-w.release
+	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.body.Write(p)
+}
+
+func TestRuntimeInFlightStaticRequestDuringStop(t *testing.T) {
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js":          `app.static("/", "public");`,
+		"public/index.html": "home-static",
+	})
+	rt := loadTestRuntime(t, dir)
+	bw := newBlockingResponseWriter()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = "test.example.com"
+		rt.ServeHTTP(bw, req)
+	}()
+	select {
+	case <-bw.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("static request did not start writing")
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		rt.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned while an in-flight static request was still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(bw.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("static request did not complete")
+	}
+	bw.mu.Lock()
+	status := bw.status
+	body := bw.body.String()
+	bw.mu.Unlock()
+	if status != http.StatusOK || body != "home-static" {
+		t.Fatalf("in-flight static response => %d %q", status, body)
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish after in-flight request completed")
+	}
+}
+
+func TestRuntimeStopCancelsQueuedWorkQuickly(t *testing.T) {
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+app.get("/api/loop", function () { while (true) {} });
+app.get("/api/ok", function () { return { ok: true }; });`,
+	})
+	rt := loadTestRuntime(t, dir) // default 2s timeout
+	firstDone := make(chan int, 1)
+	go func() {
+		firstDone <- runtimeRequest(rt, http.MethodGet, "/api/loop", "", "").Code
+	}()
+	time.Sleep(50 * time.Millisecond)
+	secondDone := make(chan int, 1)
+	go func() {
+		secondDone <- runtimeRequest(rt, http.MethodGet, "/api/ok", "", "").Code
+	}()
+	time.Sleep(20 * time.Millisecond)
+	start := time.Now()
+	rt.Stop()
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Fatalf("Stop took too long: %v", elapsed)
+	}
+	for _, ch := range []chan int{firstDone, secondDone} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("queued request did not finish after Stop")
+		}
+	}
+}
+
+func TestRuntimeReloadStopsOldTimersBeforeNewTimers(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `app.every(5, function () { console.log("old-tick"); }); app.get("/api/state", function () { return { v: 1 }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	})
+	rt.StartWatcher()
+	waitFor(t, 2*time.Second, func() bool { return strings.Contains(logBuf.String(), "old-tick") })
+	writeRuntimeFileChanged(t, dir, "index.js", `app.every(5, function () { console.log("new-tick"); }); app.get("/api/state", function () { return { v: 2 }; });`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/state", "", "")
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `"v":2`)
+	})
+	waitFor(t, 2*time.Second, func() bool { return strings.Contains(logBuf.String(), "new-tick") })
+	time.Sleep(30 * time.Millisecond)
+	out := logBuf.String()
+	firstNew := strings.Index(out, "new-tick")
+	if firstNew >= 0 && strings.Contains(out[firstNew:], "old-tick") {
+		t.Fatalf("old timer kept firing after new timer started:\n%s", out)
 	}
 }
 

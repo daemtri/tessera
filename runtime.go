@@ -116,22 +116,58 @@ func (rt *siteRuntime) Load() error {
 	for _, p := range templateFiles {
 		templateSnaps[filepath.Clean(p)] = runtimePathSnapshot(p)
 	}
-
-	inst, err := newRuntimeInstance(rt.cfg, rt.siteDir, rt.realSiteDir)
-	if err != nil {
-		files := append([]string{filepath.Join(rt.realSiteDir, "index.js")}, templateFiles...)
-		rt.updateWatched(files, false)
-		rt.setLoadedFingerprint("")
+	templateListing := runtimeTemplateListingSnapshot(rt.realSiteDir)
+	metaPath := filepath.Join(rt.realSiteDir, "site.json")
+	metaSnap := runtimePathSnapshot(metaPath)
+	indexPath := filepath.Join(rt.realSiteDir, "index.js")
+	baseWatchFiles := append([]string{indexPath, metaPath}, templateFiles...)
+	baseSnaps := map[string]string{
+		metaPath:                  metaSnap,
+		filepath.Clean(indexPath): runtimePathSnapshot(indexPath),
+		runtimeTemplateListingKey(rt.realSiteDir): templateListing,
+	}
+	for _, p := range templateFiles {
+		clean := filepath.Clean(p)
+		baseSnaps[clean] = templateSnaps[clean]
+	}
+	failWith := func(err error) error {
+		rt.updateWatched(baseWatchFiles, false)
+		rt.setLoadedFingerprint(fingerprintSnapshots(baseSnaps))
 		return err
+	}
+
+	loadCfg := rt.cfg
+	if raw, err := os.ReadFile(metaPath); err == nil {
+		var meta SiteRuntimeMeta
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			return failWith(fmt.Errorf("解析 site.json: %w", err))
+		}
+		loadCfg.BaseURL = meta.BaseURL
+		loadCfg.AssetVersion = meta.AssetVersion
+		loadCfg.SiteData = meta.Data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return failWith(err)
+	}
+
+	inst, err := newRuntimeInstance(loadCfg, rt.siteDir, rt.realSiteDir)
+	if err != nil {
+		return failWith(err)
 	}
 	if err := inst.loadScript(); err != nil {
 		inst.stop()
-		files := append(inst.loader.watchFiles(), templateFiles...)
+		files := append(baseWatchFiles, inst.loader.watchFiles()...)
+		failSnaps := make(map[string]string, len(baseSnaps)+len(inst.loader.snapshots))
+		for k, v := range baseSnaps {
+			failSnaps[k] = v
+		}
+		for k, v := range inst.loader.snapshotMap() {
+			failSnaps[k] = v
+		}
 		rt.updateWatched(files, false)
-		rt.setLoadedFingerprint("")
+		rt.setLoadedFingerprint(fingerprintSnapshots(failSnaps))
 		return err
 	}
-	attemptFiles := append(inst.loader.watchFiles(), templateFiles...)
+	attemptFiles := append(append(inst.loader.watchFiles(), templateFiles...), metaPath)
 
 	rt.mu.Lock()
 	if rt.stopped {
@@ -151,6 +187,8 @@ func (rt *siteRuntime) Load() error {
 	for k, v := range templateSnaps {
 		snaps[k] = v
 	}
+	snaps[metaPath] = metaSnap
+	snaps[runtimeTemplateListingKey(rt.realSiteDir)] = templateListing
 	rt.updateWatched(attemptFiles, true)
 	rt.setLoadedFingerprint(fingerprintSnapshots(snaps))
 	return nil
@@ -213,10 +251,11 @@ func (rt *siteRuntime) watchFingerprint() string {
 		paths = append(paths, p)
 	}
 	rt.watchMu.Unlock()
-	snaps := make(map[string]string, len(paths))
+	snaps := make(map[string]string, len(paths)+1)
 	for _, p := range paths {
 		snaps[p] = runtimePathSnapshot(p)
 	}
+	snaps[runtimeTemplateListingKey(rt.realSiteDir)] = runtimeTemplateListingSnapshot(rt.realSiteDir)
 	return fingerprintSnapshots(snaps)
 }
 
@@ -269,7 +308,11 @@ func (rt *siteRuntime) watchLoop(interval time.Duration, last string, stopCh, do
 				if !stopped {
 					rt.log.Error("站点 JS 热重载失败", "site", rt.cfg.SiteID, "err", err)
 				}
-				last = rt.watchFingerprint()
+				if fp := rt.loadedFingerprint(); fp != "" {
+					last = fp
+				} else {
+					last = rt.watchFingerprint()
+				}
 				continue
 			}
 			last = rt.loadedFingerprint()

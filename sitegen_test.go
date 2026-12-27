@@ -362,6 +362,18 @@ func TestGenerateSiteInvalid(t *testing.T) {
 		}
 	})
 
+	t.Run("template-symlink", func(t *testing.T) {
+		dir := makeValidTestSite(t)
+		target := filepath.Join(dir, "templates", "home.html")
+		link := filepath.Join(dir, "templates", "link.html")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		if err := generateSite(dir, filepath.Join(t.TempDir(), "out")); err == nil {
+			t.Fatal("expected error for template symlink")
+		}
+	})
+
 	t.Run("static-public-conflict", func(t *testing.T) {
 		dir := makeValidTestSite(t)
 		writeFiles(t, dir, map[string]string{"public/static/css/site.css": "conflict"})

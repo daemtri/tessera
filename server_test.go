@@ -635,6 +635,55 @@ func TestSiteRegistryScanFailureThrottled(t *testing.T) {
 	}
 }
 
+func TestSiteRegistryRescanRefreshesSiteJSON(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "site-a", SiteRuntimeMeta{
+		ID:           "site-a",
+		Hosts:        []string{"a.com"},
+		BaseURL:      "https://old.example",
+		AssetVersion: "v1",
+		Data:         map[string]any{"Company": map[string]any{"Name": "old"}},
+	}, map[string]string{
+		"templates/info.html": `{{.Company.Name}}|{{.AssetVersion}}|{{.BaseURL}}`,
+		"index.js": `
+app.get("/", function (ctx) { return ctx.render("info.html", { Title: "t" }); });
+app.get("/api/data", function () {
+  return { company: app.data.Company.Name, base: app.baseURL, asset: app.assetVersion };
+});`,
+	})
+	srv := newTestServer(t, root)
+	h := srv.Handler()
+	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "old|v1|https://old.example") {
+		t.Fatalf("initial / => %d %q", rec.Code, rec.Body.String())
+	}
+	meta := SiteRuntimeMeta{
+		ID:           "site-a",
+		Hosts:        []string{"a.com"},
+		BaseURL:      "https://new.example",
+		AssetVersion: "v2",
+		Data:         map[string]any{"Company": map[string]any{"Name": "new"}},
+	}
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "site-a", "site.json"), append(raw, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv.registry.mu.Lock()
+	srv.registry.lastScan = time.Time{}
+	srv.registry.mu.Unlock()
+	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil) // trigger rescan
+	rec := doRequest(h, http.MethodGet, "a.com", "/", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "new|v2|https://new.example") {
+		t.Fatalf("after site.json change / => %d %q", rec.Code, rec.Body.String())
+	}
+	got := decodeServerJSON(t, doRequest(h, http.MethodGet, "a.com", "/api/data", nil))
+	if got["company"] != "new" || got["base"] != "https://new.example" || got["asset"] != "v2" {
+		t.Fatalf("/api/data after site.json change = %#v", got)
+	}
+}
+
 func TestXinfuTemplateHotReloadThroughServer(t *testing.T) {
 	root := t.TempDir()
 	siteDir := filepath.Join(root, "guizhouxinfu")

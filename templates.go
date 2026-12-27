@@ -12,6 +12,47 @@ import (
 	"strings"
 )
 
+func runtimeTemplateListingKey(siteDir string) string {
+	return "<templates-list>:" + filepath.Clean(siteDir)
+}
+
+func runtimeTemplateListingSnapshot(siteDir string) string {
+	dir := filepath.Join(siteDir, "templates")
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "missing"
+	}
+	if err != nil {
+		return "error"
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "symlink"
+	}
+	if !info.IsDir() {
+		return "not-directory"
+	}
+	var entries []string
+	walkErr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, filepath.ToSlash(rel))
+		return nil
+	})
+	if walkErr != nil {
+		return "error"
+	}
+	sort.Strings(entries)
+	return "list:" + strings.Join(entries, "\x1f")
+}
+
 func listTemplateFiles(siteDir string) []string {
 	dir := filepath.Join(siteDir, "templates")
 	info, err := os.Stat(dir)

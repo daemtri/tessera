@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,7 +229,10 @@ func (r *siteRegistry) reloadLocked() {
 		seenIDs[meta.ID] = true
 
 		var site *staticSite
-		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir {
+		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir &&
+			old.meta.BaseURL == meta.BaseURL &&
+			old.meta.AssetVersion == meta.AssetVersion &&
+			reflect.DeepEqual(old.meta.Data, meta.Data) {
 			site = &staticSite{meta: meta, dir: absDir, rt: old.rt}
 		} else {
 			rt := newSiteRuntime(runtimeConfig{
