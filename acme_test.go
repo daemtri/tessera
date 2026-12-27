@@ -6,11 +6,17 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -178,5 +184,159 @@ func TestAddTXTRecordsCleansUpOnFailure(t *testing.T) {
 	}
 	if len(dns.addCalls) != 1 || dns.addCalls[0] != "guizhouxinfu.com|_acme-challenge|TXT|v1" {
 		t.Fatalf("addCalls = %#v", dns.addCalls)
+	}
+}
+
+func TestLookupTXTFromServersRequiresAllNS(t *testing.T) {
+	ctx := context.Background()
+	servers := []string{"ns1.example.com", "ns2.example.com"}
+	values := map[string][]string{
+		"ns1.example.com": {"wanted", "common"},
+		"ns2.example.com": {"common"},
+	}
+	query := func(ctx context.Context, fqdn, server string) ([]string, error) {
+		return values[server], nil
+	}
+	got, err := lookupTXTFromServers(ctx, "_acme-challenge.guizhouxinfu.com", servers, query)
+	if err != nil {
+		t.Fatalf("lookupTXTFromServers: %v", err)
+	}
+	if slices.Contains(got, "wanted") {
+		t.Fatalf("result %v must not be ready until all NS return wanted value", got)
+	}
+	if !slices.Contains(got, "common") {
+		t.Fatalf("result %v should contain intersection value common", got)
+	}
+
+	values["ns2.example.com"] = []string{"wanted", "common"}
+	got, err = lookupTXTFromServers(ctx, "_acme-challenge.guizhouxinfu.com", servers, query)
+	if err != nil {
+		t.Fatalf("lookupTXTFromServers: %v", err)
+	}
+	if !slices.Contains(got, "wanted") {
+		t.Fatalf("result %v should contain wanted once all NS return it", got)
+	}
+
+	queryErr := func(ctx context.Context, fqdn, server string) ([]string, error) {
+		if server == "ns2.example.com" {
+			return nil, errors.New("dns timeout")
+		}
+		return []string{"wanted"}, nil
+	}
+	if _, err := lookupTXTFromServers(ctx, "_acme-challenge.guizhouxinfu.com", servers, queryErr); err == nil {
+		t.Fatal("expected error when an authoritative NS query fails")
+	}
+}
+
+func TestNewACMEIssuerLazyAccountKey(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "acme-account.key"), []byte("bad key"), 0o600); err != nil {
+		t.Fatalf("write bad key: %v", err)
+	}
+	issuer, err := newACMEIssuer(ACMEConfig{Zone: "guizhouxinfu.com", DataDir: dir}, &fakeDNS{}, nil)
+	if err != nil {
+		t.Fatalf("newACMEIssuer must not fail on unreadable account key: %v", err)
+	}
+	_, err = issuer.Issue(context.Background(), []string{"guizhouxinfu.com", "www.guizhouxinfu.com"})
+	if err == nil || !strings.Contains(err.Error(), "ACME 账户密钥") {
+		t.Fatalf("Issue error = %v, want ACME 账户密钥 error", err)
+	}
+}
+
+func newStuckOrderACMEServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var finalizeCalls atomic.Int32
+	var srv *httptest.Server
+	writeNonce := func(w http.ResponseWriter) { w.Header().Set("Replay-Nonce", "nonce-1") }
+	writeJSON := func(w http.ResponseWriter, status int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/directory", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, fmt.Sprintf(
+			`{"newNonce":"%s/nonce","newAccount":"%s/acct","newOrder":"%s/new-order","revokeCert":"%s/revoke","keyChange":"%s/key-change"}`,
+			srv.URL, srv.URL, srv.URL, srv.URL, srv.URL))
+	})
+	mux.HandleFunc("/nonce", func(w http.ResponseWriter, r *http.Request) {
+		writeNonce(w)
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/acct", func(w http.ResponseWriter, r *http.Request) {
+		writeNonce(w)
+		w.Header().Set("Location", srv.URL+"/acct/1")
+		writeJSON(w, http.StatusCreated, `{"status":"valid"}`)
+	})
+	orderBody := func() string {
+		return fmt.Sprintf(
+			`{"status":"processing","identifiers":[{"type":"dns","value":"guizhouxinfu.com"},{"type":"dns","value":"www.guizhouxinfu.com"}],"authorizations":["%s/authz/1","%s/authz/2"],"finalize":"%s/order/1/finalize"}`,
+			srv.URL, srv.URL, srv.URL)
+	}
+	mux.HandleFunc("/new-order", func(w http.ResponseWriter, r *http.Request) {
+		writeNonce(w)
+		w.Header().Set("Location", srv.URL+"/order/1")
+		writeJSON(w, http.StatusCreated, orderBody())
+	})
+	authzBody := func(domain, token string) string {
+		return fmt.Sprintf(
+			`{"status":"valid","identifier":{"type":"dns","value":"%s"},"challenges":[{"type":"dns-01","url":"%s/chal/%s","token":"%s","status":"valid"}]}`,
+			domain, srv.URL, token, token)
+	}
+	mux.HandleFunc("/authz/1", func(w http.ResponseWriter, r *http.Request) {
+		writeNonce(w)
+		writeJSON(w, http.StatusOK, authzBody("guizhouxinfu.com", "tok1"))
+	})
+	mux.HandleFunc("/authz/2", func(w http.ResponseWriter, r *http.Request) {
+		writeNonce(w)
+		writeJSON(w, http.StatusOK, authzBody("www.guizhouxinfu.com", "tok2"))
+	})
+	mux.HandleFunc("/order/1/finalize", func(w http.ResponseWriter, r *http.Request) {
+		finalizeCalls.Add(1)
+		writeNonce(w)
+		w.Header().Set("Location", srv.URL+"/order/1")
+		writeJSON(w, http.StatusOK, orderBody())
+	})
+	mux.HandleFunc("/order/1", func(w http.ResponseWriter, r *http.Request) {
+		writeNonce(w)
+		writeJSON(w, http.StatusOK, orderBody())
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, &finalizeCalls
+}
+
+func TestIssueStuckOrderRespectsTimeout(t *testing.T) {
+	srv, finalizeCalls := newStuckOrderACMEServer(t)
+	issuer, err := newACMEIssuer(ACMEConfig{
+		DirectoryURL: srv.URL + "/directory",
+		Zone:         "guizhouxinfu.com",
+		DataDir:      t.TempDir(),
+	}, &fakeDNS{}, nil)
+	if err != nil {
+		t.Fatalf("newACMEIssuer: %v", err)
+	}
+	issuer.orderTimeout = 150 * time.Millisecond
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := issuer.Issue(context.Background(), []string{"guizhouxinfu.com", "www.guizhouxinfu.com"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected timeout error for stuck processing order")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Issue took %v, want bounded by order timeout", elapsed)
+		}
+		if finalizeCalls.Load() == 0 {
+			t.Fatal("expected finalize to be called before order polling timed out")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Issue did not return within boundary for stuck processing order")
 	}
 }

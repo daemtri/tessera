@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,11 +58,14 @@ type txtRecord struct {
 	value string
 }
 
+type txtQueryFunc func(ctx context.Context, fqdn, server string) ([]string, error)
+
 type acmeIssuer struct {
-	cfg        ACMEConfig
-	dns        sslDNS
-	log        *slog.Logger
-	accountKey crypto.Signer
+	cfg          ACMEConfig
+	dns          sslDNS
+	log          *slog.Logger
+	orderTimeout time.Duration
+	queryTXT     txtQueryFunc
 }
 
 func newACMEIssuer(cfg ACMEConfig, dns sslDNS, log *slog.Logger) (*acmeIssuer, error) {
@@ -86,11 +90,13 @@ func newACMEIssuer(cfg ACMEConfig, dns sslDNS, log *slog.Logger) (*acmeIssuer, e
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
 	}
-	key, err := loadOrCreateAccountKey(cfg.DataDir)
-	if err != nil {
-		return nil, fmt.Errorf("加载 ACME 账户密钥: %w", err)
-	}
-	return &acmeIssuer{cfg: cfg, dns: dns, log: log, accountKey: key}, nil
+	return &acmeIssuer{
+		cfg:          cfg,
+		dns:          dns,
+		log:          log,
+		orderTimeout: 3 * time.Minute,
+		queryTXT:     queryTXTFromServer,
+	}, nil
 }
 
 func loadOrCreateAccountKey(dataDir string) (crypto.Signer, error) {
@@ -219,48 +225,75 @@ func waitForTXT(ctx context.Context, lookup func(context.Context, string) ([]str
 	}
 }
 
-func lookupTXTFromServers(ctx context.Context, fqdn string, servers []string) ([]string, error) {
-	var lastErr error
-	for _, server := range servers {
-		resolver := &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				d := net.Dialer{Timeout: 5 * time.Second}
-				return d.DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
-			},
-		}
-		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		values, err := resolver.LookupTXT(qctx, fqdn)
-		cancel()
-		if err == nil {
-			return values, nil
-		}
-		lastErr = err
+func queryTXTFromServer(ctx context.Context, fqdn, server string) ([]string, error) {
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
+		},
 	}
-	if lastErr == nil {
-		lastErr = errors.New("没有可用的权威 DNS 服务器")
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return resolver.LookupTXT(qctx, fqdn)
+}
+
+// lookupTXTFromServers queries every authoritative nameserver and returns the
+// intersection of their TXT answers, so a record is only reported as ready
+// once all nameservers agree on it.
+func lookupTXTFromServers(ctx context.Context, fqdn string, servers []string, query txtQueryFunc) ([]string, error) {
+	if len(servers) == 0 {
+		return nil, errors.New("没有可用的权威 DNS 服务器")
 	}
-	return nil, lastErr
+	if query == nil {
+		query = queryTXTFromServer
+	}
+	var intersection []string
+	for idx, server := range servers {
+		values, err := query(ctx, fqdn, server)
+		if err != nil {
+			return nil, fmt.Errorf("查询权威 DNS %s: %w", server, err)
+		}
+		if idx == 0 {
+			intersection = append(intersection, values...)
+			continue
+		}
+		next := intersection[:0]
+		for _, v := range intersection {
+			if slices.Contains(values, v) {
+				next = append(next, v)
+			}
+		}
+		intersection = next
+	}
+	return intersection, nil
 }
 
 func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertificate, error) {
 	if len(domains) == 0 {
 		return IssuedCertificate{}, errors.New("ACME 域名列表为空")
 	}
+	accountKey, err := loadOrCreateAccountKey(i.cfg.DataDir)
+	if err != nil {
+		return IssuedCertificate{}, fmt.Errorf("加载 ACME 账户密钥: %w", err)
+	}
+	issueCtx, cancelIssue := context.WithTimeout(ctx, i.cfg.WaitTimeout+i.orderTimeout+time.Minute)
+	defer cancelIssue()
 	client := &acme.Client{
-		Key:          i.accountKey,
+		Key:          accountKey,
 		DirectoryURL: i.cfg.DirectoryURL,
 		UserAgent:    i.cfg.UserAgent,
+		HTTPClient:   &http.Client{Timeout: 30 * time.Second},
 	}
 	acct := &acme.Account{}
 	if email := strings.TrimSpace(i.cfg.Email); email != "" {
 		acct.Contact = []string{"mailto:" + email}
 	}
-	if _, err := client.Register(ctx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
+	if _, err := client.Register(issueCtx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
 		return IssuedCertificate{}, fmt.Errorf("注册 ACME 账户: %w", err)
 	}
 
-	order, err := client.AuthorizeOrder(ctx, acme.DomainIDs(domains...))
+	order, err := client.AuthorizeOrder(issueCtx, acme.DomainIDs(domains...))
 	if err != nil {
 		return IssuedCertificate{}, fmt.Errorf("创建 ACME 订单: %w", err)
 	}
@@ -272,7 +305,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 	}
 	var pending []pendingChallenge
 	for _, authzURL := range order.AuthzURLs {
-		authz, err := client.GetAuthorization(ctx, authzURL)
+		authz, err := client.GetAuthorization(issueCtx, authzURL)
 		if err != nil {
 			return IssuedCertificate{}, fmt.Errorf("获取 ACME 授权 %s: %w", authzURL, err)
 		}
@@ -308,7 +341,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 	for _, p := range pending {
 		records = append(records, p.rec)
 	}
-	recordIDs, err := addTXTRecords(ctx, i.dns, i.cfg.Zone, records)
+	recordIDs, err := addTXTRecords(issueCtx, i.dns, i.cfg.Zone, records)
 	if err != nil {
 		return IssuedCertificate{}, err
 	}
@@ -319,15 +352,15 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 	}()
 
 	if len(records) > 0 {
-		servers, err := i.dns.DescribeDomainInfo(ctx, i.cfg.Zone)
+		servers, err := i.dns.DescribeDomainInfo(issueCtx, i.cfg.Zone)
 		if err != nil {
 			return IssuedCertificate{}, fmt.Errorf("查询权威 DNS: %w", err)
 		}
-		waitCtx, cancelWait := context.WithTimeout(ctx, i.cfg.WaitTimeout)
+		waitCtx, cancelWait := context.WithTimeout(issueCtx, i.cfg.WaitTimeout)
 		defer cancelWait()
 		for _, rec := range records {
 			lookup := func(lctx context.Context, fqdn string) ([]string, error) {
-				return lookupTXTFromServers(lctx, fqdn, servers)
+				return lookupTXTFromServers(lctx, fqdn, servers, i.queryTXT)
 			}
 			if err := waitForTXT(waitCtx, lookup, rec.fqdn, rec.value, i.cfg.PollInterval); err != nil {
 				return IssuedCertificate{}, err
@@ -335,21 +368,21 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 		}
 	}
 
+	orderCtx, cancelOrder := context.WithTimeout(issueCtx, i.orderTimeout)
+	defer cancelOrder()
 	for _, p := range pending {
-		if _, err := client.Accept(ctx, p.chal); err != nil {
+		if _, err := client.Accept(orderCtx, p.chal); err != nil {
 			return IssuedCertificate{}, fmt.Errorf("接受 ACME 挑战 %s: %w", p.rec.fqdn, err)
 		}
 	}
-	authCtx, cancelAuth := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancelAuth()
 	for _, p := range pending {
-		if _, err := client.WaitAuthorization(authCtx, p.authzURL); err != nil {
+		if _, err := client.WaitAuthorization(orderCtx, p.authzURL); err != nil {
 			return IssuedCertificate{}, fmt.Errorf("ACME 授权验证失败 %s: %w", p.rec.fqdn, err)
 		}
 	}
 
 	if len(pending) > 0 {
-		if _, err := client.WaitOrder(ctx, order.URI); err != nil {
+		if _, err := client.WaitOrder(orderCtx, order.URI); err != nil {
 			return IssuedCertificate{}, fmt.Errorf("等待 ACME 订单就绪: %w", err)
 		}
 	}
@@ -365,7 +398,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 	if err != nil {
 		return IssuedCertificate{}, fmt.Errorf("生成 CSR: %w", err)
 	}
-	derChain, _, err := client.CreateOrderCert(ctx, order.FinalizeURL, csrDER, true)
+	derChain, _, err := client.CreateOrderCert(orderCtx, order.FinalizeURL, csrDER, true)
 	if err != nil {
 		return IssuedCertificate{}, fmt.Errorf("完成 ACME 订单: %w", err)
 	}

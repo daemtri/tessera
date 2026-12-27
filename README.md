@@ -96,7 +96,7 @@ go run . -addr 127.0.0.1:8080 -data .\.tmp\data
 
 ```powershell
 # Windows PowerShell（在项目根目录执行）
-.\build.ps1 -Version 1.0.2
+.\build.ps1 -Version 1.0.3
 ```
 
 生成三个目标（`CGO_ENABLED=0`，`-trimpath`，`-s -w`）：
@@ -384,7 +384,7 @@ set -a; . /etc/xinfu-site/aliyun.env; set +a
 
 2026-12-27 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上实际验证：
 
-- Linux amd64 二进制 v1.0.2 通过 systemd 运行，`/api/healthz` 返回 200；
+- Linux amd64 二进制 v1.0.3 通过 systemd 运行，`/api/healthz` 返回 200；
 - Let's Encrypt Staging 与生产环境 DNS-01 自动签发均成功，证书覆盖 `guizhouxinfu.com` 与 `www.guizhouxinfu.com`，验证 TXT 记录自动清理；
 - 模拟续期（将状态文件 `not_after` 改为次日）后，程序自动重新签发、上传 CAS 并把 ALB HTTPS 监听默认证书切换到新证书，无需人工介入；
 - `http://guizhouxinfu.com/` 返回 301 跳转到 HTTPS，`http://guizhouxinfu.com/api/healthz` 返回 200；HTTPS 首页页脚包含 ICP 备案号；
