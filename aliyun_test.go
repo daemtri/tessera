@@ -169,7 +169,7 @@ func TestUploadUserCertificate(t *testing.T) {
 }
 
 func TestListListenerCertificates(t *testing.T) {
-	srv, cap := newCaptureServer(t, http.StatusOK, `{"Certificates":[{"CertificateId":"111-cn-hangzhou","IsDefault":false},{"CertificateId":"222-cn-hangzhou","IsDefault":true}]}`)
+	srv, cap := newCaptureServer(t, http.StatusOK, `{"Certificates":[{"CertificateId":"111-cn-hangzhou","IsDefault":false,"Status":"Associating"},{"CertificateId":"222-cn-hangzhou","IsDefault":true,"Status":"Associated"}]}`)
 	c := newTestAliyunClient(srv.URL)
 	got, err := c.ListListenerCertificates(context.Background(), "lsn-test")
 	if err != nil {
@@ -178,14 +178,46 @@ func TestListListenerCertificates(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("len = %d, want 2", len(got))
 	}
-	if got[0].CertificateID != "111-cn-hangzhou" || got[0].IsDefault {
+	if got[0].CertificateID != "111-cn-hangzhou" || got[0].IsDefault || got[0].Status != "Associating" {
 		t.Fatalf("cert[0] = %#v", got[0])
 	}
-	if got[1].CertificateID != "222-cn-hangzhou" || !got[1].IsDefault {
+	if got[1].CertificateID != "222-cn-hangzhou" || !got[1].IsDefault || got[1].Status != "Associated" {
 		t.Fatalf("cert[1] = %#v", got[1])
 	}
 	if cap.form.Get("Action") != "ListListenerCertificates" || cap.form.Get("ListenerId") != "lsn-test" || cap.form.Get("Version") != "2020-06-16" {
 		t.Fatalf("form = %v", cap.form)
+	}
+}
+
+func TestListListenerCertificatesPagination(t *testing.T) {
+	var calls atomic.Int32
+	var tokens []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		form, _ := url.ParseQuery(string(raw))
+		calls.Add(1)
+		tokens = append(tokens, form.Get("NextToken"))
+		w.Header().Set("Content-Type", "application/json")
+		if form.Get("NextToken") == "" {
+			_, _ = io.WriteString(w, `{"Certificates":[{"CertificateId":"111-cn-hangzhou","IsDefault":true,"Status":"Associated"}],"NextToken":"page-2","RequestId":"r1"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"Certificates":[{"CertificateId":"222-cn-hangzhou","IsDefault":false,"Status":"Associating"}],"RequestId":"r2"}`)
+	}))
+	defer srv.Close()
+	c := newTestAliyunClient(srv.URL)
+	got, err := c.ListListenerCertificates(context.Background(), "lsn-test")
+	if err != nil {
+		t.Fatalf("ListListenerCertificates: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+	if len(got) != 2 || got[0].CertificateID != "111-cn-hangzhou" || got[1].CertificateID != "222-cn-hangzhou" || got[1].Status != "Associating" {
+		t.Fatalf("got = %#v", got)
+	}
+	if len(tokens) != 2 || tokens[0] != "" || tokens[1] != "page-2" {
+		t.Fatalf("NextToken sequence = %#v", tokens)
 	}
 }
 

@@ -79,20 +79,24 @@ func (f *fakeCertStore) UploadUserCertificate(ctx context.Context, name, certPEM
 }
 
 type fakeALB struct {
-	listCalls       atomic.Int32
-	updateCalls     atomic.Int32
-	associateCalls  atomic.Int32
-	dissociateCalls atomic.Int32
-	listenerID      string
-	certs           []ListenerCertificate
-	calls           []string
-	listErr         error
-	updateErr       error
-	associateErr    error
-	dissociateErr   error
-	updatedCert     string
-	associated      []string
-	dissociated     []string
+	listCalls            atomic.Int32
+	updateCalls          atomic.Int32
+	associateCalls       atomic.Int32
+	dissociateCalls      atomic.Int32
+	listenerID           string
+	certs                []ListenerCertificate
+	calls                []string
+	listErr              error
+	updateErr            error
+	associateErr         error
+	dissociateErr        error
+	updatedCert          string
+	associated           []string
+	dissociated          []string
+	associateDelayPolls  int
+	dissociateDelayPolls int
+	associatePending     map[string]int
+	dissociatePending    map[string]int
 }
 
 func (f *fakeALB) ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error) {
@@ -101,7 +105,32 @@ func (f *fakeALB) ListListenerCertificates(ctx context.Context, listenerID strin
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return append([]ListenerCertificate(nil), f.certs...), nil
+	snapshot := append([]ListenerCertificate(nil), f.certs...)
+	for id, remaining := range f.associatePending {
+		f.associatePending[id] = remaining - 1
+		if remaining-1 <= 0 {
+			delete(f.associatePending, id)
+			for i := range f.certs {
+				if f.certs[i].CertificateID == id {
+					f.certs[i].Status = "Associated"
+				}
+			}
+		}
+	}
+	for id, remaining := range f.dissociatePending {
+		f.dissociatePending[id] = remaining - 1
+		if remaining-1 <= 0 {
+			delete(f.dissociatePending, id)
+			kept := f.certs[:0]
+			for _, cert := range f.certs {
+				if cert.CertificateID != id {
+					kept = append(kept, cert)
+				}
+			}
+			f.certs = kept
+		}
+	}
+	return snapshot, nil
 }
 
 func (f *fakeALB) UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error {
@@ -137,7 +166,15 @@ func (f *fakeALB) AssociateAdditionalCertificatesWithListener(ctx context.Contex
 	}
 	for _, id := range certIdentifiers {
 		if !f.hasCert(id) {
-			f.certs = append(f.certs, ListenerCertificate{CertificateID: id})
+			status := "Associated"
+			if f.associateDelayPolls > 0 {
+				status = "Associating"
+				if f.associatePending == nil {
+					f.associatePending = map[string]int{}
+				}
+				f.associatePending[id] = f.associateDelayPolls
+			}
+			f.certs = append(f.certs, ListenerCertificate{CertificateID: id, Status: status})
 		}
 		f.associated = append(f.associated, id)
 	}
@@ -153,13 +190,25 @@ func (f *fakeALB) DissociateAdditionalCertificatesFromListener(ctx context.Conte
 	if f.dissociateErr != nil {
 		return f.dissociateErr
 	}
-	kept := f.certs[:0]
-	for _, cert := range f.certs {
-		if !slices.Contains(certIdentifiers, cert.CertificateID) || cert.IsDefault {
-			kept = append(kept, cert)
+	if f.dissociateDelayPolls > 0 {
+		if f.dissociatePending == nil {
+			f.dissociatePending = map[string]int{}
 		}
+		for i := range f.certs {
+			if !f.certs[i].IsDefault && slices.Contains(certIdentifiers, f.certs[i].CertificateID) {
+				f.certs[i].Status = "Diassociating"
+				f.dissociatePending[f.certs[i].CertificateID] = f.dissociateDelayPolls
+			}
+		}
+	} else {
+		kept := f.certs[:0]
+		for _, cert := range f.certs {
+			if !slices.Contains(certIdentifiers, cert.CertificateID) || cert.IsDefault {
+				kept = append(kept, cert)
+			}
+		}
+		f.certs = kept
 	}
-	f.certs = kept
 	f.dissociated = append(f.dissociated, certIdentifiers...)
 	return nil
 }
@@ -183,10 +232,10 @@ func (f *fakeALB) defaultCert() string {
 }
 
 func newFakeALB(defaultCert string, additional ...string) *fakeALB {
-	f := &fakeALB{certs: []ListenerCertificate{{CertificateID: defaultCert, IsDefault: true}}}
+	f := &fakeALB{certs: []ListenerCertificate{{CertificateID: defaultCert, IsDefault: true, Status: "Associated"}}}
 	for _, id := range additional {
 		if id != "" {
-			f.certs = append(f.certs, ListenerCertificate{CertificateID: id})
+			f.certs = append(f.certs, ListenerCertificate{CertificateID: id, Status: "Associated"})
 		}
 	}
 	return f
@@ -765,6 +814,126 @@ func TestEnsureHandlesEmptyListenerCertificates(t *testing.T) {
 			t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
 		}
 	})
+}
+
+func TestAdditionalCertWaitsForAsyncAssociateBeforeDissociate(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
+	alb.associateDelayPolls = 1
+	alb.dissociateDelayPolls = 1
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	m.albPollInterval = time.Millisecond
+	m.albSyncTimeout = 200 * time.Millisecond
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wantCalls := []string{"associate:api-new-cn-hangzhou", "dissociate:api-old-cn-hangzhou"}
+	if !reflect.DeepEqual(alb.calls, wantCalls) {
+		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+	}
+	if alb.listCalls.Load() < 5 {
+		t.Fatalf("list calls = %d, want polling across async states", alb.listCalls.Load())
+	}
+	if !alb.hasCert("api-new-cn-hangzhou") || alb.hasCert("api-old-cn-hangzhou") {
+		t.Fatalf("alb certs = %#v", alb.certs)
+	}
+	for _, cert := range alb.certs {
+		if cert.CertificateID == "api-new-cn-hangzhou" && cert.Status != "Associated" {
+			t.Fatalf("new cert status = %q, want Associated", cert.Status)
+		}
+	}
+	st := mustLoadState(t, m)
+	if st.Certificates["api"].PreviousCertIdentifier != "" {
+		t.Fatalf("previous cert not cleared: %#v", st.Certificates["api"])
+	}
+}
+
+func TestAdditionalCertAssociateWaitTimeoutKeepsPrevious(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
+	alb.associateDelayPolls = 1000
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	m.albPollInterval = time.Millisecond
+	m.albSyncTimeout = 20 * time.Millisecond
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+
+	err := m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "等待 ALB 扩展证书生效") {
+		t.Fatalf("ensure error = %v, want 等待 ALB 扩展证书生效", err)
+	}
+	if alb.dissociateCalls.Load() != 0 {
+		t.Fatalf("dissociate calls = %d, want 0", alb.dissociateCalls.Load())
+	}
+	st := mustLoadState(t, m)
+	got := st.Certificates["api"]
+	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "api-old-cn-hangzhou" {
+		t.Fatalf("api state = %#v", got)
+	}
+	if !alb.hasCert("api-old-cn-hangzhou") {
+		t.Fatalf("old cert should remain bound: %#v", alb.certs)
+	}
+}
+
+func TestAdditionalCertDissociateWaitTimeoutRetainsPreviousForRetry(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
+	alb.dissociateDelayPolls = 1000
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	m.albPollInterval = time.Millisecond
+	m.albSyncTimeout = 20 * time.Millisecond
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+
+	err := m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "等待 ALB 旧扩展证书解绑") {
+		t.Fatalf("ensure error = %v, want 等待 ALB 旧扩展证书解绑", err)
+	}
+	st := mustLoadState(t, m)
+	got := st.Certificates["api"]
+	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "api-old-cn-hangzhou" {
+		t.Fatalf("api state after dissociate timeout = %#v", got)
+	}
+	if !alb.hasCert("api-old-cn-hangzhou") {
+		t.Fatalf("old cert should remain until dissociate confirmed: %#v", alb.certs)
+	}
+
+	alb.dissociateDelayPolls = 0
+	alb.dissociatePending = nil
+	for i := range alb.certs {
+		if alb.certs[i].CertificateID == "api-old-cn-hangzhou" {
+			alb.certs[i].Status = "Associated"
+		}
+	}
+	alb.calls = nil
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 {
+		t.Fatalf("calls issuer=%d upload=%d, want 1/1", issuer.calls.Load(), certs.calls.Load())
+	}
+	if !reflect.DeepEqual(alb.calls, []string{"dissociate:api-old-cn-hangzhou"}) {
+		t.Fatalf("second alb calls = %#v", alb.calls)
+	}
+	st = mustLoadState(t, m)
+	if st.Certificates["api"].PreviousCertIdentifier != "" {
+		t.Fatalf("previous cert not cleared: %#v", st.Certificates["api"])
+	}
+	if alb.hasCert("api-old-cn-hangzhou") || !alb.hasCert("api-new-cn-hangzhou") {
+		t.Fatalf("alb certs = %#v", alb.certs)
+	}
 }
 
 func TestRunStopsOnContextCancel(t *testing.T) {

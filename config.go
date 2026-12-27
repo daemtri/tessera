@@ -82,8 +82,16 @@ var certNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 func loadConfigFile(path string) (AppSSLConfig, error) {
 	var fc fileConfig
-	if _, err := toml.DecodeFile(path, &fc); err != nil {
+	md, err := toml.DecodeFile(path, &fc)
+	if err != nil {
 		return AppSSLConfig{}, fmt.Errorf("解析配置文件 %s: %w", path, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, key := range undecoded {
+			keys = append(keys, key.String())
+		}
+		return AppSSLConfig{}, fmt.Errorf("配置 %s 包含未知字段: %s", path, strings.Join(keys, ", "))
 	}
 	region := strings.TrimSpace(fc.ACME.Region)
 	if region == "" {

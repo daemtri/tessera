@@ -152,6 +152,9 @@ func TestLoadConfigFileInvalid(t *testing.T) {
 		{"too-long-domain", "[[certificates]]\nname = \"x\"\ndomains = [\"" + longDomain + "\"]\nzone = \"guizhouxinfu.com\"\n"},
 		{"listener-no-default", "[alb]\nlistener_id = \"lsn-test\"\n[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = false\n"},
 		{"listener-two-defaults", "[alb]\nlistener_id = \"lsn-test\"\n[[certificates]]\nname = \"a\"\ndomains = [\"a.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n[[certificates]]\nname = \"b\"\ndomains = [\"b.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n"},
+		{"unknown-acme-key", "[acme]\nemial = \"admin@example.com\"\n[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
+		{"unknown-alb-key", "[alb]\nlistenerId = \"lsn-test\"\n[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n"},
+		{"unknown-cert-key", "[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefautl = true\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

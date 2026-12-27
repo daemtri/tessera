@@ -97,7 +97,7 @@ go run . -addr 127.0.0.1:8080 -data .\.tmp\data
 
 ```powershell
 # Windows PowerShell（在项目根目录执行）
-.\build.ps1 -Version 1.1.0
+.\build.ps1 -Version 1.1.1
 ```
 
 生成三个目标（`CGO_ENABLED=0`，`-trimpath`，`-s -w`）：
@@ -300,7 +300,7 @@ Get-Content .\data\leads.jsonl -Encoding UTF8 | Select-Object -Last 10 | ForEach
 2. 需要签发/续期时：生成 ACME 订单（该目标全部域名，含 `*.` 通配符）→ 经 Alidns 添加 `_acme-challenge` TXT（主域与 `*.` 会以多条 TXT 共存）→ 查询所有权威 NS 确认生效 → 完成 DNS-01 验证并清理 TXT → 生成 ECDSA P-256 私钥与 CSR → 完成订单。
 3. 将新证书（完整链）与私钥上传到阿里云 CAS（名称 `<name>-<UTC时间>`），获得全局证书 ID，按目标原子写入 `data/ssl-state.json`（v2 格式，权限 0600）后再同步 ALB。
 4. **默认证书目标**：调用 ALB `UpdateListenerAttribute` 切换默认证书。
-5. **扩展（SNI）证书目标**：先调用 `AssociateAdditionalCertificatesWithListener` 关联新证书，成功后再调用 `DissociateAdditionalCertificatesFromListener` 解绑该目标的旧证书；旧证书 ID 保存在状态 `previous_cert_identifier` 中，解绑成功后清空——若关联/解绑失败，下周期只重试同步而不重复签发，且永远不会解绑默认证书或其他目标正在使用的证书。
+5. **扩展（SNI）证书目标**：先调用 `AssociateAdditionalCertificatesWithListener` 关联新证书，并轮询监听证书列表确认状态为 `Associated`（有界超时）后，再调用 `DissociateAdditionalCertificatesFromListener` 解绑该目标的旧证书并轮询确认旧证书已从监听移除；查询监听证书会自动处理 `NextToken` 分页。旧证书 ID 保存在状态 `previous_cert_identifier` 中，旧证书确认移除后才清空——若关联/解绑/等待状态失败，下周期只重试同步而不重复签发，且永远不会解绑默认证书或其他目标正在使用的证书。
 6. 旧版 v1 单证书状态文件会被视为无状态并重新签发为 v2；CAS 历史证书不自动删除。
 7. `acme-account.key`（ACME 账户私钥）与 `ssl-state.json` 均保存在 `-data` 目录（0600），证书私钥不落盘。
 
@@ -448,7 +448,7 @@ set -a; . /mnt/app/website/aliyun.env; set +a
 
 2026-12-27 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上实际验证：
 
-- Linux amd64 二进制 v1.1.0 通过 systemd 运行，`/api/healthz` 返回 200；
+- Linux amd64 二进制 v1.1.1 通过 systemd 运行，`/api/healthz` 返回 200；
 - Let's Encrypt Staging 与生产环境 DNS-01 自动签发均成功；生产证书为泛域名证书，SAN 覆盖 `guizhouxinfu.com` 与 `*.guizhouxinfu.com`，验证 TXT 记录自动清理；
 - 通过 `openssl s_client` 以 `guizhouxinfu.com` 与 `api.guizhouxinfu.com` 作为 SNI 连接 ALB，均返回该泛域名证书；
 - 线上 `config.toml` 位于 `/mnt/app/website/config.toml`（0644），凭证位于 `/mnt/app/website/aliyun.env`（0600），状态文件 v2 位于 `/mnt/app/website/data/ssl-state.json`（0600）；旧 `/etc/xinfu-site` 已清理；

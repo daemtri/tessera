@@ -259,37 +259,54 @@ func (c *AliyunClient) UploadUserCertificate(ctx context.Context, name, certPEM,
 type ListenerCertificate struct {
 	CertificateID string
 	IsDefault     bool
+	Status        string
 }
 
 func (c *AliyunClient) ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error) {
-	res, err := c.callRPC(ctx, c.endpoints.alb, albVersion, "ListListenerCertificates", map[string]string{
-		"ListenerId": listenerID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	raw, ok := res["Certificates"]
-	if !ok {
-		return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应缺少 Certificates")
-	}
-	list, ok := raw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应 Certificates 格式无效")
-	}
-	certs := make([]ListenerCertificate, 0, len(list))
-	for _, item := range list {
-		entry, ok := item.(map[string]any)
+	certs := make([]ListenerCertificate, 0)
+	nextToken := ""
+	for page := 0; page < 100; page++ {
+		params := map[string]string{
+			"ListenerId": listenerID,
+			"MaxResults": "100",
+		}
+		if nextToken != "" {
+			params["NextToken"] = nextToken
+		}
+		res, err := c.callRPC(ctx, c.endpoints.alb, albVersion, "ListListenerCertificates", params)
+		if err != nil {
+			return nil, err
+		}
+		raw, ok := res["Certificates"]
 		if !ok {
-			return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应证书条目格式无效")
+			return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应缺少 Certificates")
 		}
-		certID := anyToString(entry["CertificateId"])
-		if certID == "" {
-			return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应缺少 CertificateId")
+		list, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应 Certificates 格式无效")
 		}
-		isDefault, _ := entry["IsDefault"].(bool)
-		certs = append(certs, ListenerCertificate{CertificateID: certID, IsDefault: isDefault})
+		for _, item := range list {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应证书条目格式无效")
+			}
+			certID := anyToString(entry["CertificateId"])
+			if certID == "" {
+				return nil, fmt.Errorf("阿里云 ListListenerCertificates 响应缺少 CertificateId")
+			}
+			isDefault, _ := entry["IsDefault"].(bool)
+			certs = append(certs, ListenerCertificate{
+				CertificateID: certID,
+				IsDefault:     isDefault,
+				Status:        anyToString(entry["Status"]),
+			})
+		}
+		nextToken = anyToString(res["NextToken"])
+		if nextToken == "" {
+			return certs, nil
+		}
 	}
-	return certs, nil
+	return nil, fmt.Errorf("阿里云 ListListenerCertificates 分页数量超过上限")
 }
 
 func additionalCertificateParams(listenerID string, certIdentifiers []string) map[string]string {

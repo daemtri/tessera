@@ -32,7 +32,7 @@
   3. 否则回退到旧的 `-ssl-domain` 单证书参数（向后兼容）；两者都未启用则不开启自动 SSL。
 - 若显式指定了 `-ssl-domain` 且同时存在 `config.toml`，以 `config.toml` 为准并在日志中提示忽略旧参数；实现中通过单一的 SSL 目标构建函数处理。
 - TOML 解析库：`github.com/BurntSushi/toml`（选择支持 Go 1.24 的版本）。
-- 解析或校验失败：记录 `ERROR` 日志并跳过自动 SSL 管理（网站 HTTP 继续运行，不影响已有 ALB 证书）；不因配置文件错误让整站退出。
+- 解析或校验失败（含 TOML 未知字段）：记录 `ERROR` 日志并跳过自动 SSL 管理（网站 HTTP 继续运行，不影响已有 ALB 证书）；不因配置文件错误让整站退出。
 
 示例（本次生产泛域名配置）：
 
@@ -156,10 +156,10 @@ type sslALB interface {
 
 - **默认证书目标**（`Default=true`）：当前默认证书与目标不一致时调用 `UpdateListenerAttribute` 切换。
 - **扩展证书目标**：
-  1. 查询监听全部证书；若目标新证书未在监听绑定列表，调用 `AssociateAdditionalCertificatesWithListener` 绑定新证书；
-  2. 绑定成功后，若该目标旧证书存在、不同于新证书、且不是当前默认证书、未被其他目标使用，调用 `DissociateAdditionalCertificatesFromListener` 解绑旧证书；
-  3. 永远先关联新证书再解绑旧证书，避免出现证书空档；
-  4. 旧证书 ID 保存在状态 `previous_cert_identifier` 中，解绑成功后清空；续期时若绑定/解绑失败，下个周期用同一状态重试同步，不重复签发。
+  1. 分页查询监听全部证书（`NextToken`/`MaxResults`）；若目标新证书未在监听绑定列表，调用 `AssociateAdditionalCertificatesWithListener` 绑定新证书，并轮询列表直到证书状态为 `Associated`（有界超时）后才继续；
+  2. 新证书确认生效后，若该目标旧证书存在、不同于新证书、且不是当前默认证书、未被其他目标使用，调用 `DissociateAdditionalCertificatesFromListener` 解绑旧证书，并轮询直到旧证书从监听列表消失；
+  3. 永远先关联新证书并确认生效，再解绑旧证书，避免出现证书空档；
+  4. 旧证书 ID 保存在状态 `previous_cert_identifier` 中，仅当旧证书确认解绑完成后才清空；续期时若绑定/解绑/等待状态失败，下个周期用同一状态重试同步，不重复签发。
 - 每次续期先保存新证书状态再同步 ALB；ALB 同步失败时状态已保存，下一周期重试同步而不重复签发。
 - 同步顺序：默认证书目标优先，随后扩展证书目标。
 - 每轮检查后记录各目标结果（成功/失败/跳过）。
