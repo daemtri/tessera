@@ -1,4 +1,3 @@
-(function () {
   var MAX_CONTACT_BYTES = 16 * 1024;
   var BAD_REQUEST = "请求格式有误，请刷新页面后重试。";
   var VALIDATION_ERROR = "请检查表单中标出的内容。";
@@ -141,9 +140,32 @@
     return false;
   }
 
+  function utf8Length(s) {
+    var bytes = 0;
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {
+        var next = s.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
   module.exports = {
     post: function (ctx) {
-      if (typeof ctx.bodyText === "string" && ctx.bodyText.length > MAX_CONTACT_BYTES) {
+      if (typeof ctx.bodyText === "string" && utf8Length(ctx.bodyText) > MAX_CONTACT_BYTES) {
         return ctx.json(413, { ok: false, error: "提交内容过长，请精简后重试。" });
       }
       if (ctx.bodyError) {
@@ -188,4 +210,3 @@
       return ctx.json(200, { ok: true, id: newLeadID() });
     }
   };
-})();

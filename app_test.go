@@ -44,3 +44,24 @@ func TestHTTPSRedirect(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeBaseURL(t *testing.T) {
+	valid := map[string]string{
+		" https://guizhouxinfu.com/ ": "https://guizhouxinfu.com",
+		"http://a.com//":              "http://a.com",
+		"https://a.com":               "https://a.com",
+		"":                            "",
+		"   ":                         "",
+	}
+	for raw, want := range valid {
+		got, err := normalizeBaseURL(raw)
+		if err != nil || got != want {
+			t.Fatalf("normalizeBaseURL(%q) = %q, %v; want %q", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"ftp://a.com", "guizhouxinfu.com", "https://", "https://a.com/path"} {
+		if got, err := normalizeBaseURL(raw); err == nil {
+			t.Fatalf("normalizeBaseURL(%q) = %q, want error", raw, got)
+		}
+	}
+}

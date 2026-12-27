@@ -73,6 +73,12 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	normalizedBaseURL, err := normalizeBaseURL(*baseURL)
+	if err != nil {
+		logger.Error("base-url 无效", "base_url", *baseURL, "err", err)
+		os.Exit(1)
+	}
+
 	exePath, exeErr := os.Executable()
 	if exeErr != nil {
 		logger.Warn("获取可执行文件路径失败，无法自动发现 config.toml", "err", exeErr)
@@ -131,7 +137,7 @@ func main() {
 		}
 	}
 	siteServer := NewSiteServer(ServerConfig{
-		BaseURL:    *baseURL,
+		BaseURL:    normalizedBaseURL,
 		TrustProxy: *trustProxy,
 		Version:    version,
 		SitesRoot:  sitesRoot,
@@ -178,5 +184,6 @@ func main() {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("优雅关闭超时", "err", err)
 		}
+		siteServer.Stop()
 	}
 }

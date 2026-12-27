@@ -3,13 +3,33 @@ package main
 import (
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
 func firstHeaderToken(raw string) string {
 	return strings.TrimSpace(strings.Split(raw, ",")[0])
+}
+
+func normalizeBaseURL(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return "", nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("base-url 无效: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("base-url 必须以 http:// 或 https:// 开头并包含主机名")
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("base-url 不能包含路径、查询或锚点")
+	}
+	return s, nil
 }
 
 // httpsRedirectHandler sends plain-HTTP proxy requests to the canonical HTTPS URL.
