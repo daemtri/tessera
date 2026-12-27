@@ -57,6 +57,11 @@ type siteRuntime struct {
 	mu          sync.RWMutex
 	active      *runtimeInstance
 	stopped     bool
+
+	watchMu   sync.Mutex
+	watched   map[string]struct{}
+	watchStop chan struct{}
+	watchDone chan struct{}
 }
 
 func newSiteRuntime(cfg runtimeConfig) *siteRuntime {
@@ -86,6 +91,7 @@ func newSiteRuntime(cfg runtimeConfig) *siteRuntime {
 		log:         cfg.Logger,
 		siteDir:     siteDir,
 		realSiteDir: realDir,
+		watched:     make(map[string]struct{}),
 	}
 }
 
@@ -106,8 +112,10 @@ func (rt *siteRuntime) Load() error {
 	}
 	if err := inst.loadScript(); err != nil {
 		inst.stop()
+		rt.updateWatched(inst.loader.watchFiles(), false)
 		return err
 	}
+	attemptFiles := inst.loader.watchFiles()
 
 	rt.mu.Lock()
 	if rt.stopped {
@@ -123,7 +131,105 @@ func (rt *siteRuntime) Load() error {
 	if old != nil {
 		old.stop()
 	}
+	rt.updateWatched(attemptFiles, true)
 	return nil
+}
+
+func (rt *siteRuntime) updateWatched(files []string, replace bool) {
+	rt.watchMu.Lock()
+	defer rt.watchMu.Unlock()
+	if replace || rt.watched == nil {
+		rt.watched = make(map[string]struct{})
+	}
+	for _, f := range files {
+		if strings.TrimSpace(f) == "" {
+			continue
+		}
+		rt.watched[filepath.Clean(f)] = struct{}{}
+	}
+}
+
+func (rt *siteRuntime) watchFingerprint() string {
+	rt.watchMu.Lock()
+	paths := make([]string, 0, len(rt.watched))
+	for p := range rt.watched {
+		paths = append(paths, p)
+	}
+	rt.watchMu.Unlock()
+	sort.Strings(paths)
+	var b strings.Builder
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			b.WriteString(p)
+			b.WriteString("|missing\n")
+			continue
+		}
+		fmt.Fprintf(&b, "%s|%d|%d\n", p, info.ModTime().UnixNano(), info.Size())
+	}
+	return b.String()
+}
+
+func (rt *siteRuntime) StartWatcher() {
+	rt.mu.RLock()
+	stopped := rt.stopped
+	rt.mu.RUnlock()
+	if stopped {
+		return
+	}
+	rt.watchMu.Lock()
+	if rt.watchStop != nil {
+		rt.watchMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	rt.watchStop = stopCh
+	rt.watchDone = doneCh
+	interval := rt.cfg.WatchInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	rt.watchMu.Unlock()
+
+	initial := rt.watchFingerprint()
+	go rt.watchLoop(interval, initial, stopCh, doneCh)
+}
+
+func (rt *siteRuntime) watchLoop(interval time.Duration, last string, stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			fp := rt.watchFingerprint()
+			if fp == last {
+				continue
+			}
+			if err := rt.Load(); err != nil {
+				rt.log.Error("站点 JS 热重载失败", "site", rt.cfg.SiteID, "err", err)
+			}
+			last = rt.watchFingerprint()
+		}
+	}
+}
+
+func (rt *siteRuntime) stopWatcher() {
+	rt.watchMu.Lock()
+	stopCh := rt.watchStop
+	done := rt.watchDone
+	rt.watchStop = nil
+	rt.watchDone = nil
+	rt.watchMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (rt *siteRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -151,6 +257,7 @@ func (rt *siteRuntime) Stop() {
 	active := rt.active
 	rt.active = nil
 	rt.mu.Unlock()
+	rt.stopWatcher()
 	if active != nil {
 		active.stop()
 	}

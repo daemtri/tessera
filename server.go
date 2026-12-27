@@ -112,6 +112,7 @@ func isAPIPath(p string) bool {
 
 type siteRegistry struct {
 	mu            sync.RWMutex
+	scanMu        sync.Mutex
 	root          string
 	log           *slog.Logger
 	byHost        map[string]*staticSite
@@ -204,6 +205,11 @@ func (r *siteRegistry) reload() {
 	r.def = newDef
 	if r.now != nil {
 		r.lastScan = r.now()
+	} else {
+		r.lastScan = time.Now()
+	}
+	for _, site := range newSites {
+		site.rt.StartWatcher()
 	}
 }
 
@@ -218,6 +224,24 @@ func (r *siteRegistry) stop() {
 	r.def = nil
 }
 
+func (r *siteRegistry) rescanIfStale() {
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+	r.mu.RLock()
+	interval := r.scanInterval
+	nowFn := r.now
+	last := r.lastScan
+	r.mu.RUnlock()
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
+	}
+	if interval > 0 && !last.IsZero() && now.Sub(last) < interval {
+		return
+	}
+	r.reload()
+}
+
 func (r *siteRegistry) match(host string) *staticSite {
 	r.mu.RLock()
 	site := r.byHost[host]
@@ -225,7 +249,7 @@ func (r *siteRegistry) match(host string) *staticSite {
 	if site != nil {
 		return site
 	}
-	r.reload()
+	r.rescanIfStale()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if site = r.byHost[host]; site != nil {

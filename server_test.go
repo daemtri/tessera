@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeSite(t *testing.T, root, id string, meta SiteRuntimeMeta, files map[string]string) {
@@ -49,9 +50,10 @@ func writeSite(t *testing.T, root, id string, meta SiteRuntimeMeta, files map[st
 func newTestServer(t *testing.T, root string, modify ...func(*ServerConfig)) *SiteServer {
 	t.Helper()
 	cfg := ServerConfig{
-		SitesRoot: root,
-		Version:   "test-ver",
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SitesRoot:    root,
+		Version:      "test-ver",
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		scanInterval: time.Nanosecond,
 	}
 	for _, fn := range modify {
 		fn(&cfg)
@@ -399,5 +401,108 @@ func TestSiteServerMissingIndexReturns500(t *testing.T) {
 	}
 	if body := decodeServerJSON(t, rec); body["ok"] != false || body["error"] != "站点服务不可用" {
 		t.Fatalf("missing index api body = %#v", body)
+	}
+}
+
+func TestSiteServerHotReloadThroughServer(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "site-a", SiteRuntimeMeta{Hosts: []string{"a.com"}}, map[string]string{
+		"public/index.html": "home",
+		"index.js":          `app.static("/", "public"); app.get("/api/v", function () { return { version: "v1" }; });`,
+	})
+	h := newTestServer(t, root, func(c *ServerConfig) { c.watchInterval = 20 * time.Millisecond }).Handler()
+	if got := decodeServerJSON(t, doRequest(h, http.MethodGet, "a.com", "/api/v", nil)); got["version"] != "v1" {
+		t.Fatalf("initial /api/v = %#v", got)
+	}
+	writeRuntimeFileChanged(t, filepath.Join(root, "site-a"), "index.js",
+		`app.static("/", "public"); app.get("/api/v", function () { return { version: "v2" }; });`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := doRequest(h, http.MethodGet, "a.com", "/api/v", nil)
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		return json.Unmarshal(rec.Body.Bytes(), &got) == nil && got["version"] == "v2"
+	})
+
+	root2 := t.TempDir()
+	writeSite(t, root2, "broken", SiteRuntimeMeta{Hosts: []string{"broken.local"}}, map[string]string{
+		"public/index.html": "home",
+		"index.js":          `app.get("/api/x", function () {`,
+	})
+	h2 := newTestServer(t, root2, func(c *ServerConfig) { c.watchInterval = 20 * time.Millisecond }).Handler()
+	if rec := doRequest(h2, http.MethodGet, "broken.local", "/api/x", nil); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("broken site /api/x => %d, want 500", rec.Code)
+	}
+	writeRuntimeFileChanged(t, filepath.Join(root2, "broken"), "index.js",
+		`app.get("/api/x", function () { return { ok: true }; });`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := doRequest(h2, http.MethodGet, "broken.local", "/api/x", nil)
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		return json.Unmarshal(rec.Body.Bytes(), &got) == nil && got["ok"] == true
+	})
+}
+
+func TestSiteRegistryRescanThrottleAndRemoval(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "site-a", SiteRuntimeMeta{Hosts: []string{"a.com"}}, map[string]string{
+		"public/index.html": "A-home",
+	})
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv := newTestServer(t, root, func(c *ServerConfig) {
+		c.scanInterval = time.Hour
+		c.Logger = logger
+	})
+	h := srv.Handler()
+
+	fakeNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.Local)
+	srv.registry.mu.Lock()
+	srv.registry.now = func() time.Time { return fakeNow }
+	srv.registry.lastScan = fakeNow
+	srv.registry.mu.Unlock()
+
+	writeSite(t, root, "site-c", SiteRuntimeMeta{Hosts: []string{"c.com"}}, map[string]string{
+		"public/index.html": "C-home",
+	})
+	if rec := doRequest(h, http.MethodGet, "c.com", "/", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("immediate unknown host should not rescan within interval: %d %q", rec.Code, rec.Body.String())
+	}
+	fakeNow = fakeNow.Add(2 * time.Hour)
+	if rec := doRequest(h, http.MethodGet, "c.com", "/", nil); rec.Code != http.StatusOK || rec.Body.String() != "C-home" {
+		t.Fatalf("rescan after interval => %d %q", rec.Code, rec.Body.String())
+	}
+
+	writeSite(t, root, "site-d", SiteRuntimeMeta{Hosts: []string{"d.com"}}, map[string]string{
+		"public/index.html": "D-home",
+		"index.js":          `app.static("/", "public"); app.every(10, function () { console.log("d-tick"); });`,
+	})
+	fakeNow = fakeNow.Add(2 * time.Hour)
+	if rec := doRequest(h, http.MethodGet, "d.com", "/", nil); rec.Code != http.StatusOK || rec.Body.String() != "D-home" {
+		t.Fatalf("discover d.com => %d %q", rec.Code, rec.Body.String())
+	}
+	waitFor(t, 2*time.Second, func() bool { return strings.Contains(logBuf.String(), "d-tick") })
+	if err := os.Remove(filepath.Join(root, "site-d", "site.json")); err != nil {
+		t.Fatal(err)
+	}
+	fakeNow = fakeNow.Add(2 * time.Hour)
+	if rec := doRequest(h, http.MethodGet, "trigger.invalid", "/", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("trigger rescan unknown host => %d, want 404", rec.Code)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "site-d")); err != nil {
+		t.Fatalf("remove site-d after rescan: %v", err)
+	}
+	if rec := doRequest(h, http.MethodGet, "d.com", "/", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("removed site host => %d, want 404", rec.Code)
+	}
+	time.Sleep(30 * time.Millisecond)
+	before := strings.Count(logBuf.String(), "d-tick")
+	time.Sleep(60 * time.Millisecond)
+	after := strings.Count(logBuf.String(), "d-tick")
+	if after != before {
+		t.Fatalf("removed site timer kept firing: before=%d after=%d", before, after)
 	}
 }

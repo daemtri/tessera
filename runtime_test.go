@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -742,4 +743,224 @@ func TestRuntimeLoadFailureKeepsOld(t *testing.T) {
 	}
 	rt.Stop()
 	rt.Stop()
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met before timeout")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func writeRuntimeFileChanged(t *testing.T, dir, rel, content string, tick int) {
+	t.Helper()
+	path := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Duration(tick+1) * time.Minute)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeWatcherHotReload(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+var starts = 0;
+starts++;
+app.every(10, function () { console.log("old-tick"); });
+app.get("/api/v", function () { return { version: "v1", starts: starts }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	})
+	rt.StartWatcher()
+	if got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/v", "", "")); got["version"] != "v1" || got["starts"] != float64(1) {
+		t.Fatalf("initial version = %#v", got)
+	}
+	waitFor(t, 2*time.Second, func() bool { return strings.Contains(logBuf.String(), "old-tick") })
+
+	writeRuntimeFileChanged(t, dir, "index.js", `
+var starts = 0;
+starts++;
+app.get("/api/v", function () { return { version: "v2", starts: starts }; });`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/v", "", "")
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		if json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+			return false
+		}
+		return got["version"] == "v2" && got["starts"] == float64(1)
+	})
+	time.Sleep(30 * time.Millisecond)
+	before := strings.Count(logBuf.String(), "old-tick")
+	time.Sleep(60 * time.Millisecond)
+	after := strings.Count(logBuf.String(), "old-tick")
+	if after != before {
+		t.Fatalf("old runtime timer kept firing after reload: before=%d after=%d", before, after)
+	}
+}
+
+func TestRuntimeWatcherModuleChangeAndFailureRetainsOld(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+var hits = 0;
+var msg = require("./lib/msg");
+app.get("/api/msg", function () { hits++; return { msg: msg, hits: hits }; });`,
+		"lib/msg.js": `module.exports = "one";`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	})
+	rt.StartWatcher()
+	if got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/msg", "", "")); got["msg"] != "one" {
+		t.Fatalf("initial msg = %#v", got)
+	}
+
+	writeRuntimeFileChanged(t, dir, "lib/msg.js", `module.exports = "two";`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/msg", "", "")
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		return json.Unmarshal(rec.Body.Bytes(), &got) == nil && got["msg"] == "two"
+	})
+	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/msg", "", ""))
+	if got["msg"] != "two" || got["hits"] != float64(2) {
+		t.Fatalf("module reload state = %#v", got)
+	}
+
+	writeRuntimeFileChanged(t, dir, "index.js", `app.get("/api/msg", function () {`, 2)
+	waitFor(t, 3*time.Second, func() bool { return strings.Contains(logBuf.String(), "热重载失败") })
+	got = decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/msg", "", ""))
+	if got["msg"] != "two" || got["hits"] != float64(3) {
+		t.Fatalf("failed reload should keep old runtime state: %#v", got)
+	}
+
+	writeRuntimeFileChanged(t, dir, "index.js", `
+var hits = 0;
+var msg = require("./lib/msg");
+app.get("/api/msg", function () { hits++; return { msg: msg, hits: hits, fixed: true }; });`, 3)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/msg", "", "")
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		return json.Unmarshal(rec.Body.Bytes(), &got) == nil && got["fixed"] == true && got["hits"] == float64(1)
+	})
+
+	if err := os.Remove(filepath.Join(dir, "lib", "msg.js")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		return strings.Count(logBuf.String(), "热重载失败") >= 2
+	})
+	got = decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/msg", "", ""))
+	if got["fixed"] != true {
+		t.Fatalf("deleted module should keep old runtime: %#v", got)
+	}
+	writeRuntimeFileChanged(t, dir, "lib/msg.js", `module.exports = "three";`, 4)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/msg", "", "")
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		return json.Unmarshal(rec.Body.Bytes(), &got) == nil && got["msg"] == "three"
+	})
+}
+
+func TestRuntimeWatcherMissingModuleAppears(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `app.get("/api/old", function () { return { old: true }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	})
+	rt.StartWatcher()
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/old", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("initial /api/old => %d", rec.Code)
+	}
+	writeRuntimeFileChanged(t, dir, "index.js", `
+var m = require("./lib/newmod");
+app.get("/api/new", function () { return { value: m }; });`, 1)
+	waitFor(t, 3*time.Second, func() bool { return strings.Contains(logBuf.String(), "热重载失败") })
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/old", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("old runtime should stay after missing module failure: %d", rec.Code)
+	}
+	writeRuntimeFileChanged(t, dir, "lib/newmod.js", `module.exports = "created";`, 2)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/new", "", "")
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		var got map[string]any
+		return json.Unmarshal(rec.Body.Bytes(), &got) == nil && got["value"] == "created"
+	})
+}
+
+func TestRuntimeStopStopsWatcherAndTimers(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+app.every(10, function () { console.log("tick-log"); });
+app.get("/api/x", function () { return { ok: true }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.WatchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	})
+	rt.StartWatcher()
+	waitFor(t, 2*time.Second, func() bool { return strings.Contains(logBuf.String(), "tick-log") })
+	rt.Stop()
+	before := strings.Count(logBuf.String(), "tick-log")
+	writeRuntimeFileChanged(t, dir, "index.js", `app.get("/api/x", function () { return { ok: false }; });`, 1)
+	time.Sleep(80 * time.Millisecond)
+	after := strings.Count(logBuf.String(), "tick-log")
+	if after != before {
+		t.Fatalf("timer fired after Stop: before=%d after=%d", before, after)
+	}
 }
