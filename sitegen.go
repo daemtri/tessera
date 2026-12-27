@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"html/template"
 	"io/fs"
 	"net/url"
 	"os"
@@ -17,7 +14,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -29,25 +25,18 @@ type SiteMeta struct {
 	Default bool     `toml:"default"`
 }
 
-type SitePage struct {
-	Path        string `toml:"path"`
-	Template    string `toml:"template"`
-	Title       string `toml:"title"`
-	Description string `toml:"description"`
-	BodyClass   string `toml:"body_class"`
-	JSONLD      string `toml:"jsonld"`
-}
-
 type SiteSource struct {
-	Site  SiteMeta
-	Pages []SitePage
-	Data  map[string]any
+	Site SiteMeta
+	Data map[string]any
 }
 
 type SiteRuntimeMeta struct {
-	ID      string   `json:"id"`
-	Hosts   []string `json:"hosts"`
-	Default bool     `json:"default"`
+	ID           string         `json:"id"`
+	Hosts        []string       `json:"hosts"`
+	Default      bool           `json:"default"`
+	BaseURL      string         `json:"base_url,omitempty"`
+	AssetVersion string         `json:"asset_version,omitempty"`
+	Data         map[string]any `json:"data,omitempty"`
 }
 
 var siteIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -111,64 +100,17 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s [site].default 必须是布尔值", tomlPath)
 	}
-
-	pagesRaw, ok := raw["pages"].([]map[string]any)
-	if !ok || len(pagesRaw) == 0 {
-		return nil, fmt.Errorf("%s 至少需要一个 [[pages]]", tomlPath)
-	}
-	pages := make([]SitePage, 0, len(pagesRaw))
-	seenPaths := map[string]bool{}
-	for idx, pageRaw := range pagesRaw {
-		for key := range pageRaw {
-			switch key {
-			case "path", "template", "title", "description", "body_class", "jsonld":
-			default:
-				return nil, fmt.Errorf("%s [[pages]] 第 %d 项包含未知字段 %q", tomlPath, idx+1, key)
-			}
-		}
-		pagePath, err := rawString(pageRaw, "path", true)
-		if err != nil {
-			return nil, fmt.Errorf("%s [[pages]] 第 %d 项缺少 path", tomlPath, idx+1)
-		}
-		if err := validatePagePath(pagePath); err != nil {
-			return nil, fmt.Errorf("%s [[pages]] 第 %d 项 path %q 无效: %w", tomlPath, idx+1, pagePath, err)
-		}
-		if seenPaths[pagePath] {
-			return nil, fmt.Errorf("%s [[pages]] path %q 重复", tomlPath, pagePath)
-		}
-		seenPaths[pagePath] = true
-		templateName, _ := rawString(pageRaw, "template", false)
-		if templateName == "" || !strings.HasSuffix(templateName, ".html") || strings.ContainsAny(templateName, "/\\") || strings.Contains(templateName, "..") {
-			return nil, fmt.Errorf("%s [[pages]] path %q 的 template 无效", tomlPath, pagePath)
-		}
-		templatePath := filepath.Join(siteDir, "templates", templateName)
-		if info, err := os.Stat(templatePath); err != nil || info.IsDir() {
-			return nil, fmt.Errorf("%s [[pages]] path %q 的模板 %q 不存在", tomlPath, pagePath, templateName)
-		}
-		title, _ := rawString(pageRaw, "title", false)
-		description, _ := rawString(pageRaw, "description", false)
-		bodyClass, _ := rawString(pageRaw, "body_class", false)
-		if title == "" || description == "" || bodyClass == "" {
-			return nil, fmt.Errorf("%s [[pages]] path %q 需要填写 title/description/body_class", tomlPath, pagePath)
-		}
-		jsonld, _ := rawString(pageRaw, "jsonld", false)
-		pages = append(pages, SitePage{
-			Path:        pagePath,
-			Template:    templateName,
-			Title:       title,
-			Description: description,
-			BodyClass:   bodyClass,
-			JSONLD:      jsonld,
-		})
+	if _, exists := raw["pages"]; exists {
+		return nil, fmt.Errorf("%s 不再支持 [[pages]]；请在站点 index.js 中注册路由并渲染模板", tomlPath)
 	}
 
 	data := make(map[string]any, len(raw))
 	for key, value := range raw {
-		if key == "site" || key == "pages" {
+		if key == "site" {
 			continue
 		}
 		if reservedPageFields[key] {
-			return nil, fmt.Errorf("%s 顶层字段 %q 与生成器保留字段冲突", tomlPath, key)
+			return nil, fmt.Errorf("%s 顶层字段 %q 与模板保留字段冲突", tomlPath, key)
 		}
 		data[key] = value
 	}
@@ -180,8 +122,7 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 			BaseURL: baseURL,
 			Default: defaultSite,
 		},
-		Pages: pages,
-		Data:  data,
+		Data: data,
 	}, nil
 }
 
@@ -256,36 +197,6 @@ func validateBaseURL(raw string) error {
 	return nil
 }
 
-func validatePagePath(p string) error {
-	if p == "" || !strings.HasPrefix(p, "/") {
-		return errors.New("必须以 / 开头")
-	}
-	if p == "/api" || strings.HasPrefix(p, "/api/") {
-		return errors.New("/api 路径保留给服务端接口")
-	}
-	if strings.Contains(p, "..") || strings.ContainsAny(p, "\\\x00?#") {
-		return errors.New("包含非法字符")
-	}
-	if p != "/" && strings.HasSuffix(p, "/") {
-		return errors.New("非根路径不能以 / 结尾")
-	}
-	if path.Clean(p) != p {
-		return errors.New("路径未规范化")
-	}
-	return nil
-}
-
-func pageOutputPath(pagePath string) string {
-	switch pagePath {
-	case "/":
-		return "index.html"
-	case "/404":
-		return "404.html"
-	default:
-		return strings.TrimPrefix(pagePath, "/") + "/index.html"
-	}
-}
-
 func isSubpath(parent, child string) bool {
 	rel, err := filepath.Rel(parent, child)
 	if err != nil {
@@ -321,18 +232,6 @@ func generateSite(siteDir, outDir string) error {
 		return fmt.Errorf("站点缺少根目录 index.js: %s", absSite)
 	}
 
-	tplFiles, err := filepath.Glob(filepath.Join(absSite, "templates", "*.html"))
-	if err != nil {
-		return err
-	}
-	if len(tplFiles) == 0 {
-		return fmt.Errorf("%s 下没有模板文件", filepath.Join(absSite, "templates"))
-	}
-	tpl, err := template.New("site").ParseFiles(tplFiles...)
-	if err != nil {
-		return fmt.Errorf("解析模板: %w", err)
-	}
-
 	parent := filepath.Dir(absOut)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
@@ -355,53 +254,31 @@ func generateSite(siteDir, outDir string) error {
 	if err := os.MkdirAll(publicDir, 0o755); err != nil {
 		return err
 	}
-	assetVersion, err := copyStaticAndHash(filepath.Join(absSite, "static"), filepath.Join(publicDir, "static"))
+	seenPublic := map[string]bool{}
+	if err := copyTreeTo(filepath.Join(absSite, "static"), publicDir, "static", seenPublic); err != nil {
+		return err
+	}
+	if err := copyTreeTo(filepath.Join(absSite, "public"), publicDir, "", seenPublic); err != nil {
+		return err
+	}
+	assetVersion, err := hashPublicDir(publicDir)
 	if err != nil {
+		return err
+	}
+	if err := copyTemplates(filepath.Join(absSite, "templates"), filepath.Join(stage, "templates")); err != nil {
 		return err
 	}
 	if err := copyJSModules(absSite, stage); err != nil {
 		return err
 	}
 
-	now := time.Now()
-	base := src.Site.BaseURL
-	ogImage := base + "/static/img/og-cover.png"
-	for _, page := range src.Pages {
-		data := make(map[string]any, len(src.Data)+10)
-		for k, v := range src.Data {
-			data[k] = v
-		}
-		data["Title"] = page.Title
-		data["Desc"] = page.Description
-		data["Path"] = page.Path
-		data["Canonical"] = base + page.Path
-		data["BaseURL"] = base
-		data["AssetVersion"] = assetVersion
-		data["BodyClass"] = page.BodyClass
-		data["JSONLD"] = template.JS(page.JSONLD)
-		data["Year"] = now.Year()
-		data["OGImage"] = ogImage
-
-		var buf bytes.Buffer
-		if err := tpl.ExecuteTemplate(&buf, page.Template, data); err != nil {
-			return fmt.Errorf("渲染页面 %s（模板 %s）: %w", page.Path, page.Template, err)
-		}
-		outPath := filepath.Join(publicDir, filepath.FromSlash(pageOutputPath(page.Path)))
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(outPath, buf.Bytes(), 0o644); err != nil {
-			return err
-		}
-	}
-
-	if err := writeSitemapAndRobots(publicDir, src, now); err != nil {
-		return err
-	}
 	metaBytes, err := json.MarshalIndent(SiteRuntimeMeta{
-		ID:      src.Site.ID,
-		Hosts:   src.Site.Hosts,
-		Default: src.Site.Default,
+		ID:           src.Site.ID,
+		Hosts:        src.Site.Hosts,
+		Default:      src.Site.Default,
+		BaseURL:      src.Site.BaseURL,
+		AssetVersion: assetVersion,
+		Data:         src.Data,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -435,18 +312,18 @@ func generateSite(siteDir, outDir string) error {
 	return nil
 }
 
-func copyStaticAndHash(srcDir, dstDir string) (string, error) {
-	info, err := os.Stat(srcDir)
-	if err != nil || !info.IsDir() {
-		return "", fmt.Errorf("站点静态目录 %s 不存在", srcDir)
+func copyTreeTo(srcDir, dstRoot, prefix string, seen map[string]bool) error {
+	info, err := os.Lstat(srcDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	type staticFile struct {
-		rel  string
-		abs  string
-		data []byte
+	if err != nil {
+		return err
 	}
-	var files []staticFile
-	err = filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("静态源路径必须是普通目录: %s", srcDir)
+	}
+	return filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -457,31 +334,112 @@ func copyStaticAndHash(srcDir, dstDir string) (string, error) {
 		if err != nil {
 			return err
 		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("静态文件不能是符号链接或特殊文件: %s", filepath.ToSlash(rel))
+		}
+		relSlash := filepath.ToSlash(rel)
+		outRel := relSlash
+		if prefix != "" {
+			outRel = path.Join(prefix, relSlash)
+		}
+		if seen[outRel] {
+			return fmt.Errorf("静态输出路径冲突: public/%s", outRel)
+		}
+		seen[outRel] = true
 		data, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		files = append(files, staticFile{rel: filepath.ToSlash(rel), abs: p, data: data})
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
-	h := sha256.New()
-	for _, f := range files {
-		_, _ = h.Write([]byte(f.rel))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(f.data)
-		dst := filepath.Join(dstDir, filepath.FromSlash(f.rel))
+		dst := filepath.Join(dstRoot, filepath.FromSlash(outRel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o644)
+	})
+}
+
+func hashPublicDir(publicDir string) (string, error) {
+	h := sha256.New()
+	if info, err := os.Stat(publicDir); err == nil && info.IsDir() {
+		type pubFile struct {
+			rel  string
+			data []byte
+		}
+		var files []pubFile
+		err := filepath.WalkDir(publicDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(publicDir, p)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			files = append(files, pubFile{rel: filepath.ToSlash(rel), data: data})
+			return nil
+		})
+		if err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(dst, f.data, 0o644); err != nil {
-			return "", err
+		sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+		for _, f := range files {
+			_, _ = h.Write([]byte(f.rel))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write(f.data)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:10], nil
+}
+
+func copyTemplates(srcDir, dstDir string) error {
+	info, err := os.Lstat(srcDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("模板源路径必须是普通目录: %s", srcDir)
+	}
+	return filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !strings.HasSuffix(d.Name(), ".html") {
+			return fmt.Errorf("模板目录只允许普通 .html 文件: %s", filepath.ToSlash(rel))
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o644)
+	})
 }
 
 func copyJSModules(siteDir, stageDir string) error {
@@ -499,12 +457,12 @@ func copyJSModules(siteDir, stageDir string) error {
 		slash := filepath.ToSlash(rel)
 		first := strings.Split(slash, "/")[0]
 		if d.IsDir() {
-			if first == "templates" || first == "static" {
+			if first == "templates" || first == "static" || first == "public" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if first == "templates" || first == "static" || !strings.HasSuffix(strings.ToLower(d.Name()), ".js") {
+		if first == "templates" || first == "static" || first == "public" || !strings.HasSuffix(strings.ToLower(d.Name()), ".js") {
 			return nil
 		}
 		info, err := d.Info()
@@ -524,28 +482,4 @@ func copyJSModules(siteDir, stageDir string) error {
 		}
 		return os.WriteFile(dst, data, 0o644)
 	})
-}
-
-func writeSitemapAndRobots(publicDir string, src *SiteSource, now time.Time) error {
-	var b strings.Builder
-	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-	b.WriteString("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
-	lastmod := now.Format("2006-01-02")
-	for _, page := range src.Pages {
-		if page.Path == "/404" {
-			continue
-		}
-		loc := src.Site.BaseURL + page.Path
-		b.WriteString("  <url><loc>")
-		_ = xml.EscapeText(&b, []byte(loc))
-		b.WriteString("</loc><lastmod>")
-		b.WriteString(lastmod)
-		b.WriteString("</lastmod></url>\n")
-	}
-	b.WriteString("</urlset>\n")
-	if err := os.WriteFile(filepath.Join(publicDir, "sitemap.xml"), []byte(b.String()), 0o644); err != nil {
-		return err
-	}
-	robots := fmt.Sprintf("User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: %s/sitemap.xml\n", src.Site.BaseURL)
-	return os.WriteFile(filepath.Join(publicDir, "robots.txt"), []byte(robots), 0o644)
 }

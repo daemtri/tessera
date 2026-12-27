@@ -168,6 +168,9 @@ func (r *siteRegistry) reload() {
 				SiteDir:       absDir,
 				Logger:        r.log,
 				WatchInterval: r.watchInterval,
+				BaseURL:       meta.BaseURL,
+				AssetVersion:  meta.AssetVersion,
+				SiteData:      meta.Data,
 			})
 			if err := rt.Load(); err != nil {
 				r.log.Error("加载站点 JS 失败", "site", meta.ID, "err", err)

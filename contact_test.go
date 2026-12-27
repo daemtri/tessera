@@ -14,20 +14,30 @@ import (
 
 func contactTestSite(t *testing.T) string {
 	t.Helper()
-	contactSrc, err := os.ReadFile(filepath.Join("sites", "guizhouxinfu", "lib", "contact.js"))
-	if err != nil {
-		t.Fatalf("read lib/contact.js: %v", err)
-	}
-	indexSrc, err := os.ReadFile(filepath.Join("sites", "guizhouxinfu", "index.js"))
-	if err != nil {
-		t.Fatalf("read index.js: %v", err)
-	}
 	root := t.TempDir()
-	writeSite(t, root, "xinfu", SiteRuntimeMeta{Hosts: []string{"xinfu.local"}, Default: true}, map[string]string{
-		"public/index.html": "home",
-		"index.js":          string(indexSrc),
-		"lib/contact.js":    string(contactSrc),
-	})
+	siteDir := filepath.Join(root, "xinfu")
+	if err := generateSite(filepath.Join("sites", "guizhouxinfu"), siteDir); err != nil {
+		t.Fatalf("generateSite xinfu: %v", err)
+	}
+	metaPath := filepath.Join(siteDir, "site.json")
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("read generated site.json: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatalf("parse generated site.json: %v", err)
+	}
+	meta.ID = "xinfu"
+	meta.Hosts = []string{"xinfu.local"}
+	meta.Default = true
+	raw, err = json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal test site.json: %v", err)
+	}
+	if err := os.WriteFile(metaPath, append(raw, '\n'), 0o644); err != nil {
+		t.Fatalf("write test site.json: %v", err)
+	}
 	return root
 }
 

@@ -320,62 +320,6 @@ ScopeRaw = "法律、法规、国务院决定规定禁止的不得经营；法�
   Title = "合规透明"
   Text = "守边界、讲清楚、可追溯；报价、范围与变更都明明白白。"
 
-[[pages]]
-  body_class = "page-home"
-  description = "贵州馨抚网络科技有限公司贵阳第二分公司（馨抚科技）立足贵阳南明，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/"
-  template = "home.html"
-  title = "馨抚科技 · 让技术有温度，让增长有回响 | 贵阳企业数字化服务"
-
-[[pages]]
-  body_class = "page-services"
-  description = "馨抚科技六大服务方向：软件定制与系统集成、数据服务与技术咨询、数字营销与广告传播、数字文创与内容服务、企业咨询与教育培训、会展活动与综合策划。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/services"
-  template = "services.html"
-  title = "服务矩阵 · 馨抚科技"
-
-[[pages]]
-  body_class = "page-about"
-  description = "了解贵州馨抚网络科技有限公司贵阳第二分公司：公司简介、品牌理念、价值观与营业执照登记信息。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/about"
-  template = "about.html"
-  title = "关于我们 · 馨抚科技"
-
-[[pages]]
-  body_class = "page-scope"
-  description = "贵州馨抚网络科技有限公司贵阳第二分公司完整经营范围：24 项一般项目与 6 项许可项目登记原文及分类说明。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/scope"
-  template = "scope.html"
-  title = "经营范围 · 馨抚科技"
-
-[[pages]]
-  body_class = "page-contact"
-  description = "联系馨抚科技：办公地址位于贵阳市南明区太慈桥街道中国铁建国际城，在线表单仅用于提交时的即时校验，不保存留言。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/contact"
-  template = "contact.html"
-  title = "联系我们 · 馨抚科技"
-
-[[pages]]
-  body_class = "page-privacy"
-  description = "馨抚科技官网隐私说明：了解我们在您提交咨询表单时如何收集、使用和保护您的个人信息。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/privacy"
-  template = "privacy.html"
-  title = "隐私说明 · 馨抚科技"
-
-[[pages]]
-  body_class = "page-404"
-  description = "您访问的页面不存在或已被移动。"
-  jsonld = "{\"@context\":\"https://schema.org\",\"@type\":\"Organization\",\"address\":{\"@type\":\"PostalAddress\",\"addressCountry\":\"CN\",\"addressLocality\":\"贵阳市\",\"addressRegion\":\"贵州省\",\"streetAddress\":\"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号\"},\"alternateName\":\"馨抚科技\",\"description\":\"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。\",\"foundingDate\":\"2026-11-09\",\"identifier\":\"91520102MAKRN3DA6F\",\"image\":\"https://guizhouxinfu.com/static/img/og-cover.png\",\"logo\":\"https://guizhouxinfu.com/static/img/apple-touch-icon.png\",\"name\":\"贵州馨抚网络科技有限公司贵阳第二分公司\",\"parentOrganization\":{\"@type\":\"Organization\",\"name\":\"贵州馨抚网络科技有限公司\"},\"url\":\"https://guizhouxinfu.com/\"}"
-  path = "/404"
-  template = "404.html"
-  title = "页面未找到 · 馨抚科技"
-
 [site]
   base_url = "https://guizhouxinfu.com"
   default = true
