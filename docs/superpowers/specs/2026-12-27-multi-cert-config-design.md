@@ -111,6 +111,7 @@ type SSLCertTarget struct {
     "wildcard": {
       "domains": ["guizhouxinfu.com", "*.guizhouxinfu.com"],
       "cert_identifier": "29366425-cn-hangzhou",
+      "previous_cert_identifier": "",
       "not_after": "2027-03-27T08:54:03Z",
       "issued_at": "2026-12-27T09:52:36Z"
     }
@@ -118,6 +119,7 @@ type SSLCertTarget struct {
 }
 ```
 
+- `previous_cert_identifier`（可选）：扩展证书目标续期时记录待解绑的旧证书 ID；解绑成功后清空并再次保存，确保 ALB 同步失败重试时不会遗留旧扩展证书。
 - 旧单证书格式（顶层 `cert_identifier`）不再沿用；加载时按无状态处理并重新签发（本次配置变更本来就会重新签发）。
 - 每个目标独立判断：域名列表匹配、`cert_identifier` 非空、`not_after` 距今 > 30 天。
 - 启动时与每 12 小时检查一次；单张证书签发/上传失败只记录该目标错误并继续检查其他目标；旧证书保持有效。
@@ -156,7 +158,8 @@ type sslALB interface {
 - **扩展证书目标**：
   1. 查询监听全部证书；若目标新证书未在监听绑定列表，调用 `AssociateAdditionalCertificatesWithListener` 绑定新证书；
   2. 绑定成功后，若该目标旧证书存在、不同于新证书、且不是当前默认证书、未被其他目标使用，调用 `DissociateAdditionalCertificatesFromListener` 解绑旧证书；
-  3. 永远先关联新证书再解绑旧证书，避免出现证书空档。
+  3. 永远先关联新证书再解绑旧证书，避免出现证书空档；
+  4. 旧证书 ID 保存在状态 `previous_cert_identifier` 中，解绑成功后清空；续期时若绑定/解绑失败，下个周期用同一状态重试同步，不重复签发。
 - 每次续期先保存新证书状态再同步 ALB；ALB 同步失败时状态已保存，下一周期重试同步而不重复签发。
 - 同步顺序：默认证书目标优先，随后扩展证书目标。
 - 每轮检查后记录各目标结果（成功/失败/跳过）。
