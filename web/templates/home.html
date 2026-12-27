@@ -311,48 +311,6 @@
   </div>
 </section>
 
-<section class="section scope-preview" aria-labelledby="scope-preview-title">
-  <div class="container">
-    <div class="scope-card reveal">
-      <div class="scope-card-copy">
-        <p class="eyebrow">05 / 合规经营</p>
-        <h2 class="section-title" id="scope-preview-title">在登记范围内，<br>把每一件事<em>做扎实</em>。</h2>
-        <p>我们的全部服务均对应营业执照登记的经营范围。一般项目凭营业执照依法自主开展；许可项目须经相关部门批准后方可开展，具体以批准文件或许可证件为准。</p>
-        <a class="text-link" href="/scope">查看完整经营范围<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-right"></use></svg></a>
-      </div>
-      <div class="scope-stats">
-        <div class="scope-stat scope-stat--dark">
-          <span class="scope-stat-num">{{.GeneralCount}}</span>
-          <div>
-            <h3>项一般项目</h3>
-            <p>凭营业执照依法自主开展</p>
-          </div>
-          <svg class="scope-stat-art" viewBox="0 0 160 100" aria-hidden="true">
-            <g fill="none" stroke="#F4EFE5" stroke-opacity=".2" stroke-width="1.2">
-              <path d="M-10 78C20 48 45 60 70 42s45-26 70-10 36 26 40 18"/>
-              <path d="M-10 92C22 62 50 74 76 56s44-26 68-10 36 26 36 18"/>
-            </g>
-            <circle cx="128" cy="24" r="12" fill="#E2643C"/>
-          </svg>
-        </div>
-        <div class="scope-stat scope-stat--sage">
-          <span class="scope-stat-num">{{.LicensedCount}}</span>
-          <div>
-            <h3>项许可项目</h3>
-            <p>经相关部门批准后方可开展</p>
-          </div>
-          <span class="scope-stat-badge"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-lock"></use></svg>依法审批</span>
-        </div>
-      </div>
-      <div class="scope-license-strip">
-        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-id"></use></svg>统一社会信用代码：{{.Company.CreditCode}}</span>
-        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-calendar"></use></svg>成立日期：{{.Company.Established}}</span>
-        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-pin"></use></svg>登记机关：{{.Company.RegAuthority}}</span>
-      </div>
-    </div>
-  </div>
-</section>
-
 {{template "cta" .}}
 
 {{template "footer" .}}
