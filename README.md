@@ -379,13 +379,22 @@ set -a; . /etc/xinfu-site/aliyun.env; set +a
 - 接口边界测试：非法 JSON（400）、空对象（422）、未知字段（400）、超大请求体（413）、非法咨询方向（422）、蜜罐不落盘（200）、每 IP 限流（第 13 次提交返回 429 + `Retry-After: 60`）；
 - 站内链接 / 锚点 / 静态资源 / sitemap 抓取检查 0 问题；
 - axe-core 可访问性检查：桌面 1440×900 与移动 390×844 下全部页面均为 **0 违规**；
-- 响应式检查：390px 宽度下无横向溢出；移动端菜单开合、Esc 关闭、跳转正常。
+- 响应式检查：390px 宽度下无横向溢出；移动端菜单开合、Esc 关闭、跳转正常；
+- 自动 SSL 单元测试通过：阿里云 RPC 签名、DNS-01 记录计算、TXT 记录清理、续期状态机、ALB 监听证书同步、HTTP→HTTPS 重定向（`go test ./...`）。
+
+2026-12-27 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上实际验证：
+
+- Linux amd64 二进制 v1.0.2 通过 systemd 运行，`/api/healthz` 返回 200；
+- Let's Encrypt Staging 与生产环境 DNS-01 自动签发均成功，证书覆盖 `guizhouxinfu.com` 与 `www.guizhouxinfu.com`，验证 TXT 记录自动清理；
+- 模拟续期（将状态文件 `not_after` 改为次日）后，程序自动重新签发、上传 CAS 并把 ALB HTTPS 监听默认证书切换到新证书，无需人工介入；
+- `http://guizhouxinfu.com/` 返回 301 跳转到 HTTPS，`http://guizhouxinfu.com/api/healthz` 返回 200；HTTPS 首页页脚包含 ICP 备案号；
+- ECS 8080 仅对 VPC 网段放行，公网直连 ECS 8080 不可达；DNS 的 `@` 与 `www` 均解析到 ALB。
 
 **尚未验证 / 需要上线前处理：**
 
-- Linux amd64 / arm64 二进制由本机交叉编译生成，**未在 Linux 主机上实际启动验证**；Windows 二进制已实际运行并通过上述全部测试；
+- Linux arm64 二进制仅交叉编译，未在 ARM 主机运行；
 - 未在 Firefox、Safari 真机上测试（样式使用了 `text-wrap: balance`、`backdrop-filter` 等现代 CSS 特性，旧浏览器会平稳降级）；
-- 未在真实公网域名与 HTTPS 反向代理后验证 canonical、访问日志与限流来源 IP；
 - 高德地图搜索链接仅作为外部跳转，未验证具体坐标标注效果；
 - 未配置真实电话、邮箱与邮件通知（原始资料未提供 / 需按实际主体补充）；ICP 备案号 `黔ICP备2026025921号-1` 已配置；
-- 表单留言保存在本机 `leads.jsonl`，没有后台管理界面，请按第 6.4 节查看与备份。
+- 表单留言保存在本机 `leads.jsonl`，没有后台管理界面，请按第 6.4 节查看与备份；
+- Let's Encrypt 证书有效期 90 天，需保持 ECS 时间准确与出网可达（程序每 12 小时检查、到期前 30 天自动续期）。
