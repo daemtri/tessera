@@ -448,14 +448,18 @@ set -a; . /mnt/app/website/aliyun.env; set +a
 
 2026-12-27 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上实际验证：
 
-- Linux amd64 二进制 v1.0.3 通过 systemd 运行，`/api/healthz` 返回 200；
-- Let's Encrypt Staging 与生产环境 DNS-01 自动签发均成功，证书覆盖 `guizhouxinfu.com` 与 `www.guizhouxinfu.com`，验证 TXT 记录自动清理；
+- Linux amd64 二进制 v1.1.0 通过 systemd 运行，`/api/healthz` 返回 200；
+- Let's Encrypt Staging 与生产环境 DNS-01 自动签发均成功；生产证书为泛域名证书，SAN 覆盖 `guizhouxinfu.com` 与 `*.guizhouxinfu.com`，验证 TXT 记录自动清理；
+- 通过 `openssl s_client` 以 `guizhouxinfu.com` 与 `api.guizhouxinfu.com` 作为 SNI 连接 ALB，均返回该泛域名证书；
+- 线上 `config.toml` 位于 `/mnt/app/website/config.toml`（0644），凭证位于 `/mnt/app/website/aliyun.env`（0600），状态文件 v2 位于 `/mnt/app/website/data/ssl-state.json`（0600）；旧 `/etc/xinfu-site` 已清理；
 - 模拟续期（将状态文件 `not_after` 改为次日）后，程序自动重新签发、上传 CAS 并把 ALB HTTPS 监听默认证书切换到新证书，无需人工介入；
 - `http://guizhouxinfu.com/` 返回 301 跳转到 HTTPS，`http://guizhouxinfu.com/api/healthz` 返回 200；HTTPS 首页页脚包含 ICP 备案号；
 - ECS 8080 仅对 VPC 网段放行，公网直连 ECS 8080 不可达；DNS 的 `@` 与 `www` 均解析到 ALB。
 
 **尚未验证 / 需要上线前处理：**
 
+- `api.guizhouxinfu.com` 的 DNS 解析记录与 ALB 按 Host 转发到 API 服务的规则尚未配置（API 服务部署时补充；泛域名证书已可覆盖该域名）；
+- 独立证书（多 `[[certificates]]` + ALB 扩展 SNI 证书关联/解绑）由单元测试与客户端接口契约测试覆盖，尚未在线上监听实际挂载多张独立证书验证；
 - Linux arm64 二进制仅交叉编译，未在 ARM 主机运行；
 - 未在 Firefox、Safari 真机上测试（样式使用了 `text-wrap: balance`、`backdrop-filter` 等现代 CSS 特性，旧浏览器会平稳降级）；
 - 高德地图搜索链接仅作为外部跳转，未验证具体坐标标注效果；
