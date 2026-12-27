@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -243,4 +245,49 @@ func validateCertTargets(targets []SSLCertTarget, listenerID string) error {
 		return fmt.Errorf("配置了 ALB 监听时必须有且仅有一个 default = true 的证书（当前 %d 个）", defaults)
 	}
 	return nil
+}
+
+type SSLStartupOptions struct {
+	ExplicitConfigPath string
+	ExecutablePath     string
+	LegacyDomain       string
+	Email              string
+	ListenerID         string
+	Region             string
+	ACMEDirectory      string
+	DataDir            string
+	Version            string
+}
+
+func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, string, error) {
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	explicit := strings.TrimSpace(opts.ExplicitConfigPath)
+	if explicit != "" {
+		cfg, err := loadConfigFile(explicit)
+		if err != nil {
+			return SSLConfig{}, "", err
+		}
+		return cfg.toSSLConfig(dataDir, opts.Version), "config", nil
+	}
+	if exe := strings.TrimSpace(opts.ExecutablePath); exe != "" {
+		candidate := filepath.Join(filepath.Dir(exe), "config.toml")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			cfg, err := loadConfigFile(candidate)
+			if err != nil {
+				return SSLConfig{}, "", err
+			}
+			return cfg.toSSLConfig(dataDir, opts.Version), "config", nil
+		}
+	}
+	if strings.TrimSpace(opts.LegacyDomain) != "" {
+		cfg, err := legacyConfig(opts.LegacyDomain, opts.Email, opts.ListenerID, opts.Region, opts.ACMEDirectory)
+		if err != nil {
+			return SSLConfig{}, "", err
+		}
+		return cfg.toSSLConfig(dataDir, opts.Version), "legacy", nil
+	}
+	return SSLConfig{}, "", nil
 }

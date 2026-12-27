@@ -205,3 +205,103 @@ func TestLegacyConfig(t *testing.T) {
 		t.Fatal("expected error for invalid legacy domain")
 	}
 }
+
+const wildcardConfigTOML = `
+[alb]
+listener_id = "lsn-test"
+
+[[certificates]]
+name = "wildcard"
+domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
+zone = "guizhouxinfu.com"
+default = true
+`
+
+func TestResolveSSLConfigConfigWinsOverLegacy(t *testing.T) {
+	exeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte(wildcardConfigTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
+		ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
+		LegacyDomain:   "guizhouxinfu.com",
+		DataDir:        "/data",
+		Version:        "1.2.3",
+	})
+	if err != nil {
+		t.Fatalf("resolveSSLConfig: %v", err)
+	}
+	if source != "config" {
+		t.Fatalf("source = %q, want config", source)
+	}
+	if len(cfg.Certificates) != 1 || cfg.Certificates[0].Name != "wildcard" || !reflect.DeepEqual(cfg.Certificates[0].Domains, []string{"guizhouxinfu.com", "*.guizhouxinfu.com"}) {
+		t.Fatalf("certificates = %#v", cfg.Certificates)
+	}
+	if cfg.ALBListenerID != "lsn-test" || cfg.DataDir != "/data" || cfg.Version != "1.2.3" {
+		t.Fatalf("cfg = %#v", cfg)
+	}
+}
+
+func TestResolveSSLConfigExplicitPath(t *testing.T) {
+	path := writeTempConfig(t, wildcardConfigTOML)
+	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
+		ExplicitConfigPath: path,
+		DataDir:            "/data",
+		Version:            "1.2.3",
+	})
+	if err != nil {
+		t.Fatalf("resolveSSLConfig: %v", err)
+	}
+	if source != "config" || len(cfg.Certificates) != 1 || cfg.Certificates[0].Name != "wildcard" {
+		t.Fatalf("source=%q cfg=%#v", source, cfg)
+	}
+	if _, _, err := resolveSSLConfig(SSLStartupOptions{ExplicitConfigPath: filepath.Join(t.TempDir(), "missing.toml")}); err == nil {
+		t.Fatal("expected error for missing explicit config path")
+	}
+}
+
+func TestResolveSSLConfigLegacyFallback(t *testing.T) {
+	exeDir := t.TempDir()
+	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
+		ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
+		LegacyDomain:   "guizhouxinfu.com",
+		Email:          "admin@example.com",
+		ListenerID:     "lsn-legacy",
+		Region:         "",
+		ACMEDirectory:  "",
+		DataDir:        "/data",
+		Version:        "1.2.3",
+	})
+	if err != nil {
+		t.Fatalf("resolveSSLConfig: %v", err)
+	}
+	if source != "legacy" {
+		t.Fatalf("source = %q, want legacy", source)
+	}
+	if cfg.Email != "admin@example.com" || cfg.Region != "cn-hangzhou" || cfg.ALBListenerID != "lsn-legacy" || cfg.DataDir != "/data" || cfg.Version != "1.2.3" {
+		t.Fatalf("cfg = %#v", cfg)
+	}
+	if len(cfg.Certificates) != 1 || !cfg.Certificates[0].Default || !reflect.DeepEqual(cfg.Certificates[0].Domains, []string{"guizhouxinfu.com", "www.guizhouxinfu.com"}) {
+		t.Fatalf("certificates = %#v", cfg.Certificates)
+	}
+}
+
+func TestResolveSSLConfigDisabled(t *testing.T) {
+	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
+		ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+	})
+	if err != nil || source != "" || !reflect.DeepEqual(cfg, SSLConfig{}) {
+		t.Fatalf("cfg=%#v source=%q err=%v; want zero, empty, nil", cfg, source, err)
+	}
+}
+
+func TestResolveSSLConfigInvalidFileError(t *testing.T) {
+	exeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[acme]\nregion = \"cn-hangzhou\"\n"), 0o600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+	_, _, err := resolveSSLConfig(SSLStartupOptions{ExecutablePath: filepath.Join(exeDir, "xinfu-site")})
+	if err == nil {
+		t.Fatal("expected error for invalid config file")
+	}
+}

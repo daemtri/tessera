@@ -14,7 +14,7 @@
 ## 1. 功能与技术特点
 
 - **7 个页面**：首页、服务矩阵、关于我们、经营范围、联系我们、隐私说明、自定义 404。
-- **Go 标准库实现**：`net/http`（Go 1.22+ 方法路由）、`html/template`、`embed`、`log/slog`；仅新增官方扩展模块 `golang.org/x/crypto`（`acme` 包）用于自动 SSL 证书申请。
+- **Go 标准库实现**：`net/http`（Go 1.22+ 方法路由）、`html/template`、`embed`、`log/slog`；仅新增官方扩展模块 `golang.org/x/crypto`（`acme` 包）与 `github.com/BurntSushi/toml`（解析 `config.toml`）。
 - **真正的单文件交付**：`//go:embed web` 嵌入全部页面模板与静态资源；启动时不读取外部模板、CSS、JS、字体。
 - **内容与合规**：六大服务方向逐项映射经营范围；经营范围页包含分类展示、许可项目提示、营业执照登记原文与一键复制。
 - **品牌视觉**：暖纸色、松柏绿与柿子橙的“山城质感 × 现代编辑设计”，全部插画、图标、Logo、OG 封面均由项目自行生成，运行时**不请求任何外部图片 / 字体 / 脚本**。
@@ -74,14 +74,15 @@ go run . -addr 127.0.0.1:8080 -data .\.tmp\data
 | `-data` | `XF_DATA_DIR` | `data` | 留言数据目录（自动创建，保存 `leads.jsonl`） |
 | `-base-url` | `XF_BASE_URL` | 空 | 站点对外地址，例如 `https://www.example.com`。用于 canonical、Open Graph URL、JSON-LD 与 sitemap。为空时按请求的 Host / X-Forwarded-Proto 推导，**生产环境强烈建议显式设置** |
 | `-trust-proxy` | `XF_TRUST_PROXY` | `false` | 信任反向代理的 `X-Real-IP` / `X-Forwarded-For` 作为限流来源 IP。同机回环代理（如本机 Nginx，`127.0.0.1` / `::1`）默认已信任，无需开启；反向代理位于其他主机或容器网络时开启 |
-| `-ssl-domain` | `XF_SSL_DOMAIN` | 空 | 自动 SSL 主域名（如 `guizhouxinfu.com`）；配置后证书同时覆盖主域名与 `www.<域名>`；留空关闭自动 SSL |
-| `-ssl-email` | `XF_SSL_EMAIL` | 空 | Let's Encrypt 账户联系邮箱，可选 |
-| `-alb-listener-id` | `XF_ALB_LISTENER_ID` | 空 | 自动更新默认证书的 ALB HTTPS 监听 ID；留空时只签发并上传 CAS，不更新 ALB（首次签发引导用） |
-| `-ssl-region` | `XF_SSL_REGION` | `cn-hangzhou` | 阿里云地域（CAS/ALB） |
-| `-ssl-acme-directory` | `XF_SSL_ACME_DIRECTORY` | 空 | ACME 目录地址；为空使用 Let's Encrypt 生产环境，测试时可填 Staging 地址 |
+| `-config` | `XF_CONFIG` | 空 | 应用配置文件路径；默认读取**可执行文件同目录**的 `config.toml`（多证书/通配符配置见 6.5 节） |
+| `-ssl-domain` | `XF_SSL_DOMAIN` | 空 | 旧版兼容：仅在无 `config.toml` 时生效，自动 SSL 主域名（证书同时覆盖 `www.<域名>`） |
+| `-ssl-email` | `XF_SSL_EMAIL` | 空 | 旧版兼容：Let's Encrypt 账户联系邮箱，可选 |
+| `-alb-listener-id` | `XF_ALB_LISTENER_ID` | 空 | 旧版兼容：自动更新默认证书的 ALB HTTPS 监听 ID；留空时只签发并上传 CAS |
+| `-ssl-region` | `XF_SSL_REGION` | `cn-hangzhou` | 旧版兼容：阿里云地域（ALB 接入点；CAS 全局证书 ID 固定以 `-cn-hangzhou` 结尾） |
+| `-ssl-acme-directory` | `XF_SSL_ACME_DIRECTORY` | 空 | 旧版兼容：ACME 目录地址；为空使用 Let's Encrypt 生产环境，测试时可填 Staging 地址 |
 | `-version` | — | — | 打印版本后退出 |
 
-自动 SSL 还需要环境变量凭证（不通过命令行参数传递）：
+自动 SSL 还需要环境变量凭证（不通过命令行参数传递；AK/SK 不写入 `config.toml`）：
 
 - `ALIBABA_CLOUD_ACCESS_KEY_ID`
 - `ALIBABA_CLOUD_ACCESS_KEY_SECRET`
@@ -96,7 +97,7 @@ go run . -addr 127.0.0.1:8080 -data .\.tmp\data
 
 ```powershell
 # Windows PowerShell（在项目根目录执行）
-.\build.ps1 -Version 1.0.3
+.\build.ps1 -Version 1.1.0
 ```
 
 生成三个目标（`CGO_ENABLED=0`，`-trimpath`，`-s -w`）：
@@ -224,40 +225,103 @@ Get-Content .\data\leads.jsonl -Encoding UTF8 | Select-Object -Last 10 | ForEach
 
 ### 6.5 自动 SSL 证书（ACME + 阿里云 DNS/CAS/ALB）
 
-程序内置自动证书管理（`acme.go` / `ssl.go` / `aliyun.go`）：使用 Let's Encrypt ACME DNS-01 申请证书，调用阿里云接口添加/删除验证 TXT 记录、上传证书到 CAS，并更新 ALB HTTPS 监听的默认证书；后台协程每 12 小时检查一次，证书到期前 30 天自动续签。不需要外部脚本或 cron。
+程序内置多证书自动管理（`config.go` / `acme.go` / `ssl.go` / `aliyun.go`）：使用 Let's Encrypt ACME DNS-01 签发证书，调用阿里云接口增删验证 TXT 记录、上传证书到 CAS，并自动维护 ALB HTTPS 监听的**默认证书**与**扩展（SNI）证书**；后台协程每 12 小时检查一次，每张证书到期前 30 天独立自动续签。不需要外部脚本或 cron。
 
-**工作流程**
+**配置文件 `config.toml`**
 
-1. 启动时与每 12 小时读取 `data/ssl-state.json`；状态有效（域名匹配、证书 ID 非空、剩余有效期 > 30 天）时仅校验/同步 ALB 监听证书。
-2. 需要签发/续期时：生成 ACME 订单（主域名 + `www.<域名>`）→ 经 Alidns 添加 `_acme-challenge` TXT → 查询权威 NS 等待生效 → 完成 DNS-01 验证 → 在权威 NS 上确认后清理 TXT → 生成 ECDSA P-256 私钥与 CSR → 完成订单。
-3. 将新证书（完整链）与私钥上传到阿里云 CAS（名称 `<domain>-<UTC时间>`），获得全局证书 ID 并原子写入 `ssl-state.json`。
-4. 如配置了 `-alb-listener-id`，调用 ALB `UpdateListenerAttribute` 将监听默认证书切换为新证书；若 ALB 更新失败，状态已保存，下周期只重试 ALB 同步（不重复签发）。
-5. 失败只记录日志并等待下个周期，旧证书和 HTTP 服务不受影响。
+- 应用级 TOML 配置文件，默认放在**可执行文件同目录**（部署路径 `/mnt/app/website/config.toml`），**不要放到 `/etc`**。
+- 读取优先级：`-config` / `XF_CONFIG` 指定路径 → 可执行文件同目录 `config.toml` → 无配置文件时回退到旧 `-ssl-domain` 单证书参数 → 都没有则关闭自动 SSL。
+- 解析/校验失败：记录 ERROR 日志并跳过自动 SSL 管理，网站 HTTP 继续运行（不会退出进程）。
+- 配置文件示例（生产泛域名）：
+  ```toml
+  [acme]
+  # email = "admin@example.com"
+  # directory = ""              # 留空 = Let's Encrypt 生产；测试可填 Staging
+  region = "cn-hangzhou"
 
-**数据文件（均在 `-data` 目录，权限 0600）**
+  [alb]
+  listener_id = "lsn-5rt44j9d9ib4xkqjse"
 
-- `acme-account.key`：ACME 账户私钥（ECDSA P-256，PKCS#8 PEM），首次运行自动生成，请勿删除或泄露。
-- `ssl-state.json`：`domain`、`domains`、`cert_identifier`、`not_after`、`issued_at`；证书私钥不落盘。
+  [[certificates]]
+  name = "wildcard"
+  domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
+  zone = "guizhouxinfu.com"
+  default = true
+  ```
 
-**首次签发引导**
+  字段说明：
 
-1. 创建最小权限 RAM 用户并写入 `/etc/xinfu-site/aliyun.env`（`root:root`，0600）：
-   ```bash
-   ALIBABA_CLOUD_ACCESS_KEY_ID=...
-   ALIBABA_CLOUD_ACCESS_KEY_SECRET=...
-   ```
-   RAM 自定义策略只需以下动作：
-   - 云解析 DNS：`alidns:AddDomainRecord`、`alidns:DeleteDomainRecord`、`alidns:DescribeDomainInfo`
-   - 数字证书管理服务：`yundun-cert:UploadUserCertificate`
-   - 应用型负载均衡：`alb:ListListenerCertificates`、`alb:UpdateListenerAttribute`（建议将资源限定到目标 ALB/监听 ARN）
-2. systemd 增加 `EnvironmentFile=/etc/xinfu-site/aliyun.env`，启动参数先不填 `-alb-listener-id`：
-   ```ini
-   EnvironmentFile=/etc/xinfu-site/aliyun.env
-   ExecStart=/opt/xinfu-site/xinfu-site -addr 127.0.0.1:8080 -data /var/lib/xinfu-site \
-     -base-url https://guizhouxinfu.com -trust-proxy -ssl-domain guizhouxinfu.com -ssl-region cn-hangzhou
-   ```
-3. 启动后日志出现 `SSL 证书已更新`，从 `data/ssl-state.json` 读取 `cert_identifier`；用它在阿里云创建 ALB HTTPS 监听（也可以把已签发证书用于已有监听）。
-4. 在启动参数追加 `-alb-listener-id lsn-xxxx` 并重启，程序会核对监听默认证书，一致后进入日常续期检查（日志 `ALB 监听证书已同步` 表示已更新）。
+  | 字段 | 必填 | 说明 |
+  | --- | --- | --- |
+  | `acme.email` | 否 | ACME 账户联系邮箱 |
+  | `acme.directory` | 否 | ACME 目录地址，留空用 Let's Encrypt 生产环境 |
+  | `acme.region` | 否 | 阿里云地域，默认 `cn-hangzhou` |
+  | `alb.listener_id` | 否 | 要维护证书的 ALB HTTPS 监听 ID；留空时只签发/上传 CAS（首签引导） |
+  | `certificates[].name` | 是 | 证书目标唯一名称（字母、数字、下划线、短横线，1–32 位），用于状态文件 key 与 CAS 证书名前缀 |
+  | `certificates[].domains` | 是 | 域名列表，1–100 个；支持普通域名、子域名与最左标签通配符 `*.` |
+  | `certificates[].zone` | 是 | 该证书域名所属的阿里云 DNS Zone；同一证书内所有域名须属于该 Zone 或其子域（跨 Zone 请拆成多张证书） |
+  | `certificates[].default` | 否 | 是否为 ALB 443 监听默认证书；配置了 `alb.listener_id` 时必须有且仅有一个 `true` |
+
+  三种模式通过 `[[certificates]]` 组合配置：
+  - **共用证书（SAN）**：一个 `[[certificates]]` 写多个域名：
+    ```toml
+    [[certificates]]
+    name = "shared"
+    domains = ["guizhouxinfu.com", "www.guizhouxinfu.com", "api.guizhouxinfu.com"]
+    zone = "guizhouxinfu.com"
+    default = true
+    ```
+  - **不共用证书**：写多个 `[[certificates]]`；`default = true` 的目标作为默认证书，其余自动绑定为 ALB 443 扩展（SNI）证书：
+    ```toml
+    [[certificates]]
+    name = "website"
+    domains = ["guizhouxinfu.com", "www.guizhouxinfu.com"]
+    zone = "guizhouxinfu.com"
+    default = true
+
+    [[certificates]]
+    name = "api"
+    domains = ["api.guizhouxinfu.com"]
+    zone = "guizhouxinfu.com"
+    default = false
+    ```
+  - **泛域名证书**：`*.` 不包含主域，需要一起写：
+    ```toml
+    [[certificates]]
+    name = "wildcard"
+    domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
+    zone = "guizhouxinfu.com"
+    default = true
+    ```
+
+**证书生命周期与状态**
+
+1. 启动时与每 12 小时逐证书检查；单张失败不影响其他证书与网站运行。
+2. 需要签发/续期时：生成 ACME 订单（该目标全部域名，含 `*.` 通配符）→ 经 Alidns 添加 `_acme-challenge` TXT（主域与 `*.` 会以多条 TXT 共存）→ 查询所有权威 NS 确认生效 → 完成 DNS-01 验证并清理 TXT → 生成 ECDSA P-256 私钥与 CSR → 完成订单。
+3. 将新证书（完整链）与私钥上传到阿里云 CAS（名称 `<name>-<UTC时间>`），获得全局证书 ID，按目标原子写入 `data/ssl-state.json`（v2 格式，权限 0600）后再同步 ALB。
+4. **默认证书目标**：调用 ALB `UpdateListenerAttribute` 切换默认证书。
+5. **扩展（SNI）证书目标**：先调用 `AssociateAdditionalCertificatesWithListener` 关联新证书，成功后再调用 `DissociateAdditionalCertificatesFromListener` 解绑该目标的旧证书；旧证书 ID 保存在状态 `previous_cert_identifier` 中，解绑成功后清空——若关联/解绑失败，下周期只重试同步而不重复签发，且永远不会解绑默认证书或其他目标正在使用的证书。
+6. 旧版 v1 单证书状态文件会被视为无状态并重新签发为 v2；CAS 历史证书不自动删除。
+7. `acme-account.key`（ACME 账户私钥）与 `ssl-state.json` 均保存在 `-data` 目录（0600），证书私钥不落盘。
+
+**凭证与 RAM 权限**
+
+- AK/SK 只通过环境变量 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET` 提供，建议放在二进制同目录的 `aliyun.env`（`root:root`，0600），不写入 `config.toml` 或仓库。
+- RAM 自定义策略所需动作：
+  - 云解析 DNS：`alidns:AddDomainRecord`、`alidns:DeleteDomainRecord`、`alidns:DescribeDomainInfo`
+  - 数字证书管理服务：`yundun-cert:UploadUserCertificate`
+  - 应用型负载均衡：`alb:ListListenerCertificates`、`alb:UpdateListenerAttribute`、`alb:AssociateAdditionalCertificatesWithListener`、`alb:DissociateAdditionalCertificatesFromListener`
+  - 说明：ALB 动作的资源目前为 `*`（实测将 `UpdateListenerAttribute` 限定到监听/实例 ARN 会返回 403 `Forbidden.Listener`），动作集合保持最小。
+
+**systemd 示例**
+
+```ini
+EnvironmentFile=/opt/xinfu-site/aliyun.env
+ExecStart=/opt/xinfu-site/xinfu-site -addr 127.0.0.1:8080 -data /var/lib/xinfu-site \
+  -base-url https://www.example.com -trust-proxy
+```
+
+（程序自动读取 `/opt/xinfu-site/config.toml`；如配置在别处可加 `-config /path/to/config.toml`。）
 
 **HTTP→HTTPS 跳转**
 
@@ -265,13 +329,12 @@ Get-Content .\data\leads.jsonl -Encoding UTF8 | Select-Object -Last 10 | ForEach
 
 **测试（Let's Encrypt Staging）**
 
-使用临时数据目录与临时端口、且不配置 `-alb-listener-id`，避免影响线上监听与正常数据：
+使用临时配置（`directory` 指向 Staging、不配置 `listener_id`）、临时数据目录与临时端口，避免影响线上监听与正常数据：
 
 ```bash
-set -a; . /etc/xinfu-site/aliyun.env; set +a
+set -a; . /mnt/app/website/aliyun.env; set +a
 /mnt/app/website/xinfu-site -addr 127.0.0.1:18081 -data /tmp/xinfu-ssl-staging \
-  -ssl-domain guizhouxinfu.com -ssl-region cn-hangzhou \
-  -ssl-acme-directory https://acme-staging-v02.api.letsencrypt.org/directory
+  -config /tmp/xinfu-staging-config.toml
 ```
 
 验证后清理临时目录（Staging 证书也会上传到 CAS 一条测试记录，可手动删除）。
@@ -280,7 +343,7 @@ set -a; . /etc/xinfu-site/aliyun.env; set +a
 
 - Let's Encrypt 证书有效期 90 天，续期阈值为 30 天；Let's Encrypt 要求每域名每周签发次数有限，请避免频繁删除 `ssl-state.json` 触发重签。
 - 证书由 Let's Encrypt 免费签发；阿里云「个人测试证书（免费版）」目前没有公开的自动下单接口，因此未采用。
-- `go.mod` 中 `golang.org/x/crypto` 固定为 `v0.48.0`（兼容 Go 1.24）。
+- `go.mod` 中 `golang.org/x/crypto` 固定为 `v0.48.0`（兼容 Go 1.24）；TOML 解析使用 `github.com/BurntSushi/toml v1.6.0`。
 
 ---
 
@@ -319,7 +382,8 @@ set -a; . /etc/xinfu-site/aliyun.env; set +a
 ├── content.go                   # 公司信息、六大服务、经营范围（24 + 6）、流程、原则、价值观
 ├── aliyun.go / aliyun_test.go   # 阿里云 RPC 客户端（DNS/CAS/ALB）及测试
 ├── acme.go / acme_test.go       # ACME DNS-01 证书签发及测试
-├── ssl.go / ssl_test.go         # SSL 状态机与定时续期及测试
+├── config.go / config_test.go   # config.toml 解析/校验与多证书配置及测试
+├── ssl.go / ssl_test.go         # SSL 状态机、多证书续期与 ALB 默认/扩展证书同步及测试
 ├── app_test.go                  # HTTP→HTTPS 重定向测试
 ├── go.mod / go.sum
 ├── build.ps1                    # 一键构建 Windows / Linux amd64 / Linux arm64

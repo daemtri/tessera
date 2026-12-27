@@ -46,11 +46,12 @@ func main() {
 		trustProxy  = flag.Bool("trust-proxy", envBool("XF_TRUST_PROXY"), "信任反向代理的 X-Real-IP / X-Forwarded-For（同机回环代理默认信任）")
 		showVersion = flag.Bool("version", false, "打印版本号后退出")
 
-		sslDomain        = flag.String("ssl-domain", envOr("XF_SSL_DOMAIN", ""), "自动 SSL 主域名，例如 guizhouxinfu.com（证书同时覆盖 www 子域名）")
-		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "Let's Encrypt 账户联系邮箱（可选）")
-		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "需要更新默认证书的 ALB HTTPS 监听 ID")
-		sslRegion        = flag.String("ssl-region", envOr("XF_SSL_REGION", "cn-hangzhou"), "阿里云地域")
-		sslACMEDirectory = flag.String("ssl-acme-directory", envOr("XF_SSL_ACME_DIRECTORY", ""), "ACME 目录地址（默认 Let's Encrypt 生产环境）")
+		configPath       = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
+		sslDomain        = flag.String("ssl-domain", envOr("XF_SSL_DOMAIN", ""), "旧版兼容：自动 SSL 主域名，例如 guizhouxinfu.com（无 config.toml 时生效）")
+		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "旧版兼容：Let's Encrypt 账户联系邮箱（可选）")
+		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "旧版兼容：需要更新默认证书的 ALB HTTPS 监听 ID")
+		sslRegion        = flag.String("ssl-region", envOr("XF_SSL_REGION", "cn-hangzhou"), "旧版兼容：阿里云地域")
+		sslACMEDirectory = flag.String("ssl-acme-directory", envOr("XF_SSL_ACME_DIRECTORY", ""), "旧版兼容：ACME 目录地址（默认 Let's Encrypt 生产环境）")
 	)
 	flag.Parse()
 
@@ -73,43 +74,45 @@ func main() {
 	}
 
 	var sslMgr *sslManager
-	if strings.TrimSpace(*sslDomain) != "" {
-		domain, err := normalizeDomain(*sslDomain)
-		if err != nil {
-			logger.Error("自动 SSL 域名无效", "domain", *sslDomain, "err", err)
-			os.Exit(1)
+	exePath, exeErr := os.Executable()
+	if exeErr != nil {
+		logger.Warn("获取可执行文件路径失败，无法自动发现 config.toml", "err", exeErr)
+	}
+	sslCfg, sslSource, sslErr := resolveSSLConfig(SSLStartupOptions{
+		ExplicitConfigPath: *configPath,
+		ExecutablePath:     exePath,
+		LegacyDomain:       *sslDomain,
+		Email:              *sslEmail,
+		ListenerID:         *albListenerID,
+		Region:             *sslRegion,
+		ACMEDirectory:      *sslACMEDirectory,
+		DataDir:            *dataDir,
+		Version:            version,
+	})
+	if sslErr != nil {
+		logger.Error("加载 SSL 配置失败，跳过自动 SSL", "err", sslErr)
+	} else if len(sslCfg.Certificates) > 0 {
+		if sslSource == "config" && strings.TrimSpace(*sslDomain) != "" {
+			logger.Warn("已加载 config.toml，忽略 -ssl-domain 等旧 SSL 参数")
 		}
 		ak := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"))
 		sk := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
 		if ak == "" || sk == "" {
-			logger.Error("自动 SSL 需要 ALIBABA_CLOUD_ACCESS_KEY_ID 和 ALIBABA_CLOUD_ACCESS_KEY_SECRET")
-			os.Exit(1)
+			logger.Error("自动 SSL 需要 ALIBABA_CLOUD_ACCESS_KEY_ID 和 ALIBABA_CLOUD_ACCESS_KEY_SECRET，已跳过自动 SSL")
+		} else {
+			aliyun := NewAliyunClient(ak, sk, sslCfg.Region)
+			issuer, err := newACMEIssuer(ACMEConfig{
+				DirectoryURL: sslCfg.ACMEDirectory,
+				Email:        sslCfg.Email,
+				DataDir:      *dataDir,
+				UserAgent:    "xinfu-site/" + version,
+			}, aliyun, logger)
+			if err != nil {
+				logger.Error("初始化自动 SSL 失败，已跳过自动 SSL", "err", err)
+			} else {
+				sslMgr = newSSLManager(sslCfg, logger, issuer, aliyun, aliyun)
+			}
 		}
-		aliyun := NewAliyunClient(ak, sk, *sslRegion)
-		issuer, err := newACMEIssuer(ACMEConfig{
-			DirectoryURL: *sslACMEDirectory,
-			Email:        *sslEmail,
-			DataDir:      *dataDir,
-			UserAgent:    "xinfu-site/" + version,
-		}, aliyun, logger)
-		if err != nil {
-			logger.Error("初始化自动 SSL 失败", "err", err)
-			os.Exit(1)
-		}
-		sslMgr = newSSLManager(SSLConfig{
-			Email:         *sslEmail,
-			ALBListenerID: strings.TrimSpace(*albListenerID),
-			Region:        strings.TrimSpace(*sslRegion),
-			ACMEDirectory: *sslACMEDirectory,
-			DataDir:       *dataDir,
-			Version:       version,
-			Certificates: []SSLCertTarget{{
-				Name:    "default",
-				Domains: sslDomains(domain),
-				DNSZone: domain,
-				Default: true,
-			}},
-		}, logger, issuer, aliyun, aliyun)
 	}
 
 	srv := &http.Server{
