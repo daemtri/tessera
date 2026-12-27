@@ -163,20 +163,20 @@ func (a *App) AssetVersion() string { return a.assetVersion }
 
 // Handler returns the fully wrapped HTTP handler.
 func (a *App) Handler() http.Handler {
-	return a.withSecurity(a.withGzip(a.withHTTPSRedirect(a.mux)))
+	return securityHeaders(gzipHandler(httpsRedirectHandler(a.mux, a.cfg.BaseURL), a.log))
 }
 
 func firstHeaderToken(raw string) string {
 	return strings.TrimSpace(strings.Split(raw, ",")[0])
 }
 
-// withHTTPSRedirect sends plain-HTTP proxy requests to the canonical HTTPS URL.
-func (a *App) withHTTPSRedirect(next http.Handler) http.Handler {
+// httpsRedirectHandler sends plain-HTTP proxy requests to the canonical HTTPS URL.
+func httpsRedirectHandler(next http.Handler, baseURL string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(strings.ToLower(a.cfg.BaseURL), "https://") &&
+		if strings.HasPrefix(strings.ToLower(baseURL), "https://") &&
 			r.URL.Path != "/api/healthz" &&
 			strings.EqualFold(firstHeaderToken(r.Header.Get("X-Forwarded-Proto")), "http") {
-			target := a.cfg.BaseURL + r.URL.RequestURI()
+			target := baseURL + r.URL.RequestURI()
 			code := http.StatusMovedPermanently
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				code = http.StatusPermanentRedirect
@@ -186,6 +186,10 @@ func (a *App) withHTTPSRedirect(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (a *App) withHTTPSRedirect(next http.Handler) http.Handler {
+	return httpsRedirectHandler(next, a.cfg.BaseURL)
 }
 
 func (a *App) routes() *http.ServeMux {
@@ -391,6 +395,7 @@ var staticContentTypes = map[string]string{
 	".json":  "application/json; charset=utf-8",
 	".txt":   "text/plain; charset=utf-8",
 	".xml":   "application/xml; charset=utf-8",
+	".html":  "text/html; charset=utf-8",
 }
 
 func hashStatic(fsys fs.FS) (string, error) {
@@ -456,7 +461,7 @@ func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) withSecurity(next http.Handler) http.Handler {
+func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -466,6 +471,10 @@ func (a *App) withSecurity(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (a *App) withSecurity(next http.Handler) http.Handler {
+	return securityHeaders(next)
 }
 
 type gzipResponseWriter struct {
@@ -514,7 +523,7 @@ func (g *gzipResponseWriter) Close() error {
 
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
-func (a *App) withGzip(next http.Handler) http.Handler {
+func gzipHandler(next http.Handler, log *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead || r.Header.Get("Upgrade") != "" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
@@ -523,9 +532,15 @@ func (a *App) withGzip(next http.Handler) http.Handler {
 		gw := &gzipResponseWriter{ResponseWriter: w}
 		next.ServeHTTP(gw, r)
 		if err := gw.Close(); err != nil {
-			a.log.Warn("gzip 关闭失败", "err", err)
+			if log != nil {
+				log.Warn("gzip 关闭失败", "err", err)
+			}
 		}
 	})
+}
+
+func (a *App) withGzip(next http.Handler) http.Handler {
+	return gzipHandler(next, a.log)
 }
 
 func isCompressible(contentType string) bool {
