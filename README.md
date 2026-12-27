@@ -747,14 +747,21 @@ server {
   - `/static/css/site.css` 200 immutable；`/api/healthz` 返回 1.4.0；`POST /api/contact` 合法 200 编号（如 `XF-20261228-...`）/非法 422 `fields`；`GET /api/contact` 405 `Allow: POST`；`/api/unknown` 404 JSON；
   - `/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/templates/home.html`、`/site.json`、`/server/contact.js`、`/static/` 均 404；启动日志仅正常启动信息。
 
-2026-12-27 线上部署验证记录（当前线上为 v1.3.0；v1.4.0 待部署验证）：
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.4.0** 并验证：
 
-- v1.3.0 已部署在阿里云 ECS + ALB；自动 SSL 泛域名证书 `guizhouxinfu.com` + `*.guizhouxinfu.com`（ALB 默认证书 `29367949-cn-hangzhou`）与 Let's Encrypt DNS-01 自动续期保持有效；`config.toml` 位于 `/mnt/app/website/config.toml`（含 `[sites] root = "sites"`），凭证位于 `/mnt/app/website/aliyun.env`（0600），状态文件 v2 位于 `/mnt/app/website/data/ssl-state.json`（0600）；ECS 8080 仅对 VPC 网段放行；v1.3.0 验证过 7 个页面/自定义 404/静态安全/联系表单不落盘/ALB 证书/多站点临时目录与热重载。
-- **v1.4.0 线上部署验证待执行**（JS 路由动态渲染页面、模板热重载、404 模板、sitemap/robots JS 路由、隐私文案、静态安全、联系表单不落盘、自动 SSL 保持、多站点临时目录回环测试）；完成后更新本节。
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `C494B2320700B800148493BECE34CCA8BF746113DA4C01EC65E9BC6A32A13EA9`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `D245437B8C3D1F0F06017A48C37CC8A0E87F9B1CE637D6FB4CFC4B85EF03588C`），包含 `site.json`、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML/`sitemap.xml`/`robots.txt`/`server/`；`/mnt/app/website/config.toml` 保留 `[sites] root = "sites"` 与原有 `[acme]`、`[alb]`、`[[certificates]]` 不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.4.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`，`journalctl -p warning` 无告警；`/mnt/app/website/xinfu-site -version` 输出 `1.4.0`。
+- 页面（全部由 `index.js`/`lib/pages.js` 路由调用 `ctx.render` 渲染）：`https://guizhouxinfu.com/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 均 200；`/` 含 ICP 备案号且 `Cache-Control: no-cache`；`/contact` 无“会尽快与您联系”且含“不会保存”；`/privacy` 无“提交项目咨询或隐私请求”等表单引导且含“办公地址”；`https://www.guizhouxinfu.com/` 200；`http://guizhouxinfu.com/` 返回 301 跳转到 HTTPS。
+- 404/sitemap/robots：`/nope` 返回 404、`Cache-Control: no-cache` 且为 `404.html` 模板渲染内容（含 `notfound-code`）；`/sitemap.xml` 200、`Content-Type: application/xml; charset=utf-8`、6 个页面 URL 且不含 `/404`/`/api`；`/robots.txt` 200 含 `Disallow: /api/` 与 `Sitemap: https://guizhouxinfu.com/sitemap.xml`。
+- 静态安全：`/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/templates/home.html`、`/site.json`、`/server/contact.js`、`/static/` 均返回 404；`/static/css/site.css` 200、`Content-Type: text/css; charset=utf-8`、`Cache-Control: public, max-age=31536000, immutable`。
+- 接口与不落盘：`POST https://guizhouxinfu.com/api/contact` 合法 JSON → 200 `{"ok":true,"id":"XF-20261228-01559B"}`（格式 `XF-YYYYMMDD-XXXXXX`）；非法字段 → 422 且 `fields` 含 `name/phone/email/interest/message/consent`；`GET /api/contact` → 405 且 `Allow: POST`；`GET /api/unknown` → 404 JSON `{"ok":false,"error":"接口不存在"}`；请求前后 `/mnt/app/website/data/` 仅含 `ssl-state.json` 与 `acme-account.key`，全站未产生 `leads.jsonl` 或任何留言文件。
+- 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）；`openssl s_client` 以 `guizhouxinfu.com` 与 `www.guizhouxinfu.com` 作为 SNI 均返回 `CN=guizhouxinfu.com`，SAN `DNS:*.guizhouxinfu.com, DNS:guizhouxinfu.com`，有效期至 2027-03-27；`/mnt/app/website/data/ssl-state.json`（0600）与 `/mnt/app/website/aliyun.env`（0600）保持有效；ECS 8080 仅对 VPC 网段放行。
+- 多站点/模板热重载（本机回环）：临时创建 `/mnt/app/website/sites/tmp-test/`（`site.json` host `tmp-test.local`、`default=false`、`index.js` 注册静态目录 `/`、`/tpl` 模板路由、`/api/hi`，`templates/hi.html` `hi {{.Title}}`、`public/index.html`）；未知 Host 重扫发现后 `/` 返回 200 `tmp-test-ok`、`/tpl` 返回 `hi tpl-ok`、`/api/hi` 返回 v1；同时修改 `index.js`（v2）与模板（`hi2 {{.Title}}`）并更新 mtime 后约 2 秒内自动热重载，`/api/hi` 返回 v2、`/tpl` 返回 `hi2 tpl-ok`；删除临时站点 `site.json` 并重扫后 `sites/` 仅保留 `guizhouxinfu`，无新增告警。
+
+v1.3.0 历史记录：曾部署同一 ECS + ALB 并验证常驻 goja runtime（按请求执行旧版静态生成页面、联系表单不落盘、静态安全、自动 SSL 泛域名证书与 ALB 默认证书同步、多站点临时目录发现/热重载）；v1.4.0 在其基础上升级为 JS 路由 + Go 模板引擎渲染，自动 SSL 配置与证书保持不变。
 
 **尚未验证 / 需要上线前处理：**
 
-- **v1.4.0 线上部署验证**待执行（见上）。
 - `api.guizhouxinfu.com` 的 DNS 解析记录与 ALB 按 Host 转发到 API 服务的规则尚未配置（API 服务部署时补充；泛域名证书已可覆盖该域名）。
 - 独立证书（多 `[[certificates]]` + ALB 扩展 SNI 证书关联/解绑）由单元测试与客户端接口契约测试覆盖，尚未在线上监听实际挂载多张独立证书验证。
 - Linux arm64 二进制仅交叉编译，未在 ARM 主机运行。
