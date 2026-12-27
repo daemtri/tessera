@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,8 +21,9 @@ type ServerConfig struct {
 	SitesRoot  string
 	Logger     *slog.Logger
 
-	watchInterval time.Duration
-	scanInterval  time.Duration
+	watchInterval  time.Duration
+	scanInterval   time.Duration
+	runtimeTimeout time.Duration
 }
 
 type SiteServer struct {
@@ -55,13 +57,14 @@ func NewSiteServer(cfg ServerConfig) *SiteServer {
 		cfg.scanInterval = time.Second
 	}
 	reg := &siteRegistry{
-		root:          root,
-		log:           cfg.Logger,
-		byHost:        map[string]*staticSite{},
-		sites:         map[string]*staticSite{},
-		watchInterval: cfg.watchInterval,
-		scanInterval:  cfg.scanInterval,
-		now:           time.Now,
+		root:           root,
+		log:            cfg.Logger,
+		byHost:         map[string]*staticSite{},
+		sites:          map[string]*staticSite{},
+		watchInterval:  cfg.watchInterval,
+		scanInterval:   cfg.scanInterval,
+		runtimeTimeout: cfg.runtimeTimeout,
+		now:            time.Now,
 	}
 	reg.reload()
 	return &SiteServer{cfg: cfg, log: cfg.Logger, registry: reg}
@@ -111,30 +114,79 @@ func isAPIPath(p string) bool {
 }
 
 type siteRegistry struct {
-	mu            sync.RWMutex
-	scanMu        sync.Mutex
-	root          string
-	log           *slog.Logger
-	byHost        map[string]*staticSite
-	sites         map[string]*staticSite
-	def           *staticSite
-	watchInterval time.Duration
-	scanInterval  time.Duration
-	now           func() time.Time
-	lastScan      time.Time
+	mu             sync.RWMutex
+	scanMu         sync.Mutex
+	root           string
+	log            *slog.Logger
+	byHost         map[string]*staticSite
+	sites          map[string]*staticSite
+	def            *staticSite
+	watchInterval  time.Duration
+	scanInterval   time.Duration
+	runtimeTimeout time.Duration
+	now            func() time.Time
+	lastScan       time.Time
+}
+
+func validateRuntimeSiteHosts(hosts []string) ([]string, error) {
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("hosts 不能为空")
+	}
+	out := make([]string, 0, len(hosts))
+	seen := make(map[string]bool, len(hosts))
+	for _, rawHost := range hosts {
+		host, err := normalizeCertDomain(strings.TrimSpace(rawHost))
+		if err != nil {
+			return nil, fmt.Errorf("Host %q 无效: %w", rawHost, err)
+		}
+		if strings.Contains(host, "*") {
+			return nil, fmt.Errorf("Host %q 不允许通配符", rawHost)
+		}
+		if seen[host] {
+			return nil, fmt.Errorf("Host %q 重复", rawHost)
+		}
+		seen[host] = true
+		out = append(out, host)
+	}
+	return out, nil
+}
+
+func (r *siteRegistry) markScan() {
+	r.mu.Lock()
+	if r.now != nil {
+		r.lastScan = r.now()
+	} else {
+		r.lastScan = time.Now()
+	}
+	r.mu.Unlock()
 }
 
 func (r *siteRegistry) reload() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+	r.reloadLocked()
+}
+
+func (r *siteRegistry) reloadLocked() {
+	r.mu.RLock()
+	existingSites := make(map[string]*staticSite, len(r.sites))
+	for id, site := range r.sites {
+		existingSites[id] = site
+	}
+	r.mu.RUnlock()
+
 	entries, err := os.ReadDir(r.root)
 	if err != nil {
 		r.log.Error("扫描站点目录失败", "root", r.root, "err", err)
+		r.markScan()
 		return
 	}
 	newByHost := make(map[string]*staticSite)
 	newSites := make(map[string]*staticSite)
 	var newDef *staticSite
+	seenIDs := make(map[string]bool)
+	var created []*siteRuntime
+
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -150,23 +202,40 @@ func (r *siteRegistry) reload() {
 			r.log.Error("解析站点元数据失败", "site", entry.Name(), "err", err)
 			continue
 		}
-		if strings.TrimSpace(meta.ID) == "" {
+		meta.ID = strings.TrimSpace(meta.ID)
+		if meta.ID == "" {
 			meta.ID = entry.Name()
 		}
+		if !siteIDRe.MatchString(meta.ID) {
+			r.log.Error("站点 id 无效", "site", entry.Name(), "id", meta.ID)
+			continue
+		}
+		if seenIDs[meta.ID] {
+			r.log.Error("站点 id 重复，忽略后者", "site", meta.ID, "dir", entry.Name())
+			continue
+		}
+		hosts, err := validateRuntimeSiteHosts(meta.Hosts)
+		if err != nil {
+			r.log.Error("站点 Host 无效", "site", meta.ID, "err", err)
+			continue
+		}
+		meta.Hosts = hosts
 		absDir, err := filepath.Abs(siteDir)
 		if err != nil {
 			r.log.Error("解析站点目录失败", "site", meta.ID, "err", err)
 			continue
 		}
+		seenIDs[meta.ID] = true
+
 		var site *staticSite
-		if existing, ok := r.sites[meta.ID]; ok && existing.dir == absDir {
-			existing.meta = meta
-			site = existing
+		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir {
+			site = &staticSite{meta: meta, dir: absDir, rt: old.rt}
 		} else {
 			rt := newSiteRuntime(runtimeConfig{
 				SiteID:        meta.ID,
 				SiteDir:       absDir,
 				Logger:        r.log,
+				Timeout:       r.runtimeTimeout,
 				WatchInterval: r.watchInterval,
 				BaseURL:       meta.BaseURL,
 				AssetVersion:  meta.AssetVersion,
@@ -176,13 +245,9 @@ func (r *siteRegistry) reload() {
 				r.log.Error("加载站点 JS 失败", "site", meta.ID, "err", err)
 			}
 			site = &staticSite{meta: meta, dir: absDir, rt: rt}
+			created = append(created, rt)
 		}
-		for _, rawHost := range meta.Hosts {
-			host, err := normalizeCertDomain(strings.TrimSpace(rawHost))
-			if err != nil {
-				r.log.Error("站点 Host 无效", "site", meta.ID, "host", rawHost, "err", err)
-				continue
-			}
+		for _, host := range hosts {
 			if existing, ok := newByHost[host]; ok {
 				r.log.Error("站点 Host 重复，忽略后者", "host", host, "first", existing.meta.ID, "second", meta.ID)
 				continue
@@ -198,11 +263,9 @@ func (r *siteRegistry) reload() {
 		}
 		newSites[meta.ID] = site
 	}
-	for id, old := range r.sites {
-		if _, still := newSites[id]; !still {
-			old.rt.Stop()
-		}
-	}
+
+	r.mu.Lock()
+	oldSites := r.sites
 	r.byHost = newByHost
 	r.sites = newSites
 	r.def = newDef
@@ -211,20 +274,42 @@ func (r *siteRegistry) reload() {
 	} else {
 		r.lastScan = time.Now()
 	}
+	r.mu.Unlock()
+
+	retained := make(map[*siteRuntime]bool, len(newSites))
+	for _, site := range newSites {
+		retained[site.rt] = true
+	}
+	for _, old := range oldSites {
+		if !retained[old.rt] {
+			old.rt.Stop()
+		}
+	}
+	for _, rt := range created {
+		if !retained[rt] {
+			rt.Stop()
+		}
+	}
 	for _, site := range newSites {
 		site.rt.StartWatcher()
 	}
 }
 
 func (r *siteRegistry) stop() {
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	sites := make([]*staticSite, 0, len(r.sites))
 	for id, site := range r.sites {
-		site.rt.Stop()
+		sites = append(sites, site)
 		delete(r.sites, id)
 	}
 	r.byHost = map[string]*staticSite{}
 	r.def = nil
+	r.mu.Unlock()
+	for _, site := range sites {
+		site.rt.Stop()
+	}
 }
 
 func (r *siteRegistry) rescanIfStale() {
@@ -242,7 +327,7 @@ func (r *siteRegistry) rescanIfStale() {
 	if interval > 0 && !last.IsZero() && now.Sub(last) < interval {
 		return
 	}
-	r.reload()
+	r.reloadLocked()
 }
 
 func (r *siteRegistry) match(host string) *staticSite {

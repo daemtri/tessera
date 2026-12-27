@@ -506,3 +506,172 @@ func TestSiteRegistryRescanThrottleAndRemoval(t *testing.T) {
 		t.Fatalf("removed site timer kept firing: before=%d after=%d", before, after)
 	}
 }
+
+func TestSiteRegistryDuplicateIDAndInvalidMeta(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "a", SiteRuntimeMeta{ID: "dup", Hosts: []string{"dup-a.local"}}, map[string]string{
+		"public/index.html": "dup-a-home",
+	})
+	writeSite(t, root, "b", SiteRuntimeMeta{ID: "dup", Hosts: []string{"dup-b.local"}}, map[string]string{
+		"public/index.html": "dup-b-home",
+		"index.js":          `app.static("/", "public"); app.every(10, function () { console.log("dup-b-tick"); });`,
+	})
+	writeSite(t, root, "c-empty-hosts", SiteRuntimeMeta{ID: "emptyhosts", Hosts: []string{}}, map[string]string{
+		"public/index.html": "bad",
+		"index.js":          `app.every(10, function () { console.log("bad-emptyhosts-tick"); });`,
+	})
+	writeSite(t, root, "d-wildcard", SiteRuntimeMeta{ID: "wildcard", Hosts: []string{"*.example.com"}}, map[string]string{
+		"public/index.html": "bad",
+		"index.js":          `app.every(10, function () { console.log("bad-wildcard-tick"); });`,
+	})
+	writeSite(t, root, "e-bad-id", SiteRuntimeMeta{ID: "Bad ID", Hosts: []string{"badid.local"}}, map[string]string{
+		"public/index.html": "bad",
+		"index.js":          `app.every(10, function () { console.log("bad-id-tick"); });`,
+	})
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv := newTestServer(t, root, func(c *ServerConfig) { c.Logger = logger })
+	h := srv.Handler()
+
+	if rec := doRequest(h, http.MethodGet, "dup-a.local", "/", nil); rec.Code != http.StatusOK || rec.Body.String() != "dup-a-home" {
+		t.Fatalf("dup-a host => %d %q", rec.Code, rec.Body.String())
+	}
+	for _, host := range []string{"dup-b.local", "emptyhosts.local", "wildcard.example.com", "badid.local"} {
+		if rec := doRequest(h, http.MethodGet, host, "/", nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("invalid/skipped host %s => %d, want 404", host, rec.Code)
+		}
+	}
+	time.Sleep(60 * time.Millisecond)
+	out := logBuf.String()
+	for _, badTick := range []string{"dup-b-tick", "bad-emptyhosts-tick", "bad-wildcard-tick", "bad-id-tick"} {
+		if strings.Contains(out, badTick) {
+			t.Fatalf("skipped site timer %q ran:\n%s", badTick, out)
+		}
+	}
+	for _, wantLog := range []string{"站点 id 重复", "站点 Host 无效", "站点 id 无效"} {
+		if !strings.Contains(out, wantLog) {
+			t.Fatalf("log missing %q:\n%s", wantLog, out)
+		}
+	}
+	srv.Stop()
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatalf("runtime/handle leaked after Stop: %v", err)
+	}
+}
+
+func TestSiteRegistryConcurrentRescanDoesNotBlockKnownHost(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "site-a", SiteRuntimeMeta{Hosts: []string{"a.com"}}, map[string]string{
+		"public/index.html": "home",
+		"index.js":          `app.static("/", "public"); app.get("/api/ok", function () { return { ok: true }; });`,
+	})
+	h := newTestServer(t, root, func(c *ServerConfig) {
+		c.runtimeTimeout = 300 * time.Millisecond
+	}).Handler()
+
+	writeSite(t, root, "slow", SiteRuntimeMeta{Hosts: []string{"slow.local"}}, map[string]string{
+		"public/index.html": "slow",
+		"index.js":          `while (true) {}`,
+	})
+	slowDone := make(chan int, 1)
+	go func() {
+		rec := doRequest(h, http.MethodGet, "slow.local", "/", nil)
+		slowDone <- rec.Code
+	}()
+	time.Sleep(40 * time.Millisecond)
+	start := time.Now()
+	rec := doRequest(h, http.MethodGet, "a.com", "/api/ok", nil)
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("known host during slow rescan => %d %q", rec.Code, rec.Body.String())
+	}
+	if elapsed > 120*time.Millisecond {
+		t.Fatalf("known host blocked by slow rescan for %v", elapsed)
+	}
+	select {
+	case code := <-slowDone:
+		if code != http.StatusInternalServerError {
+			t.Fatalf("slow site request => %d, want 500", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow rescan request did not finish")
+	}
+}
+
+func TestSiteRegistryScanFailureThrottled(t *testing.T) {
+	root := t.TempDir()
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv := newTestServer(t, root, func(c *ServerConfig) {
+		c.scanInterval = time.Hour
+		c.Logger = logger
+	})
+	h := srv.Handler()
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	fakeNow := time.Date(2026, 12, 28, 12, 0, 0, 0, time.Local)
+	srv.registry.mu.Lock()
+	srv.registry.now = func() time.Time { return fakeNow }
+	srv.registry.lastScan = fakeNow.Add(-2 * time.Hour)
+	srv.registry.mu.Unlock()
+
+	if rec := doRequest(h, http.MethodGet, "unknown.local", "/", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown host with missing root => %d, want 404", rec.Code)
+	}
+	if got := strings.Count(logBuf.String(), "扫描站点目录失败"); got != 1 {
+		t.Fatalf("scan failure log count = %d, want 1:\n%s", got, logBuf.String())
+	}
+	if rec := doRequest(h, http.MethodGet, "unknown2.local", "/", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("second unknown host => %d", rec.Code)
+	}
+	if got := strings.Count(logBuf.String(), "扫描站点目录失败"); got != 1 {
+		t.Fatalf("failed scan not throttled: log count = %d, want 1:\n%s", got, logBuf.String())
+	}
+	fakeNow = fakeNow.Add(2 * time.Hour)
+	_ = doRequest(h, http.MethodGet, "unknown3.local", "/", nil)
+	if got := strings.Count(logBuf.String(), "扫描站点目录失败"); got != 2 {
+		t.Fatalf("scan should retry after interval: log count = %d, want 2:\n%s", got, logBuf.String())
+	}
+}
+
+func TestXinfuTemplateHotReloadThroughServer(t *testing.T) {
+	root := t.TempDir()
+	siteDir := filepath.Join(root, "guizhouxinfu")
+	if err := generateSite(filepath.Join("sites", "guizhouxinfu"), siteDir); err != nil {
+		t.Fatalf("generateSite xinfu: %v", err)
+	}
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	h := newTestServer(t, root, func(c *ServerConfig) {
+		c.watchInterval = 20 * time.Millisecond
+		c.Logger = logger
+	}).Handler()
+
+	if rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", "/", nil); rec.Code != http.StatusOK {
+		t.Fatalf("initial GET / => %d", rec.Code)
+	}
+	tplPath := filepath.Join(siteDir, "templates", "home.html")
+	baseTpl, err := os.ReadFile(tplPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRuntimeFileChanged(t, siteDir, "templates/home.html", string(baseTpl)+"\n<div data-tpl=\"v1\"></div>", 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", "/", nil)
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `data-tpl="v1"`)
+	})
+
+	writeRuntimeFileChanged(t, siteDir, "templates/home.html", `{{if .Title}}unclosed`, 2)
+	waitFor(t, 3*time.Second, func() bool { return strings.Contains(logBuf.String(), "热重载失败") })
+	rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", "/", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `data-tpl="v1"`) {
+		t.Fatalf("failed template reload should keep old page: %d", rec.Code)
+	}
+
+	writeRuntimeFileChanged(t, siteDir, "templates/home.html", string(baseTpl)+"\n<div data-tpl=\"v2\"></div>", 3)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", "/", nil)
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `data-tpl="v2"`)
+	})
+}
