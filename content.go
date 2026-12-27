@@ -8,6 +8,8 @@ const (
 	BrandName         = "馨抚科技"
 	BrandEn           = "XINFU TECHNOLOGY"
 	CreditCode        = "91520102MAKRN3DA6F"
+	ICPNumber         = "黔ICP备2026025921号-1"
+	ICPURL            = "https://beian.miit.gov.cn/"
 	CompanyType       = "有限责任公司分公司（自然人独资）"
 	PersonInCharge    = "陆勇"
 	EstablishedDate   = "2026 年 11 月 09 日"

@@ -36,6 +36,8 @@ type CompanyView struct {
 	Brand          string
 	BrandEn        string
 	CreditCode     string
+	ICP            string
+	ICPURL         string
 	Type           string
 	Person         string
 	Established    string
@@ -139,6 +141,8 @@ func NewApp(fsys embed.FS, cfg Config) (*App, error) {
 			Brand:          BrandName,
 			BrandEn:        BrandEn,
 			CreditCode:     CreditCode,
+			ICP:            ICPNumber,
+			ICPURL:         ICPURL,
 			Type:           CompanyType,
 			Person:         PersonInCharge,
 			Established:    EstablishedDate,
