@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,42 +18,81 @@ import (
 
 var testNow = time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
 
+const testZone = "guizhouxinfu.com"
+
+func defaultTarget() SSLCertTarget {
+	return SSLCertTarget{
+		Name:    "website",
+		Domains: []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
+		DNSZone: testZone,
+		Default: true,
+	}
+}
+
+func apiTarget() SSLCertTarget {
+	return SSLCertTarget{
+		Name:    "api",
+		Domains: []string{"api.guizhouxinfu.com"},
+		DNSZone: testZone,
+	}
+}
+
 type fakeIssuer struct {
-	calls   atomic.Int32
-	zone    string
-	domains []string
-	cert    IssuedCertificate
-	err     error
+	calls     atomic.Int32
+	zone      string
+	domains   []string
+	cert      IssuedCertificate
+	err       error
+	errByJoin map[string]error
 }
 
 func (f *fakeIssuer) Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error) {
 	f.calls.Add(1)
 	f.zone = zone
 	f.domains = append([]string(nil), domains...)
+	if err, ok := f.errByJoin[strings.Join(domains, ",")]; ok {
+		return IssuedCertificate{}, err
+	}
 	return f.cert, f.err
 }
 
 type fakeCertStore struct {
-	calls                 atomic.Int32
-	name, certPEM, keyPEM string
-	certID                string
-	err                   error
+	calls   atomic.Int32
+	names   []string
+	certPEM string
+	keyPEM  string
+	certIDs []string
+	err     error
 }
 
 func (f *fakeCertStore) UploadUserCertificate(ctx context.Context, name, certPEM, keyPEM string) (string, error) {
-	f.calls.Add(1)
-	f.name, f.certPEM, f.keyPEM = name, certPEM, keyPEM
-	return f.certID, f.err
+	idx := int(f.calls.Add(1)) - 1
+	f.names = append(f.names, name)
+	f.certPEM, f.keyPEM = certPEM, keyPEM
+	if f.err != nil {
+		return "", f.err
+	}
+	if idx < len(f.certIDs) {
+		return f.certIDs[idx], nil
+	}
+	return "", errors.New("unexpected upload call")
 }
 
 type fakeALB struct {
-	listCalls   atomic.Int32
-	updateCalls atomic.Int32
-	listenerID  string
-	current     string
-	listErr     error
-	updateErr   error
-	updatedCert string
+	listCalls       atomic.Int32
+	updateCalls     atomic.Int32
+	associateCalls  atomic.Int32
+	dissociateCalls atomic.Int32
+	listenerID      string
+	certs           []ListenerCertificate
+	calls           []string
+	listErr         error
+	updateErr       error
+	associateErr    error
+	dissociateErr   error
+	updatedCert     string
+	associated      []string
+	dissociated     []string
 }
 
 func (f *fakeALB) ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error) {
@@ -61,27 +101,103 @@ func (f *fakeALB) ListListenerCertificates(ctx context.Context, listenerID strin
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return []ListenerCertificate{{CertificateID: f.current, IsDefault: true}}, nil
+	return append([]ListenerCertificate(nil), f.certs...), nil
 }
 
 func (f *fakeALB) UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error {
 	f.updateCalls.Add(1)
 	f.listenerID = listenerID
 	f.updatedCert = certIdentifier
+	f.calls = append(f.calls, "update:"+certIdentifier)
 	if f.updateErr != nil {
 		return f.updateErr
 	}
-	f.current = certIdentifier
+	found := false
+	for i := range f.certs {
+		if f.certs[i].IsDefault {
+			f.certs[i] = ListenerCertificate{CertificateID: certIdentifier, IsDefault: true}
+			found = true
+			break
+		}
+	}
+	if !found {
+		f.certs = append(f.certs, ListenerCertificate{CertificateID: certIdentifier, IsDefault: true})
+	}
 	return nil
 }
 
-func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, alb sslALB, modify ...func(*SSLConfig)) *sslManager {
+func (f *fakeALB) AssociateAdditionalCertificatesWithListener(ctx context.Context, listenerID string, certIdentifiers []string) error {
+	f.associateCalls.Add(1)
+	f.listenerID = listenerID
+	for _, id := range certIdentifiers {
+		f.calls = append(f.calls, "associate:"+id)
+	}
+	if f.associateErr != nil {
+		return f.associateErr
+	}
+	for _, id := range certIdentifiers {
+		if !f.hasCert(id) {
+			f.certs = append(f.certs, ListenerCertificate{CertificateID: id})
+		}
+		f.associated = append(f.associated, id)
+	}
+	return nil
+}
+
+func (f *fakeALB) DissociateAdditionalCertificatesFromListener(ctx context.Context, listenerID string, certIdentifiers []string) error {
+	f.dissociateCalls.Add(1)
+	f.listenerID = listenerID
+	for _, id := range certIdentifiers {
+		f.calls = append(f.calls, "dissociate:"+id)
+	}
+	if f.dissociateErr != nil {
+		return f.dissociateErr
+	}
+	kept := f.certs[:0]
+	for _, cert := range f.certs {
+		if !slices.Contains(certIdentifiers, cert.CertificateID) || cert.IsDefault {
+			kept = append(kept, cert)
+		}
+	}
+	f.certs = kept
+	f.dissociated = append(f.dissociated, certIdentifiers...)
+	return nil
+}
+
+func (f *fakeALB) hasCert(id string) bool {
+	for _, cert := range f.certs {
+		if cert.CertificateID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeALB) defaultCert() string {
+	for _, cert := range f.certs {
+		if cert.IsDefault {
+			return cert.CertificateID
+		}
+	}
+	return ""
+}
+
+func newFakeALB(defaultCert string, additional ...string) *fakeALB {
+	f := &fakeALB{certs: []ListenerCertificate{{CertificateID: defaultCert, IsDefault: true}}}
+	for _, id := range additional {
+		if id != "" {
+			f.certs = append(f.certs, ListenerCertificate{CertificateID: id})
+		}
+	}
+	return f
+}
+
+func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, alb sslALB, targets []SSLCertTarget, modify ...func(*SSLConfig)) *sslManager {
 	t.Helper()
 	cfg := SSLConfig{
-		Domain:        "guizhouxinfu.com",
-		ALBListenerID: "lsn-test",
-		Region:        "cn-hangzhou",
 		DataDir:       t.TempDir(),
+		ALBListenerID: "lsn-test",
+		Certificates:  targets,
 	}
 	for _, fn := range modify {
 		if fn != nil {
@@ -94,21 +210,29 @@ func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, 
 	return m
 }
 
-func validState(certID string, notAfter time.Time) sslState {
-	return sslState{
-		Domain:         "guizhouxinfu.com",
-		Domains:        []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
+func stateFor(domains []string, certID string, notAfter time.Time) sslCertState {
+	return sslCertState{
+		Domains:        append([]string(nil), domains...),
 		CertIdentifier: certID,
 		NotAfter:       notAfter,
 		IssuedAt:       testNow.Add(-24 * time.Hour),
 	}
 }
 
-func mustSaveState(t *testing.T, m *sslManager, st sslState) {
+func mustSaveState(t *testing.T, m *sslManager, states map[string]sslCertState) {
 	t.Helper()
-	if err := saveSSLState(m.statePath(), st); err != nil {
+	if err := saveSSLState(m.statePath(), sslStateFile{Version: 2, Certificates: states}); err != nil {
 		t.Fatalf("saveSSLState: %v", err)
 	}
+}
+
+func mustLoadState(t *testing.T, m *sslManager) *sslStateFile {
+	t.Helper()
+	st, err := loadSSLState(m.statePath())
+	if err != nil || st == nil {
+		t.Fatalf("loadSSLState = %#v, %v", st, err)
+	}
+	return st
 }
 
 func TestNormalizeDomain(t *testing.T) {
@@ -148,7 +272,12 @@ func TestSSLStateFileAtomicAndPerm(t *testing.T) {
 		t.Fatalf("missing state = %#v, %v; want nil, nil", st, err)
 	}
 
-	want := validState("111-cn-hangzhou", testNow.Add(60*24*time.Hour))
+	want := sslStateFile{
+		Version: 2,
+		Certificates: map[string]sslCertState{
+			"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		},
+	}
 	if err := saveSSLState(path, want); err != nil {
 		t.Fatalf("saveSSLState: %v", err)
 	}
@@ -180,36 +309,46 @@ func TestSSLStateFileAtomicAndPerm(t *testing.T) {
 	if _, err := loadSSLState(path); err == nil {
 		t.Fatal("expected error for corrupt state")
 	}
+
+	oldV1 := `{"domain":"guizhouxinfu.com","domains":["guizhouxinfu.com","www.guizhouxinfu.com"],"cert_identifier":"111-cn-hangzhou","not_after":"2027-03-27T08:54:03Z","issued_at":"2026-12-27T09:52:36Z"}`
+	if err := os.WriteFile(path, []byte(oldV1), 0o600); err != nil {
+		t.Fatalf("write old state: %v", err)
+	}
+	if st, err := loadSSLState(path); err != nil || st != nil {
+		t.Fatalf("old v1 state = %#v, %v; want nil, nil", st, err)
+	}
 }
 
 func TestEnsureNoopWhenValid(t *testing.T) {
 	issuer := &fakeIssuer{}
 	certs := &fakeCertStore{}
-	alb := &fakeALB{current: "111-cn-hangzhou"}
-	m := newTestManager(t, issuer, certs, alb)
-	mustSaveState(t, m, validState("111-cn-hangzhou", testNow.Add(60*24*time.Hour)))
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+	})
 
 	if err := m.ensure(context.Background()); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
-	if issuer.calls.Load() != 0 || certs.calls.Load() != 0 || alb.updateCalls.Load() != 0 {
-		t.Fatalf("calls issuer=%d upload=%d update=%d, want 0/0/0", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
+	if issuer.calls.Load() != 0 || certs.calls.Load() != 0 || alb.updateCalls.Load() != 0 || alb.associateCalls.Load() != 0 || alb.dissociateCalls.Load() != 0 {
+		t.Fatalf("unexpected calls issuer=%d upload=%d update=%d associate=%d dissociate=%d",
+			issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load(), alb.associateCalls.Load(), alb.dissociateCalls.Load())
 	}
 	if alb.listCalls.Load() != 1 {
 		t.Fatalf("list calls = %d, want 1", alb.listCalls.Load())
-	}
-	if issuer.domains != nil {
-		t.Fatalf("issuer should not be called, domains=%v", issuer.domains)
 	}
 }
 
 func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 	newNotAfter := testNow.Add(90 * 24 * time.Hour)
 	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT-PEM", KeyPEM: "KEY-PEM", NotAfter: newNotAfter, IssuedAt: testNow}}
-	certs := &fakeCertStore{certID: "222-cn-hangzhou"}
-	alb := &fakeALB{current: "111-cn-hangzhou"}
-	m := newTestManager(t, issuer, certs, alb)
-	mustSaveState(t, m, validState("111-cn-hangzhou", testNow.Add(10*24*time.Hour)))
+	certs := &fakeCertStore{certIDs: []string{"222-cn-hangzhou"}}
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
 
 	if err := m.ensure(context.Background()); err != nil {
 		t.Fatalf("ensure: %v", err)
@@ -217,23 +356,21 @@ func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 || alb.updateCalls.Load() != 1 {
 		t.Fatalf("calls issuer=%d upload=%d update=%d, want 1/1/1", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
 	}
-	if issuer.zone != "guizhouxinfu.com" {
-		t.Fatalf("issuer zone = %q, want guizhouxinfu.com", issuer.zone)
+	if issuer.zone != testZone {
+		t.Fatalf("issuer zone = %q, want %q", issuer.zone, testZone)
 	}
-	if !reflect.DeepEqual(issuer.domains, []string{"guizhouxinfu.com", "www.guizhouxinfu.com"}) {
+	if !reflect.DeepEqual(issuer.domains, defaultTarget().Domains) {
 		t.Fatalf("issuer domains = %v", issuer.domains)
 	}
-	if certs.name != "guizhouxinfu.com-20261227T090000Z" || certs.certPEM != "CERT-PEM" || certs.keyPEM != "KEY-PEM" {
-		t.Fatalf("upload args = %q %q %q", certs.name, certs.certPEM, certs.keyPEM)
+	if len(certs.names) != 1 || certs.names[0] != "website-20261227T090000Z" || certs.certPEM != "CERT-PEM" || certs.keyPEM != "KEY-PEM" {
+		t.Fatalf("upload args = %#v pem=%q key=%q", certs.names, certs.certPEM, certs.keyPEM)
 	}
 	if alb.updatedCert != "222-cn-hangzhou" || alb.listenerID != "lsn-test" {
 		t.Fatalf("alb update = %q listener=%q", alb.updatedCert, alb.listenerID)
 	}
-	st, err := loadSSLState(m.statePath())
-	if err != nil || st == nil {
-		t.Fatalf("load state: %#v, %v", st, err)
-	}
-	if st.CertIdentifier != "222-cn-hangzhou" || !st.NotAfter.Equal(newNotAfter) || !reflect.DeepEqual(st.Domains, sslDomains("guizhouxinfu.com")) {
+	st := mustLoadState(t, m)
+	got := st.Certificates["website"]
+	if st.Version != 2 || got.CertIdentifier != "222-cn-hangzhou" || !got.NotAfter.Equal(newNotAfter) || !reflect.DeepEqual(got.Domains, defaultTarget().Domains) {
 		t.Fatalf("state = %#v", st)
 	}
 }
@@ -241,9 +378,9 @@ func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 func TestEnsureFirstIssueWithoutListener(t *testing.T) {
 	newNotAfter := testNow.Add(90 * 24 * time.Hour)
 	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
-	certs := &fakeCertStore{certID: "333-cn-hangzhou"}
+	certs := &fakeCertStore{certIDs: []string{"333-cn-hangzhou"}}
 	alb := &fakeALB{}
-	m := newTestManager(t, issuer, certs, alb, func(c *SSLConfig) { c.ALBListenerID = "" })
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()}, func(c *SSLConfig) { c.ALBListenerID = "" })
 
 	if err := m.ensure(context.Background()); err != nil {
 		t.Fatalf("ensure: %v", err)
@@ -251,21 +388,21 @@ func TestEnsureFirstIssueWithoutListener(t *testing.T) {
 	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 {
 		t.Fatalf("calls issuer=%d upload=%d, want 1/1", issuer.calls.Load(), certs.calls.Load())
 	}
-	if alb.listCalls.Load() != 0 || alb.updateCalls.Load() != 0 {
-		t.Fatalf("alb calls list=%d update=%d, want 0/0", alb.listCalls.Load(), alb.updateCalls.Load())
+	if alb.listCalls.Load() != 0 || alb.updateCalls.Load() != 0 || alb.associateCalls.Load() != 0 || alb.dissociateCalls.Load() != 0 {
+		t.Fatalf("unexpected ALB calls")
 	}
-	st, err := loadSSLState(m.statePath())
-	if err != nil || st == nil || st.CertIdentifier != "333-cn-hangzhou" {
-		t.Fatalf("state = %#v, %v", st, err)
+	st := mustLoadState(t, m)
+	if st.Certificates["website"].CertIdentifier != "333-cn-hangzhou" {
+		t.Fatalf("state = %#v", st)
 	}
 }
 
 func TestEnsureCorruptStateReissues(t *testing.T) {
 	newNotAfter := testNow.Add(90 * 24 * time.Hour)
 	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
-	certs := &fakeCertStore{certID: "444-cn-hangzhou"}
-	alb := &fakeALB{current: "444-cn-hangzhou"}
-	m := newTestManager(t, issuer, certs, alb)
+	certs := &fakeCertStore{certIDs: []string{"444-cn-hangzhou"}}
+	alb := newFakeALB("444-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	if err := os.WriteFile(m.statePath(), []byte("{bad"), 0o600); err != nil {
 		t.Fatalf("write corrupt state: %v", err)
 	}
@@ -276,47 +413,61 @@ func TestEnsureCorruptStateReissues(t *testing.T) {
 	if issuer.calls.Load() != 1 {
 		t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
 	}
-	st, err := loadSSLState(m.statePath())
-	if err != nil || st == nil || st.CertIdentifier != "444-cn-hangzhou" {
-		t.Fatalf("state = %#v, %v", st, err)
+	st := mustLoadState(t, m)
+	if st.Certificates["website"].CertIdentifier != "444-cn-hangzhou" {
+		t.Fatalf("state = %#v", st)
+	}
+}
+
+func TestEnsureOldV1StateTreatedAsNoState(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"new-cn-hangzhou"}}
+	alb := newFakeALB("old-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	oldV1 := `{"domain":"guizhouxinfu.com","domains":["guizhouxinfu.com","www.guizhouxinfu.com"],"cert_identifier":"old-cn-hangzhou","not_after":"2027-03-27T08:54:03Z","issued_at":"2026-12-27T09:52:36Z"}`
+	if err := os.WriteFile(m.statePath(), []byte(oldV1), 0o600); err != nil {
+		t.Fatalf("write old state: %v", err)
+	}
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 {
+		t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
+	}
+	st := mustLoadState(t, m)
+	if st.Version != 2 || st.Certificates["website"].CertIdentifier != "new-cn-hangzhou" {
+		t.Fatalf("state = %#v", st)
 	}
 }
 
 func TestEnsureDomainMismatchReissues(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(*sslState)
-	}{
-		{"domain", func(s *sslState) { s.Domain = "other.com" }},
-		{"domains", func(s *sslState) { s.Domains = []string{"guizhouxinfu.com"} }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			newNotAfter := testNow.Add(90 * 24 * time.Hour)
-			issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
-			certs := &fakeCertStore{certID: "555-cn-hangzhou"}
-			alb := &fakeALB{current: "111-cn-hangzhou"}
-			m := newTestManager(t, issuer, certs, alb)
-			st := validState("111-cn-hangzhou", testNow.Add(60*24*time.Hour))
-			tc.mutate(&st)
-			mustSaveState(t, m, st)
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"555-cn-hangzhou"}}
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor([]string{"guizhouxinfu.com"}, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+	})
 
-			if err := m.ensure(context.Background()); err != nil {
-				t.Fatalf("ensure: %v", err)
-			}
-			if issuer.calls.Load() != 1 {
-				t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
-			}
-		})
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 {
+		t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
 	}
 }
 
-func TestEnsureSyncsListenerWhenCertMismatch(t *testing.T) {
+func TestEnsureSyncsDefaultWhenCertMismatch(t *testing.T) {
 	issuer := &fakeIssuer{}
 	certs := &fakeCertStore{}
-	alb := &fakeALB{current: "old-cn-hangzhou"}
-	m := newTestManager(t, issuer, certs, alb)
-	mustSaveState(t, m, validState("111-cn-hangzhou", testNow.Add(60*24*time.Hour)))
+	alb := newFakeALB("old-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+	})
 
 	if err := m.ensure(context.Background()); err != nil {
 		t.Fatalf("ensure: %v", err)
@@ -332,9 +483,11 @@ func TestEnsureSyncsListenerWhenCertMismatch(t *testing.T) {
 func TestEnsureIssuerFailureKeepsState(t *testing.T) {
 	issuer := &fakeIssuer{err: errors.New("acme boom")}
 	certs := &fakeCertStore{}
-	alb := &fakeALB{current: "111-cn-hangzhou"}
-	m := newTestManager(t, issuer, certs, alb)
-	mustSaveState(t, m, validState("111-cn-hangzhou", testNow.Add(10*24*time.Hour)))
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
 	before, err := os.ReadFile(m.statePath())
 	if err != nil {
 		t.Fatalf("read state before: %v", err)
@@ -356,20 +509,51 @@ func TestEnsureIssuerFailureKeepsState(t *testing.T) {
 	}
 }
 
+func TestEnsureUploadFailureKeepsState(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{err: errors.New("cas down")}
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+	before, err := os.ReadFile(m.statePath())
+	if err != nil {
+		t.Fatalf("read state before: %v", err)
+	}
+
+	err = m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "上传证书到 CAS") {
+		t.Fatalf("ensure error = %v, want 上传证书到 CAS", err)
+	}
+	after, err := os.ReadFile(m.statePath())
+	if err != nil {
+		t.Fatalf("read state after: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("state changed on upload failure")
+	}
+	if alb.updateCalls.Load() != 0 {
+		t.Fatalf("alb update calls = %d, want 0", alb.updateCalls.Load())
+	}
+}
+
 func TestEnsurePersistsStateWhenALBUpdateFails(t *testing.T) {
 	newNotAfter := testNow.Add(90 * 24 * time.Hour)
 	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
-	certs := &fakeCertStore{certID: "222-cn-hangzhou"}
-	alb := &fakeALB{current: "111-cn-hangzhou", updateErr: errors.New("alb fail")}
-	m := newTestManager(t, issuer, certs, alb)
+	certs := &fakeCertStore{certIDs: []string{"222-cn-hangzhou"}}
+	alb := newFakeALB("111-cn-hangzhou")
+	alb.updateErr = errors.New("alb fail")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 
 	err := m.ensure(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "更新 ALB 监听证书") {
-		t.Fatalf("ensure error = %v, want 更新 ALB 监听证书", err)
+	if err == nil || !strings.Contains(err.Error(), "更新 ALB 默认证书") {
+		t.Fatalf("ensure error = %v, want 更新 ALB 默认证书", err)
 	}
-	st, loadErr := loadSSLState(m.statePath())
-	if loadErr != nil || st == nil || st.CertIdentifier != "222-cn-hangzhou" {
-		t.Fatalf("state after failed ALB update = %#v, %v", st, loadErr)
+	st := mustLoadState(t, m)
+	if st.Certificates["website"].CertIdentifier != "222-cn-hangzhou" {
+		t.Fatalf("state after failed ALB update = %#v", st)
 	}
 
 	alb.updateErr = nil
@@ -379,18 +563,219 @@ func TestEnsurePersistsStateWhenALBUpdateFails(t *testing.T) {
 	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 || alb.updateCalls.Load() != 2 {
 		t.Fatalf("calls issuer=%d upload=%d update=%d, want 1/1/2", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
 	}
-	if alb.current != "222-cn-hangzhou" {
-		t.Fatalf("alb current = %q", alb.current)
+	if alb.defaultCert() != "222-cn-hangzhou" {
+		t.Fatalf("alb default = %q", alb.defaultCert())
 	}
+}
+
+func TestEnsureMultipleTargetsIndependent(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	website := defaultTarget()
+	api := apiTarget()
+	issuer := &fakeIssuer{
+		cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow},
+		errByJoin: map[string]error{
+			strings.Join(website.Domains, ","): errors.New("website issue failed"),
+		},
+	}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-old-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{website, api})
+
+	err := m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "website") {
+		t.Fatalf("ensure error = %v, want website error", err)
+	}
+	if issuer.calls.Load() != 2 || certs.calls.Load() != 1 {
+		t.Fatalf("calls issuer=%d upload=%d, want 2/1", issuer.calls.Load(), certs.calls.Load())
+	}
+	st := mustLoadState(t, m)
+	if _, ok := st.Certificates["website"]; ok {
+		t.Fatalf("website state should not exist: %#v", st)
+	}
+	if st.Certificates["api"].CertIdentifier != "api-new-cn-hangzhou" {
+		t.Fatalf("api state = %#v", st)
+	}
+	if alb.defaultCert() != "web-old-cn-hangzhou" || !alb.hasCert("api-new-cn-hangzhou") {
+		t.Fatalf("alb certs = %#v", alb.certs)
+	}
+}
+
+func TestEnsureDefaultAndAdditionalSyncOrder(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"web-new-cn-hangzhou", "api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-old-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget(), defaultTarget()})
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wantCalls := []string{"update:web-new-cn-hangzhou", "associate:api-new-cn-hangzhou"}
+	if !reflect.DeepEqual(alb.calls, wantCalls) {
+		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+	}
+	if alb.defaultCert() != "web-new-cn-hangzhou" || !alb.hasCert("api-new-cn-hangzhou") {
+		t.Fatalf("alb certs = %#v", alb.certs)
+	}
+}
+
+func TestAdditionalCertRenewalAssociatesBeforeDissociates(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wantCalls := []string{"associate:api-new-cn-hangzhou", "dissociate:api-old-cn-hangzhou"}
+	if !reflect.DeepEqual(alb.calls, wantCalls) {
+		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+	}
+	st := mustLoadState(t, m)
+	got := st.Certificates["api"]
+	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "" {
+		t.Fatalf("api state = %#v", got)
+	}
+	if !alb.hasCert("api-new-cn-hangzhou") || alb.hasCert("api-old-cn-hangzhou") || alb.defaultCert() != "web-cn-hangzhou" {
+		t.Fatalf("alb certs = %#v", alb.certs)
+	}
+}
+
+func TestAdditionalCertAssociateFailureRetriesCleanup(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
+	alb.associateErr = errors.New("assoc fail")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+
+	err := m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "绑定 ALB 扩展证书") {
+		t.Fatalf("ensure error = %v, want 绑定 ALB 扩展证书", err)
+	}
+	st := mustLoadState(t, m)
+	got := st.Certificates["api"]
+	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "api-old-cn-hangzhou" {
+		t.Fatalf("api state after failed associate = %#v", got)
+	}
+	if alb.dissociateCalls.Load() != 0 {
+		t.Fatalf("dissociate calls = %d, want 0", alb.dissociateCalls.Load())
+	}
+
+	alb.associateErr = nil
+	alb.calls = nil
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 {
+		t.Fatalf("calls issuer=%d upload=%d, want 1/1", issuer.calls.Load(), certs.calls.Load())
+	}
+	wantCalls := []string{"associate:api-new-cn-hangzhou", "dissociate:api-old-cn-hangzhou"}
+	if !reflect.DeepEqual(alb.calls, wantCalls) {
+		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+	}
+	st = mustLoadState(t, m)
+	if st.Certificates["api"].PreviousCertIdentifier != "" {
+		t.Fatalf("previous cert not cleared: %#v", st.Certificates["api"])
+	}
+}
+
+func TestAdditionalCertNeverDissociatesProtected(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
+	alb := newFakeALB("api-old-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+	})
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wantCalls := []string{"associate:api-new-cn-hangzhou"}
+	if !reflect.DeepEqual(alb.calls, wantCalls) {
+		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+	}
+	if alb.defaultCert() != "api-old-cn-hangzhou" || !alb.hasCert("api-old-cn-hangzhou") {
+		t.Fatalf("protected cert removed: %#v", alb.certs)
+	}
+}
+
+func TestAdditionalCertAssociateWhenNotBound(t *testing.T) {
+	issuer := &fakeIssuer{}
+	certs := &fakeCertStore{}
+	alb := newFakeALB("web-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"api": stateFor(apiTarget().Domains, "api-1-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+	})
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if issuer.calls.Load() != 0 || certs.calls.Load() != 0 || alb.updateCalls.Load() != 0 || alb.associateCalls.Load() != 1 || alb.dissociateCalls.Load() != 0 {
+		t.Fatalf("unexpected calls")
+	}
+	wantCalls := []string{"associate:api-1-cn-hangzhou"}
+	if !reflect.DeepEqual(alb.calls, wantCalls) {
+		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+	}
+}
+
+func TestEnsureHandlesEmptyListenerCertificates(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		issuer := &fakeIssuer{}
+		certs := &fakeCertStore{}
+		alb := &fakeALB{}
+		m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+		mustSaveState(t, m, map[string]sslCertState{
+			"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		})
+		if err := m.ensure(context.Background()); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		wantCalls := []string{"update:111-cn-hangzhou"}
+		if !reflect.DeepEqual(alb.calls, wantCalls) {
+			t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+		}
+	})
+	t.Run("additional", func(t *testing.T) {
+		issuer := &fakeIssuer{}
+		certs := &fakeCertStore{}
+		alb := &fakeALB{}
+		m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+		mustSaveState(t, m, map[string]sslCertState{
+			"api": stateFor(apiTarget().Domains, "api-1-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		})
+		if err := m.ensure(context.Background()); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		wantCalls := []string{"associate:api-1-cn-hangzhou"}
+		if !reflect.DeepEqual(alb.calls, wantCalls) {
+			t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
+		}
+	})
 }
 
 func TestRunStopsOnContextCancel(t *testing.T) {
 	issuer := &fakeIssuer{}
 	certs := &fakeCertStore{}
-	alb := &fakeALB{current: "111-cn-hangzhou"}
-	m := newTestManager(t, issuer, certs, alb)
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	m.checkInterval = 10 * time.Millisecond
-	mustSaveState(t, m, validState("111-cn-hangzhou", testNow.Add(60*24*time.Hour)))
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

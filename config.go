@@ -31,6 +31,28 @@ type AppSSLConfig struct {
 	Certificates  []SSLCertTarget
 }
 
+type SSLConfig struct {
+	Email         string
+	Region        string
+	ACMEDirectory string
+	ALBListenerID string
+	DataDir       string
+	Version       string
+	Certificates  []SSLCertTarget
+}
+
+func (c AppSSLConfig) toSSLConfig(dataDir, version string) SSLConfig {
+	return SSLConfig{
+		Email:         c.Email,
+		Region:        c.Region,
+		ACMEDirectory: c.ACMEDirectory,
+		ALBListenerID: c.ALBListenerID,
+		DataDir:       dataDir,
+		Version:       version,
+		Certificates:  append([]SSLCertTarget(nil), c.Certificates...),
+	}
+}
+
 type fileConfig struct {
 	ACME         acmeFileConfig   `toml:"acme"`
 	ALB          albFileConfig    `toml:"alb"`

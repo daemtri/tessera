@@ -97,13 +97,18 @@ func main() {
 			os.Exit(1)
 		}
 		sslMgr = newSSLManager(SSLConfig{
-			Domain:        domain,
 			Email:         *sslEmail,
 			ALBListenerID: strings.TrimSpace(*albListenerID),
 			Region:        strings.TrimSpace(*sslRegion),
 			ACMEDirectory: *sslACMEDirectory,
 			DataDir:       *dataDir,
 			Version:       version,
+			Certificates: []SSLCertTarget{{
+				Name:    "default",
+				Domains: sslDomains(domain),
+				DNSZone: domain,
+				Default: true,
+			}},
 		}, logger, issuer, aliyun, aliyun)
 	}
 
