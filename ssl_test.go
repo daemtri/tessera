@@ -19,13 +19,15 @@ var testNow = time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
 
 type fakeIssuer struct {
 	calls   atomic.Int32
+	zone    string
 	domains []string
 	cert    IssuedCertificate
 	err     error
 }
 
-func (f *fakeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertificate, error) {
+func (f *fakeIssuer) Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error) {
 	f.calls.Add(1)
+	f.zone = zone
 	f.domains = append([]string(nil), domains...)
 	return f.cert, f.err
 }
@@ -214,6 +216,9 @@ func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 	}
 	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 || alb.updateCalls.Load() != 1 {
 		t.Fatalf("calls issuer=%d upload=%d update=%d, want 1/1/1", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
+	}
+	if issuer.zone != "guizhouxinfu.com" {
+		t.Fatalf("issuer zone = %q, want guizhouxinfu.com", issuer.zone)
 	}
 	if !reflect.DeepEqual(issuer.domains, []string{"guizhouxinfu.com", "www.guizhouxinfu.com"}) {
 		t.Fatalf("issuer domains = %v", issuer.domains)

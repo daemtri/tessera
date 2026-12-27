@@ -90,7 +90,6 @@ func main() {
 			DirectoryURL: *sslACMEDirectory,
 			Email:        *sslEmail,
 			DataDir:      *dataDir,
-			Zone:         domain,
 			UserAgent:    "xinfu-site/" + version,
 		}, aliyun, logger)
 		if err != nil {

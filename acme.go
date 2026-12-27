@@ -33,7 +33,7 @@ type IssuedCertificate struct {
 }
 
 type certificateIssuer interface {
-	Issue(ctx context.Context, domains []string) (IssuedCertificate, error)
+	Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error)
 }
 
 type sslDNS interface {
@@ -46,7 +46,6 @@ type ACMEConfig struct {
 	DirectoryURL string
 	Email        string
 	DataDir      string
-	Zone         string
 	UserAgent    string
 	WaitTimeout  time.Duration
 	PollInterval time.Duration
@@ -71,10 +70,6 @@ type acmeIssuer struct {
 func newACMEIssuer(cfg ACMEConfig, dns sslDNS, log *slog.Logger) (*acmeIssuer, error) {
 	if log == nil {
 		log = slog.Default()
-	}
-	cfg.Zone = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cfg.Zone)), ".")
-	if cfg.Zone == "" {
-		return nil, errors.New("ACME 需要配置 DNS Zone")
 	}
 	cfg.DirectoryURL = strings.TrimSpace(cfg.DirectoryURL)
 	if cfg.DirectoryURL == "" {
@@ -269,9 +264,13 @@ func lookupTXTFromServers(ctx context.Context, fqdn string, servers []string, qu
 	return intersection, nil
 }
 
-func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertificate, error) {
+func (i *acmeIssuer) Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error) {
 	if len(domains) == 0 {
 		return IssuedCertificate{}, errors.New("ACME 域名列表为空")
+	}
+	zone = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
+	if zone == "" {
+		return IssuedCertificate{}, errors.New("ACME 需要 DNS Zone")
 	}
 	accountKey, err := loadOrCreateAccountKey(i.cfg.DataDir)
 	if err != nil {
@@ -326,7 +325,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 		if err != nil {
 			return IssuedCertificate{}, fmt.Errorf("计算 DNS-01 记录值: %w", err)
 		}
-		rr, fqdn, err := challengeRecord(i.cfg.Zone, authz.Identifier.Value)
+		rr, fqdn, err := challengeRecord(zone, authz.Identifier.Value)
 		if err != nil {
 			return IssuedCertificate{}, err
 		}
@@ -341,7 +340,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 	for _, p := range pending {
 		records = append(records, p.rec)
 	}
-	recordIDs, err := addTXTRecords(issueCtx, i.dns, i.cfg.Zone, records)
+	recordIDs, err := addTXTRecords(issueCtx, i.dns, zone, records)
 	if err != nil {
 		return IssuedCertificate{}, err
 	}
@@ -352,7 +351,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, domains []string) (IssuedCertifi
 	}()
 
 	if len(records) > 0 {
-		servers, err := i.dns.DescribeDomainInfo(issueCtx, i.cfg.Zone)
+		servers, err := i.dns.DescribeDomainInfo(issueCtx, zone)
 		if err != nil {
 			return IssuedCertificate{}, fmt.Errorf("查询权威 DNS: %w", err)
 		}

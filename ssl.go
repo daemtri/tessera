@@ -184,7 +184,7 @@ func (m *sslManager) ensure(ctx context.Context) error {
 		return m.syncALB(ctx, st.CertIdentifier)
 	}
 
-	issued, err := m.issuer.Issue(ctx, sslDomains(m.cfg.Domain))
+	issued, err := m.issuer.Issue(ctx, m.cfg.Domain, sslDomains(m.cfg.Domain))
 	if err != nil {
 		return fmt.Errorf("签发证书: %w", err)
 	}
