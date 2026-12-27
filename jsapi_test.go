@@ -449,7 +449,7 @@ module.exports = { get: function (ctx) { counter++; return ctx.json(200, { n: co
 
 func contactTestSite(t *testing.T) string {
 	t.Helper()
-	src, err := os.ReadFile(filepath.Join("sites", "guizhouxinfu", "server", "contact.js"))
+	src, err := os.ReadFile(filepath.Join("sites", "guizhouxinfu", "lib", "contact.js"))
 	if err != nil {
 		t.Fatalf("read contact.js: %v", err)
 	}
@@ -610,6 +610,17 @@ func TestContactJSHandler(t *testing.T) {
 	body = decodeBodyMap(t, rec)
 	if body["ok"] != false || body["error"] != "提交内容过长，请精简后重试。" {
 		t.Fatalf("big contact body = %#v", body)
+	}
+
+	// 多字节 UTF-8：6000 个汉字约 18KB 字节，但 JS length 约 6K，应按字节返回 413。
+	bigUTF8 := `{"name":"张三","message":"` + strings.Repeat("字", 6000) + `"}`
+	rec = postContact(t, h, bigUTF8, "application/json")
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("big UTF-8 contact => %d, want 413 (body %q)", rec.Code, rec.Body.String())
+	}
+	body = decodeBodyMap(t, rec)
+	if body["ok"] != false || body["error"] != "提交内容过长，请精简后重试。" {
+		t.Fatalf("big UTF-8 contact body = %#v", body)
 	}
 
 	// GET 等非 POST 方法由宿主返回 405 + Allow: POST。

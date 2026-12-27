@@ -138,7 +138,7 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 		}
 		seenPaths[pagePath] = true
 		templateName, _ := rawString(pageRaw, "template", false)
-		if templateName == "" || strings.ContainsAny(templateName, "/\\") || strings.Contains(templateName, "..") {
+		if templateName == "" || !strings.HasSuffix(templateName, ".html") || strings.ContainsAny(templateName, "/\\") || strings.Contains(templateName, "..") {
 			return nil, fmt.Errorf("%s [[pages]] path %q 的 template 无效", tomlPath, pagePath)
 		}
 		templatePath := filepath.Join(siteDir, "templates", templateName)
@@ -260,6 +260,9 @@ func validatePagePath(p string) error {
 	if p == "" || !strings.HasPrefix(p, "/") {
 		return errors.New("必须以 / 开头")
 	}
+	if p == "/api" || strings.HasPrefix(p, "/api/") {
+		return errors.New("/api 路径保留给服务端接口")
+	}
 	if strings.Contains(p, "..") || strings.ContainsAny(p, "\\\x00?#") {
 		return errors.New("包含非法字符")
 	}
@@ -313,6 +316,10 @@ func generateSite(siteDir, outDir string) error {
 	if err != nil {
 		return err
 	}
+	indexInfo, err := os.Stat(filepath.Join(absSite, "index.js"))
+	if err != nil || !indexInfo.Mode().IsRegular() {
+		return fmt.Errorf("站点缺少根目录 index.js: %s", absSite)
+	}
 
 	tplFiles, err := filepath.Glob(filepath.Join(absSite, "templates", "*.html"))
 	if err != nil {
@@ -334,6 +341,9 @@ func generateSite(siteDir, outDir string) error {
 	if err != nil {
 		return err
 	}
+	if err := os.Chmod(stage, 0o755); err != nil {
+		return err
+	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -349,7 +359,7 @@ func generateSite(siteDir, outDir string) error {
 	if err != nil {
 		return err
 	}
-	if err := copyServerDir(filepath.Join(absSite, "server"), filepath.Join(stage, "server")); err != nil {
+	if err := copyJSModules(absSite, stage); err != nil {
 		return err
 	}
 
@@ -401,12 +411,26 @@ func generateSite(siteDir, outDir string) error {
 		return err
 	}
 
-	if err := os.RemoveAll(absOut); err != nil {
+	var backup string
+	if _, err := os.Stat(absOut); err == nil {
+		backup = absOut + ".sitegen-old"
+		_ = os.RemoveAll(backup)
+		if err := os.Rename(absOut, backup); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := os.Rename(stage, absOut); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, absOut)
+		}
 		return err
 	}
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
+	_ = os.Chmod(absOut, 0o755)
 	ok = true
 	return nil
 }
@@ -460,33 +484,41 @@ func copyStaticAndHash(srcDir, dstDir string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil))[:10], nil
 }
 
-func copyServerDir(srcDir, dstDir string) error {
-	info, err := os.Stat(srcDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return nil
-	}
-	return filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+func copyJSModules(siteDir, stageDir string) error {
+	return filepath.WalkDir(siteDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(srcDir, p)
+		rel, err := filepath.Rel(siteDir, p)
 		if err != nil {
 			return err
 		}
-		dst := filepath.Join(dstDir, rel)
+		if rel == "." {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		first := strings.Split(slash, "/")[0]
 		if d.IsDir() {
-			return os.MkdirAll(dst, 0o755)
+			if first == "templates" || first == "static" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if first == "templates" || first == "static" || !strings.HasSuffix(strings.ToLower(d.Name()), ".js") {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("服务端 JS 不能是符号链接或特殊文件: %s", slash)
 		}
 		data, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
+		dst := filepath.Join(stageDir, rel)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}

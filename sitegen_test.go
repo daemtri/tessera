@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -52,7 +53,8 @@ var validTestSiteFiles = map[string]string{
 	"templates/404.html":      `{{template "head" .}}<body class="{{.BodyClass}}">not found {{.Year}}</body>`,
 	"static/css/site.css":     "body{color:red}",
 	"static/img/a.png":        "PNGDATA",
-	"server/contact.js":       "module.exports = {};",
+	"index.js":                `app.static("/", "public");`,
+	"lib/helper.js":           "module.exports = {};",
 }
 
 func writeFiles(t *testing.T, root string, files map[string]string) {
@@ -104,11 +106,15 @@ func TestGenerateSiteOutputs(t *testing.T) {
 		"public/sitemap.xml",
 		"public/robots.txt",
 		"site.json",
-		"server/contact.js",
+		"index.js",
+		"lib/helper.js",
 	} {
 		if _, err := os.Stat(filepath.Join(outDir, filepath.FromSlash(rel))); err != nil {
 			t.Fatalf("missing output %s: %v", rel, err)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "server", "contact.js")); !os.IsNotExist(err) {
+		t.Fatalf("server/contact.js should not be generated, err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "public", "404", "index.html")); !os.IsNotExist(err) {
 		t.Fatalf("404 page should not be written as directory index, err=%v", err)
@@ -185,10 +191,15 @@ func TestGenerateXinfuSite(t *testing.T) {
 		"public/robots.txt",
 		"public/static/css/site.css",
 		"site.json",
+		"index.js",
+		"lib/contact.js",
 	} {
 		if _, err := os.Stat(filepath.Join(outDir, filepath.FromSlash(rel))); err != nil {
 			t.Fatalf("missing xinfu output %s: %v", rel, err)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "server", "contact.js")); !os.IsNotExist(err) {
+		t.Fatalf("xinfu output should not contain server/contact.js, err=%v", err)
 	}
 	home := readFile(t, filepath.Join(outDir, "public", "index.html"))
 	if !strings.Contains(home, "黔ICP备2026025921号-1") {
@@ -215,6 +226,57 @@ func TestGenerateXinfuSite(t *testing.T) {
 	}
 	if meta.ID != "guizhouxinfu" || !meta.Default || len(meta.Hosts) != 2 {
 		t.Fatalf("xinfu site.json = %#v", meta)
+	}
+}
+
+func TestGenerateXinfuContactCopy(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "xinfu")
+	if err := generateSite(filepath.Join("sites", "guizhouxinfu"), outDir); err != nil {
+		t.Fatalf("generateSite xinfu: %v", err)
+	}
+	contact := readFile(t, filepath.Join(outDir, "public", "contact", "index.html"))
+	for _, banned := range []string{"会尽快与您联系", "已记录", "同意贵司使用上述信息与我联系", "收到留言后尽快联系", "欢迎直接提交留言"} {
+		if strings.Contains(contact, banned) {
+			t.Fatalf("contact page still contains misleading copy %q", banned)
+		}
+	}
+	if !strings.Contains(contact, "不会保存") {
+		t.Fatal("contact page should state form content is not saved")
+	}
+
+	src, err := loadSiteSource(filepath.Join("sites", "guizhouxinfu"))
+	if err != nil {
+		t.Fatalf("loadSiteSource: %v", err)
+	}
+	for _, page := range src.Pages {
+		if page.Path == "/contact" {
+			if strings.Contains(page.Description, "尽快与您联系") {
+				t.Fatalf("contact page description still promises follow-up: %q", page.Description)
+			}
+			if !strings.Contains(page.Description, "不保存") {
+				t.Fatalf("contact page description should mention not saving: %q", page.Description)
+			}
+			return
+		}
+	}
+	t.Fatal("contact page not found in site.toml")
+}
+
+func TestGenerateSiteOutputMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix directory mode check")
+	}
+	siteDir := makeValidTestSite(t)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(siteDir, outDir); err != nil {
+		t.Fatalf("generateSite: %v", err)
+	}
+	info, err := os.Stat(outDir)
+	if err != nil {
+		t.Fatalf("stat outDir: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o755 {
+		t.Fatalf("outDir mode = %o, want 755", mode)
 	}
 }
 
@@ -249,6 +311,8 @@ func TestGenerateSiteInvalid(t *testing.T) {
 		{"missing-body-class", strings.Replace(base, "body_class = \"page-home\"\n", "", 1)},
 		{"page-path-traversal", strings.Replace(base, `path = "/services"`, `path = "/../x"`, 1)},
 		{"page-path-backslash", strings.Replace(base, `path = "/services"`, `path = "/a\\b"`, 1)},
+		{"page-path-api", strings.Replace(base, `path = "/services"`, `path = "/api"`, 1)},
+		{"page-path-api-prefix", strings.Replace(base, `path = "/services"`, `path = "/api/foo"`, 1)},
 		{"reserved-data-key", base + "\nTitle = \"conflict\"\n"},
 		{"unknown-site-field", strings.Replace(base, "default = true", "default = true\nfoo = \"bar\"", 1)},
 		{"unknown-page-field", strings.Replace(base, "body_class = \"page-home\"", "body_class = \"page-home\"\nunknown = 1", 1)},
@@ -266,6 +330,44 @@ func TestGenerateSiteInvalid(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("missing-index", func(t *testing.T) {
+		dir := makeValidTestSite(t)
+		if err := os.Remove(filepath.Join(dir, "index.js")); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateSite(dir, filepath.Join(t.TempDir(), "out")); err == nil {
+			t.Fatal("expected error for missing root index.js")
+		}
+	})
+
+	t.Run("template-non-html", func(t *testing.T) {
+		dir := makeValidTestSite(t)
+		if err := os.WriteFile(filepath.Join(dir, "site.toml"), []byte(strings.Replace(base, `template = "services.html"`, `template = "services.txt"`, 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, dir, map[string]string{"templates/services.txt": "not html"})
+		if err := generateSite(dir, filepath.Join(t.TempDir(), "out")); err == nil {
+			t.Fatal("expected error for non-html template")
+		}
+	})
+
+	t.Run("template-exec-error-preserves-old-output", func(t *testing.T) {
+		dir := makeValidTestSite(t)
+		outDir := filepath.Join(t.TempDir(), "out")
+		if err := generateSite(dir, outDir); err != nil {
+			t.Fatalf("initial generateSite: %v", err)
+		}
+		oldHome := readFile(t, filepath.Join(outDir, "public", "index.html"))
+		files := map[string]string{"templates/home.html": `{{len 5}}`}
+		writeFiles(t, dir, files)
+		if err := generateSite(dir, outDir); err == nil {
+			t.Fatal("expected template exec error")
+		}
+		if got := readFile(t, filepath.Join(outDir, "public", "index.html")); got != oldHome {
+			t.Fatal("failed generation changed previous output")
+		}
+	})
 
 	t.Run("template-exec-error", func(t *testing.T) {
 		dir := t.TempDir()
