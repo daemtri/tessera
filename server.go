@@ -26,6 +26,7 @@ type SiteServer struct {
 	cfg      ServerConfig
 	log      *slog.Logger
 	registry *siteRegistry
+	js       *jsServer
 }
 
 type staticSite struct {
@@ -54,7 +55,7 @@ func NewSiteServer(cfg ServerConfig) *SiteServer {
 		sites:  map[string]*staticSite{},
 	}
 	reg.reload()
-	return &SiteServer{cfg: cfg, log: cfg.Logger, registry: reg}
+	return &SiteServer{cfg: cfg, log: cfg.Logger, registry: reg, js: newJSServer(cfg.Logger)}
 }
 
 func (s *SiteServer) Handler() http.Handler {
@@ -84,7 +85,7 @@ func (s *SiteServer) route(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusNotFound, "接口不存在")
 			return
 		}
-		writeAPIError(w, http.StatusNotFound, "接口不存在")
+		s.js.ServeAPI(w, r, site)
 		return
 	}
 	if site == nil {
