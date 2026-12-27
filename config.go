@@ -1,0 +1,224 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+const (
+	defaultSSLRegion = "cn-hangzhou"
+	maxCertDomains   = 100
+	maxDomainLength  = 253
+)
+
+type SSLCertTarget struct {
+	Name    string
+	Domains []string
+	DNSZone string
+	Default bool
+}
+
+type AppSSLConfig struct {
+	Email         string
+	Region        string
+	ACMEDirectory string
+	ALBListenerID string
+	Certificates  []SSLCertTarget
+}
+
+type fileConfig struct {
+	ACME         acmeFileConfig   `toml:"acme"`
+	ALB          albFileConfig    `toml:"alb"`
+	Certificates []certFileConfig `toml:"certificates"`
+}
+
+type acmeFileConfig struct {
+	Email     string `toml:"email"`
+	Directory string `toml:"directory"`
+	Region    string `toml:"region"`
+}
+
+type albFileConfig struct {
+	ListenerID string `toml:"listener_id"`
+}
+
+type certFileConfig struct {
+	Name    string   `toml:"name"`
+	Domains []string `toml:"domains"`
+	Zone    string   `toml:"zone"`
+	Default bool     `toml:"default"`
+}
+
+var certNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+
+func loadConfigFile(path string) (AppSSLConfig, error) {
+	var fc fileConfig
+	if _, err := toml.DecodeFile(path, &fc); err != nil {
+		return AppSSLConfig{}, fmt.Errorf("解析配置文件 %s: %w", path, err)
+	}
+	region := strings.TrimSpace(fc.ACME.Region)
+	if region == "" {
+		region = defaultSSLRegion
+	}
+	listenerID := strings.TrimSpace(fc.ALB.ListenerID)
+	targets := make([]SSLCertTarget, 0, len(fc.Certificates))
+	for idx, c := range fc.Certificates {
+		name := strings.TrimSpace(c.Name)
+		if !certNameRe.MatchString(name) {
+			return AppSSLConfig{}, fmt.Errorf("配置 %s 第 %d 个证书的 name %q 无效（仅允许字母、数字、下划线、短横线，1-32 位）", path, idx+1, c.Name)
+		}
+		zone, err := normalizeZone(c.Zone)
+		if err != nil {
+			return AppSSLConfig{}, fmt.Errorf("配置 %s 证书 %s 的 zone %q 无效: %w", path, name, c.Zone, err)
+		}
+		domains := make([]string, 0, len(c.Domains))
+		for _, raw := range c.Domains {
+			d, err := normalizeCertDomain(raw)
+			if err != nil {
+				return AppSSLConfig{}, fmt.Errorf("配置 %s 证书 %s 的域名 %q 无效: %w", path, name, raw, err)
+			}
+			domains = append(domains, d)
+		}
+		targets = append(targets, SSLCertTarget{Name: name, Domains: domains, DNSZone: zone, Default: c.Default})
+	}
+	if err := validateCertTargets(targets, listenerID); err != nil {
+		return AppSSLConfig{}, fmt.Errorf("配置 %s 校验失败: %w", path, err)
+	}
+	return AppSSLConfig{
+		Email:         strings.TrimSpace(fc.ACME.Email),
+		Region:        region,
+		ACMEDirectory: strings.TrimSpace(fc.ACME.Directory),
+		ALBListenerID: listenerID,
+		Certificates:  targets,
+	}, nil
+}
+
+func legacyConfig(domain, email, listenerID, region, acmeDirectory string) (AppSSLConfig, error) {
+	d, err := normalizeDomain(domain)
+	if err != nil {
+		return AppSSLConfig{}, err
+	}
+	region = strings.TrimSpace(region)
+	if region == "" {
+		region = defaultSSLRegion
+	}
+	listenerID = strings.TrimSpace(listenerID)
+	targets := []SSLCertTarget{{
+		Name:    "default",
+		Domains: sslDomains(d),
+		DNSZone: d,
+		Default: true,
+	}}
+	if err := validateCertTargets(targets, listenerID); err != nil {
+		return AppSSLConfig{}, err
+	}
+	return AppSSLConfig{
+		Email:         strings.TrimSpace(email),
+		Region:        region,
+		ACMEDirectory: strings.TrimSpace(acmeDirectory),
+		ALBListenerID: listenerID,
+		Certificates:  targets,
+	}, nil
+}
+
+func normalizeCertDomain(raw string) (string, error) {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if d == "" {
+		return "", errors.New("域名不能为空")
+	}
+	if len(d) > maxDomainLength {
+		return "", fmt.Errorf("域名 %q 超过 %d 字符", raw, maxDomainLength)
+	}
+	wildcard := ""
+	if strings.HasPrefix(d, "*.") {
+		wildcard = "*."
+		d = d[2:]
+	}
+	if strings.Contains(d, "*") {
+		return "", fmt.Errorf("域名 %q 无效：通配符只能位于最左标签", raw)
+	}
+	if strings.Contains(d, "://") || strings.ContainsAny(d, " /\\:?#") {
+		return "", fmt.Errorf("域名 %q 无效", raw)
+	}
+	if net.ParseIP(d) != nil {
+		return "", fmt.Errorf("域名 %q 不能是 IP 地址", raw)
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
+		return "", fmt.Errorf("域名 %q 无效", raw)
+	}
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 {
+			return "", fmt.Errorf("域名 %q 无效", raw)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", fmt.Errorf("域名 %q 无效", raw)
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '-' {
+				return "", fmt.Errorf("域名 %q 无效", raw)
+			}
+		}
+	}
+	return wildcard + d, nil
+}
+
+func normalizeZone(raw string) (string, error) {
+	zone, err := normalizeCertDomain(raw)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(zone, "*.") {
+		return "", errors.New("zone 不能是通配符域名")
+	}
+	return zone, nil
+}
+
+func validateCertTargets(targets []SSLCertTarget, listenerID string) error {
+	if len(targets) == 0 {
+		return errors.New("至少需要配置一个证书目标")
+	}
+	names := make(map[string]bool, len(targets))
+	seenDomains := make(map[string]string)
+	defaults := 0
+	for _, target := range targets {
+		if !certNameRe.MatchString(target.Name) {
+			return fmt.Errorf("证书名称 %q 无效（仅允许字母、数字、下划线、短横线，1-32 位）", target.Name)
+		}
+		if names[target.Name] {
+			return fmt.Errorf("证书名称 %q 重复", target.Name)
+		}
+		names[target.Name] = true
+		if len(target.Domains) == 0 {
+			return fmt.Errorf("证书 %s 的 domains 不能为空", target.Name)
+		}
+		if len(target.Domains) > maxCertDomains {
+			return fmt.Errorf("证书 %s 的域名数量 %d 超过上限 %d", target.Name, len(target.Domains), maxCertDomains)
+		}
+		if target.DNSZone == "" {
+			return fmt.Errorf("证书 %s 缺少 zone", target.Name)
+		}
+		for _, domain := range target.Domains {
+			base := strings.TrimPrefix(domain, "*.")
+			if base != target.DNSZone && !strings.HasSuffix(base, "."+target.DNSZone) {
+				return fmt.Errorf("证书 %s 的域名 %q 不在 zone %q 内", target.Name, domain, target.DNSZone)
+			}
+			if prev, exists := seenDomains[domain]; exists {
+				return fmt.Errorf("域名 %q 同时在证书 %s 与 %s 中配置", domain, prev, target.Name)
+			}
+			seenDomains[domain] = target.Name
+		}
+		if target.Default {
+			defaults++
+		}
+	}
+	if strings.TrimSpace(listenerID) != "" && defaults != 1 {
+		return fmt.Errorf("配置了 ALB 监听时必须有且仅有一个 default = true 的证书（当前 %d 个）", defaults)
+	}
+	return nil
+}
