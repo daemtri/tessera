@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,15 +9,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 )
-
-// web embeds all templates and static assets into the binary.
-//
-//go:embed web
-var webFS embed.FS
 
 // version can be overridden at build time with -ldflags "-X main.version=1.0.0".
 var version = "dev"
@@ -41,12 +36,16 @@ func envBool(key string) bool {
 func main() {
 	var (
 		addr        = flag.String("addr", envOr("XF_ADDR", ":8080"), "HTTP 监听地址，例如 :8080")
-		dataDir     = flag.String("data", envOr("XF_DATA_DIR", "data"), "留言数据保存目录")
-		baseURL     = flag.String("base-url", envOr("XF_BASE_URL", ""), "站点对外访问地址，例如 https://www.example.com（用于 canonical、sitemap）")
-		trustProxy  = flag.Bool("trust-proxy", envBool("XF_TRUST_PROXY"), "信任反向代理的 X-Real-IP / X-Forwarded-For（同机回环代理默认信任）")
+		dataDir     = flag.String("data", envOr("XF_DATA_DIR", "data"), "自动 SSL 数据目录（保存证书状态与 ACME 账户密钥）")
+		baseURL     = flag.String("base-url", envOr("XF_BASE_URL", ""), "站点对外访问地址，例如 https://www.example.com（HTTP→HTTPS 重定向使用）")
+		trustProxy  = flag.Bool("trust-proxy", envBool("XF_TRUST_PROXY"), "信任反向代理头（保留兼容）")
 		showVersion = flag.Bool("version", false, "打印版本号后退出")
 
-		configPath       = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
+		generate   = flag.String("generate", "", "生成静态站点：站点源目录（如 sites/guizhouxinfu）")
+		outDir     = flag.String("out", "", "生成静态站点：输出目录")
+		sitesDir   = flag.String("sites-dir", envOr("XF_SITES_DIR", ""), "站点根目录（覆盖 config.toml 的 [sites].root）")
+		configPath = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
+
 		sslDomain        = flag.String("ssl-domain", envOr("XF_SSL_DOMAIN", ""), "旧版兼容：自动 SSL 主域名，例如 guizhouxinfu.com（无 config.toml 时生效）")
 		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "旧版兼容：Let's Encrypt 账户联系邮箱（可选）")
 		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "旧版兼容：需要更新默认证书的 ALB HTTPS 监听 ID")
@@ -60,24 +59,31 @@ func main() {
 		return
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	app, err := NewApp(webFS, Config{
-		DataDir:    *dataDir,
-		BaseURL:    *baseURL,
-		Version:    version,
-		TrustProxy: *trustProxy,
-		Logger:     logger,
-	})
-	if err != nil {
-		logger.Error("初始化失败", "err", err)
-		os.Exit(1)
+	if strings.TrimSpace(*generate) != "" {
+		if strings.TrimSpace(*outDir) == "" {
+			fmt.Fprintln(os.Stderr, "使用 -generate 时必须同时指定 -out <输出目录>")
+			os.Exit(1)
+		}
+		if err := generateSite(*generate, *outDir); err != nil {
+			fmt.Fprintf(os.Stderr, "生成站点失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
-	var sslMgr *sslManager
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
 	exePath, exeErr := os.Executable()
 	if exeErr != nil {
 		logger.Warn("获取可执行文件路径失败，无法自动发现 config.toml", "err", exeErr)
 	}
+
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		logger.Error("创建数据目录失败", "data_dir", *dataDir, "err", err)
+		os.Exit(1)
+	}
+
+	var sslMgr *sslManager
 	sslCfg, sslSource, sslErr := resolveSSLConfig(SSLStartupOptions{
 		ExplicitConfigPath: *configPath,
 		ExecutablePath:     exePath,
@@ -115,9 +121,26 @@ func main() {
 		}
 	}
 
+	sitesRoot, sitesErr := resolveSitesRoot(*configPath, exePath, *sitesDir)
+	if sitesErr != nil {
+		logger.Error("解析站点根目录配置失败，使用默认站点根目录", "err", sitesErr)
+		if exeErr == nil && strings.TrimSpace(exePath) != "" {
+			sitesRoot = filepath.Join(filepath.Dir(exePath), "sites")
+		} else {
+			sitesRoot = "sites"
+		}
+	}
+	siteServer := NewSiteServer(ServerConfig{
+		BaseURL:    *baseURL,
+		TrustProxy: *trustProxy,
+		Version:    version,
+		SitesRoot:  sitesRoot,
+		Logger:     logger,
+	})
+
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           app.Handler(),
+		Handler:           siteServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       20 * time.Second,
 		WriteTimeout:      40 * time.Second,
@@ -133,10 +156,10 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("馨抚科技官网已启动",
+		logger.Info("静态站点服务已启动",
 			"addr", *addr,
 			"version", version,
-			"asset_version", app.AssetVersion(),
+			"sites_root", sitesRoot,
 			"data_dir", *dataDir,
 		)
 		errCh <- srv.ListenAndServe()

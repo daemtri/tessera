@@ -132,7 +132,6 @@ func TestLoadConfigFileInvalid(t *testing.T) {
 		name    string
 		content string
 	}{
-		{"no-certificates", `[acme]` + "\n" + `region = "cn-hangzhou"`},
 		{"syntax", `not toml = [`},
 		{"missing-name", "[[certificates]]\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
 		{"missing-domains", "[[certificates]]\nname = \"x\"\nzone = \"guizhouxinfu.com\"\n"},
@@ -300,11 +299,192 @@ func TestResolveSSLConfigDisabled(t *testing.T) {
 
 func TestResolveSSLConfigInvalidFileError(t *testing.T) {
 	exeDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[acme]\nregion = \"cn-hangzhou\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[acme]\nunknown_field = true\n"), 0o600); err != nil {
 		t.Fatalf("write invalid config: %v", err)
 	}
 	_, _, err := resolveSSLConfig(SSLStartupOptions{ExecutablePath: filepath.Join(exeDir, "xinfu-site")})
 	if err == nil {
 		t.Fatal("expected error for invalid config file")
 	}
+}
+
+func TestLoadAppConfigSitesRoot(t *testing.T) {
+	path := writeTempConfig(t, `
+[sites]
+root = "custom"
+
+[[certificates]]
+name = "wildcard"
+domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
+zone = "guizhouxinfu.com"
+default = true
+`)
+	cfg, err := loadAppConfig(path)
+	if err != nil {
+		t.Fatalf("loadAppConfig: %v", err)
+	}
+	if cfg.Sites.Root != "custom" {
+		t.Fatalf("Sites.Root = %q, want custom", cfg.Sites.Root)
+	}
+	if len(cfg.SSL.Certificates) != 1 {
+		t.Fatalf("certificates = %#v", cfg.SSL.Certificates)
+	}
+
+	noSites := writeTempConfig(t, wildcardConfigTOML)
+	cfg, err = loadAppConfig(noSites)
+	if err != nil {
+		t.Fatalf("loadAppConfig(no sites): %v", err)
+	}
+	if cfg.Sites.Root != "sites" {
+		t.Fatalf("default Sites.Root = %q, want sites", cfg.Sites.Root)
+	}
+
+	trimmed := writeTempConfig(t, "[sites]\nroot = \"  \"\n")
+	cfg, err = loadAppConfig(trimmed)
+	if err != nil {
+		t.Fatalf("loadAppConfig(blank root): %v", err)
+	}
+	if cfg.Sites.Root != "sites" {
+		t.Fatalf("blank Sites.Root = %q, want sites", cfg.Sites.Root)
+	}
+}
+
+func TestLoadAppConfigNoCertificates(t *testing.T) {
+	path := writeTempConfig(t, `
+[sites]
+root = "sites"
+`)
+	cfg, err := loadAppConfig(path)
+	if err != nil {
+		t.Fatalf("loadAppConfig no certificates: %v", err)
+	}
+	if len(cfg.SSL.Certificates) != 0 || cfg.Sites.Root != "sites" {
+		t.Fatalf("cfg = %#v", cfg)
+	}
+	if sslCfg, err := loadConfigFile(path); err != nil || len(sslCfg.Certificates) != 0 {
+		t.Fatalf("loadConfigFile no certificates = %#v, %v", sslCfg, err)
+	}
+
+	withListener := writeTempConfig(t, `
+[alb]
+listener_id = "lsn-test"
+`)
+	cfg, err = loadAppConfig(withListener)
+	if err != nil {
+		t.Fatalf("loadAppConfig listener without certificates: %v", err)
+	}
+	if len(cfg.SSL.Certificates) != 0 {
+		t.Fatalf("certificates = %#v, want empty", cfg.SSL.Certificates)
+	}
+	if configWithListener, source, err := resolveSSLConfig(SSLStartupOptions{ExplicitConfigPath: withListener}); err != nil || source != "config" || len(configWithListener.Certificates) != 0 {
+		t.Fatalf("resolveSSLConfig listener without certs = %#v source=%q err=%v", configWithListener, source, err)
+	}
+}
+
+func TestFindConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	explicit := filepath.Join(dir, "explicit.toml")
+	if err := os.WriteFile(explicit, []byte("[sites]\nroot = \"explicit\"\n"), 0o600); err != nil {
+		t.Fatalf("write explicit: %v", err)
+	}
+	got, isExplicit, found, err := findConfigFile(explicit, "")
+	if err != nil || !isExplicit || !found || got != explicit {
+		t.Fatalf("explicit => %q explicit=%v found=%v err=%v", got, isExplicit, found, err)
+	}
+
+	if _, _, _, err := findConfigFile(filepath.Join(dir, "missing.toml"), ""); err == nil {
+		t.Fatal("expected error for missing explicit config")
+	}
+	if _, _, _, err := findConfigFile(dir, ""); err == nil {
+		t.Fatal("expected error when explicit config path is a directory")
+	}
+
+	exeDir := t.TempDir()
+	if _, isExplicit, found, err := findConfigFile("", filepath.Join(exeDir, "xinfu-site")); err != nil || isExplicit || found {
+		t.Fatalf("no config => explicit=%v found=%v err=%v", isExplicit, found, err)
+	}
+	autoPath := filepath.Join(exeDir, "config.toml")
+	if err := os.WriteFile(autoPath, []byte("[sites]\nroot = \"auto\"\n"), 0o600); err != nil {
+		t.Fatalf("write auto config: %v", err)
+	}
+	got, isExplicit, found, err = findConfigFile("", filepath.Join(exeDir, "xinfu-site"))
+	if err != nil || isExplicit || !found || got != autoPath {
+		t.Fatalf("auto => %q explicit=%v found=%v err=%v", got, isExplicit, found, err)
+	}
+}
+
+func TestResolveSitesRoot(t *testing.T) {
+	t.Run("override-wins", func(t *testing.T) {
+		overrideDir := t.TempDir()
+		got, err := resolveSitesRoot(filepath.Join(t.TempDir(), "missing.toml"), "", overrideDir)
+		if err != nil {
+			t.Fatalf("resolveSitesRoot override: %v", err)
+		}
+		want, _ := filepath.Abs(filepath.Clean(overrideDir))
+		if got != want {
+			t.Fatalf("override root = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("explicit-config-relative-root", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgDir := filepath.Join(dir, "cfg")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[sites]\nroot = \"custom/sites\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveSitesRoot(cfgPath, "", "")
+		if err != nil {
+			t.Fatalf("resolveSitesRoot config: %v", err)
+		}
+		want := filepath.Join(cfgDir, "custom", "sites")
+		if got != want {
+			t.Fatalf("config root = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("exe-config-root", func(t *testing.T) {
+		exeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[sites]\nroot = \"www\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveSitesRoot("", filepath.Join(exeDir, "xinfu-site"), "")
+		if err != nil {
+			t.Fatalf("resolveSitesRoot exe config: %v", err)
+		}
+		if want := filepath.Join(exeDir, "www"); got != want {
+			t.Fatalf("exe config root = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no-config-defaults", func(t *testing.T) {
+		exeDir := t.TempDir()
+		got, err := resolveSitesRoot("", filepath.Join(exeDir, "xinfu-site"), "")
+		if err != nil {
+			t.Fatalf("resolveSitesRoot default: %v", err)
+		}
+		if want := filepath.Join(exeDir, "sites"); got != want {
+			t.Fatalf("default root = %q, want %q", got, want)
+		}
+		got, err = resolveSitesRoot("", "", "")
+		if err != nil || got != "sites" {
+			t.Fatalf("root without exe = %q, %v; want sites", got, err)
+		}
+	})
+
+	t.Run("explicit-config-missing", func(t *testing.T) {
+		if _, err := resolveSitesRoot(filepath.Join(t.TempDir(), "missing.toml"), "", ""); err == nil {
+			t.Fatal("expected error for missing explicit config")
+		}
+	})
+
+	t.Run("invalid-config", func(t *testing.T) {
+		path := writeTempConfig(t, "not toml = [")
+		if _, err := resolveSitesRoot(path, "", ""); err == nil {
+			t.Fatal("expected error for invalid config")
+		}
+	})
 }

@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.0.0"
+  [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,5 +32,22 @@ try {
   $env:CGO_ENABLED = $oldCgo
 }
 
+$distSites = Join-Path "dist" "sites"
+if (Test-Path $distSites) {
+  Remove-Item -Recurse -Force $distSites
+}
+if (Test-Path "sites") {
+  $siteRoots = Get-ChildItem -Directory "sites" | Where-Object { Test-Path (Join-Path $_.FullName "site.toml") }
+  foreach ($site in $siteRoots) {
+    $siteOut = Join-Path $distSites $site.Name
+    Write-Host ("Generating site " + $site.Name + " ...")
+    & "dist/xinfu-site-windows-amd64.exe" -generate $site.FullName -out $siteOut
+    if ($LASTEXITCODE -ne 0) { throw ("site generation failed for " + $site.Name) }
+  }
+}
+
 Write-Host "Build complete:"
 Get-ChildItem "dist/xinfu-site-*" | Where-Object { -not $_.PSIsContainer } | Select-Object Name, Length | Format-Table -AutoSize
+if (Test-Path $distSites) {
+  Get-ChildItem $distSites -Directory | ForEach-Object { Write-Host ("Generated site: dist/sites/" + $_.Name) }
+}

@@ -33,6 +33,15 @@ type AppSSLConfig struct {
 	Certificates  []SSLCertTarget
 }
 
+type SitesConfig struct {
+	Root string
+}
+
+type AppConfig struct {
+	SSL   AppSSLConfig
+	Sites SitesConfig
+}
+
 type SSLConfig struct {
 	Email         string
 	Region        string
@@ -58,7 +67,12 @@ func (c AppSSLConfig) toSSLConfig(dataDir, version string) SSLConfig {
 type fileConfig struct {
 	ACME         acmeFileConfig   `toml:"acme"`
 	ALB          albFileConfig    `toml:"alb"`
+	Sites        sitesFileConfig  `toml:"sites"`
 	Certificates []certFileConfig `toml:"certificates"`
+}
+
+type sitesFileConfig struct {
+	Root string `toml:"root"`
 }
 
 type acmeFileConfig struct {
@@ -81,17 +95,25 @@ type certFileConfig struct {
 var certNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 func loadConfigFile(path string) (AppSSLConfig, error) {
+	cfg, err := loadAppConfig(path)
+	if err != nil {
+		return AppSSLConfig{}, err
+	}
+	return cfg.SSL, nil
+}
+
+func loadAppConfig(path string) (AppConfig, error) {
 	var fc fileConfig
 	md, err := toml.DecodeFile(path, &fc)
 	if err != nil {
-		return AppSSLConfig{}, fmt.Errorf("解析配置文件 %s: %w", path, err)
+		return AppConfig{}, fmt.Errorf("解析配置文件 %s: %w", path, err)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
 		for _, key := range undecoded {
 			keys = append(keys, key.String())
 		}
-		return AppSSLConfig{}, fmt.Errorf("配置 %s 包含未知字段: %s", path, strings.Join(keys, ", "))
+		return AppConfig{}, fmt.Errorf("配置 %s 包含未知字段: %s", path, strings.Join(keys, ", "))
 	}
 	region := strings.TrimSpace(fc.ACME.Region)
 	if region == "" {
@@ -102,31 +124,38 @@ func loadConfigFile(path string) (AppSSLConfig, error) {
 	for idx, c := range fc.Certificates {
 		name := strings.TrimSpace(c.Name)
 		if !certNameRe.MatchString(name) {
-			return AppSSLConfig{}, fmt.Errorf("配置 %s 第 %d 个证书的 name %q 无效（仅允许字母、数字、下划线、短横线，1-32 位）", path, idx+1, c.Name)
+			return AppConfig{}, fmt.Errorf("配置 %s 第 %d 个证书的 name %q 无效（仅允许字母、数字、下划线、短横线，1-32 位）", path, idx+1, c.Name)
 		}
 		zone, err := normalizeZone(c.Zone)
 		if err != nil {
-			return AppSSLConfig{}, fmt.Errorf("配置 %s 证书 %s 的 zone %q 无效: %w", path, name, c.Zone, err)
+			return AppConfig{}, fmt.Errorf("配置 %s 证书 %s 的 zone %q 无效: %w", path, name, c.Zone, err)
 		}
 		domains := make([]string, 0, len(c.Domains))
 		for _, raw := range c.Domains {
 			d, err := normalizeCertDomain(raw)
 			if err != nil {
-				return AppSSLConfig{}, fmt.Errorf("配置 %s 证书 %s 的域名 %q 无效: %w", path, name, raw, err)
+				return AppConfig{}, fmt.Errorf("配置 %s 证书 %s 的域名 %q 无效: %w", path, name, raw, err)
 			}
 			domains = append(domains, d)
 		}
 		targets = append(targets, SSLCertTarget{Name: name, Domains: domains, DNSZone: zone, Default: c.Default})
 	}
 	if err := validateCertTargets(targets, listenerID); err != nil {
-		return AppSSLConfig{}, fmt.Errorf("配置 %s 校验失败: %w", path, err)
+		return AppConfig{}, fmt.Errorf("配置 %s 校验失败: %w", path, err)
 	}
-	return AppSSLConfig{
-		Email:         strings.TrimSpace(fc.ACME.Email),
-		Region:        region,
-		ACMEDirectory: strings.TrimSpace(fc.ACME.Directory),
-		ALBListenerID: listenerID,
-		Certificates:  targets,
+	sitesRoot := strings.TrimSpace(fc.Sites.Root)
+	if sitesRoot == "" {
+		sitesRoot = "sites"
+	}
+	return AppConfig{
+		SSL: AppSSLConfig{
+			Email:         strings.TrimSpace(fc.ACME.Email),
+			Region:        region,
+			ACMEDirectory: strings.TrimSpace(fc.ACME.Directory),
+			ALBListenerID: listenerID,
+			Certificates:  targets,
+		},
+		Sites: SitesConfig{Root: sitesRoot},
 	}, nil
 }
 
@@ -213,7 +242,7 @@ func normalizeZone(raw string) (string, error) {
 
 func validateCertTargets(targets []SSLCertTarget, listenerID string) error {
 	if len(targets) == 0 {
-		return errors.New("至少需要配置一个证书目标")
+		return nil
 	}
 	names := make(map[string]bool, len(targets))
 	seenDomains := make(map[string]string)
@@ -267,28 +296,50 @@ type SSLStartupOptions struct {
 	Version            string
 }
 
+func findConfigFile(explicitPath, executablePath string) (path string, explicit, found bool, err error) {
+	explicitPath = strings.TrimSpace(explicitPath)
+	if explicitPath != "" {
+		info, statErr := os.Stat(explicitPath)
+		if statErr != nil {
+			return "", true, false, fmt.Errorf("配置文件 %s 无法访问: %w", explicitPath, statErr)
+		}
+		if info.IsDir() {
+			return "", true, false, fmt.Errorf("配置路径 %s 不是文件", explicitPath)
+		}
+		return explicitPath, true, true, nil
+	}
+	exe := strings.TrimSpace(executablePath)
+	if exe != "" {
+		candidate := filepath.Join(filepath.Dir(exe), "config.toml")
+		info, statErr := os.Stat(candidate)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return "", false, false, nil
+			}
+			return "", false, false, fmt.Errorf("检查配置文件 %s 失败: %w", candidate, statErr)
+		}
+		if !info.IsDir() {
+			return candidate, false, true, nil
+		}
+	}
+	return "", false, false, nil
+}
+
 func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, string, error) {
 	dataDir := strings.TrimSpace(opts.DataDir)
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	explicit := strings.TrimSpace(opts.ExplicitConfigPath)
-	if explicit != "" {
-		cfg, err := loadConfigFile(explicit)
+	cfgPath, _, found, err := findConfigFile(opts.ExplicitConfigPath, opts.ExecutablePath)
+	if err != nil {
+		return SSLConfig{}, "", err
+	}
+	if found {
+		cfg, err := loadConfigFile(cfgPath)
 		if err != nil {
 			return SSLConfig{}, "", err
 		}
 		return cfg.toSSLConfig(dataDir, opts.Version), "config", nil
-	}
-	if exe := strings.TrimSpace(opts.ExecutablePath); exe != "" {
-		candidate := filepath.Join(filepath.Dir(exe), "config.toml")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			cfg, err := loadConfigFile(candidate)
-			if err != nil {
-				return SSLConfig{}, "", err
-			}
-			return cfg.toSSLConfig(dataDir, opts.Version), "config", nil
-		}
 	}
 	if strings.TrimSpace(opts.LegacyDomain) != "" {
 		cfg, err := legacyConfig(opts.LegacyDomain, opts.Email, opts.ListenerID, opts.Region, opts.ACMEDirectory)
@@ -298,4 +349,44 @@ func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, string, error) {
 		return cfg.toSSLConfig(dataDir, opts.Version), "legacy", nil
 	}
 	return SSLConfig{}, "", nil
+}
+
+func resolveSitesRoot(explicitConfigPath, executablePath, sitesDirOverride string) (string, error) {
+	if override := strings.TrimSpace(sitesDirOverride); override != "" {
+		abs, err := filepath.Abs(filepath.Clean(override))
+		if err != nil {
+			return "", err
+		}
+		return abs, nil
+	}
+	cfgPath, _, found, err := findConfigFile(explicitConfigPath, executablePath)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		cfg, err := loadAppConfig(cfgPath)
+		if err != nil {
+			return "", err
+		}
+		root := strings.TrimSpace(cfg.Sites.Root)
+		if root == "" {
+			root = "sites"
+		}
+		if !filepath.IsAbs(root) {
+			root = filepath.Join(filepath.Dir(cfgPath), root)
+		}
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Clean(abs), nil
+	}
+	if exe := strings.TrimSpace(executablePath); exe != "" {
+		exeAbs, err := filepath.Abs(exe)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(filepath.Dir(exeAbs), "sites"), nil
+	}
+	return "sites", nil
 }

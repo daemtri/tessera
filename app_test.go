@@ -26,13 +26,12 @@ func TestHTTPSRedirect(t *testing.T) {
 	})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a := &App{cfg: Config{BaseURL: tc.baseURL}}
 			req := httptest.NewRequest(tc.method, tc.target, nil)
 			if tc.proto != "" {
 				req.Header.Set("X-Forwarded-Proto", tc.proto)
 			}
 			rec := httptest.NewRecorder()
-			a.withHTTPSRedirect(okHandler).ServeHTTP(rec, req)
+			httpsRedirectHandler(okHandler, tc.baseURL).ServeHTTP(rec, req)
 			if rec.Code != tc.wantCode {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
 			}

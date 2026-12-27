@@ -2,15 +2,15 @@
 /**
  * 生成站点中文字体子集：
  * 扫描模板 / 脚本 / Go 文案中的全部字符，按出现频率分组，
- * 通过 Google Fonts CSS2 的 text= 子集接口下载 woff2，并生成 web/static/css/fonts.css。
+ * 通过 Google Fonts CSS2 的 text= 子集接口下载 woff2，并生成 sites/guizhouxinfu/static/css/fonts.css。
  * 需要网络（fonts.googleapis.com / fonts.gstatic.com）与 Node 18+。
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
 const root = process.cwd();
-const outFonts = path.join(root, 'web', 'static', 'fonts');
-const outCss = path.join(root, 'web', 'static', 'css', 'fonts.css');
+const outFonts = path.join(root, 'sites', 'guizhouxinfu', 'static', 'fonts');
+const outCss = path.join(root, 'sites', 'guizhouxinfu', 'static', 'css', 'fonts.css');
 fs.mkdirSync(outFonts, { recursive: true });
 fs.mkdirSync(path.dirname(outCss), { recursive: true });
 
@@ -23,7 +23,7 @@ function walk(dir) {
     else if (/\.(html|js|go)$/.test(name) && !p.includes('node_modules')) sourceFiles.push(p);
   }
 }
-for (const target of ['web/templates', 'web/static/js', 'content.go']) {
+for (const target of ['sites/guizhouxinfu/templates', 'sites/guizhouxinfu/static/js', 'sites/guizhouxinfu/site.toml']) {
   const p = path.join(root, target);
   if (fs.existsSync(p)) {
     if (fs.statSync(p).isDirectory()) walk(p);
