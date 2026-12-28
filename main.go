@@ -130,8 +130,9 @@ func main() {
 		Handler:           siteServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       20 * time.Second,
-		WriteTimeout:      40 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		// 反向代理 SSE/WebSocket/流式响应需要长于 40s 的连接；单请求超时由代理 timeouts 与 JS runtime_timeout 约束。
+		WriteTimeout: 0,
+		IdleTimeout:  90 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

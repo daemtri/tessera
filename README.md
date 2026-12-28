@@ -4,11 +4,11 @@
 
 - 每个站点拥有独立源码目录 `sites/<id>/`（`site.toml`、根目录 `index.js`、服务端 JS 模块、`templates/`、`static/`、可选 `public/`），不共享模板；`site.toml` **只存 Go 侧站点配置**（`[site]` 含 `[[site.domains]]`/`[site.certificates.<name>]`，加可选 `[databases.<name>]`），页面内容数据（Company/Services/Interests 等）放在站点 JS 模块 `lib/site-data.js`，由 JS 路由合并后传给 `ctx.render`；
 - Go **不再在构建期渲染页面模板**，也不再生成 `[[pages]]` 页面、`sitemap.xml`、`robots.txt`；构建器只负责打包/复制 `index.js`、JS 模块、模板、静态资源并生成 `site.json`（含站点路由域名、证书目标、资源版本与脱敏数据库配置，不含页面内容数据）；
-- 宿主启动时为每个站点加载一次根目录 `index.js` 并保持常驻 goja runtime；由 JS 在加载阶段注册 HTTP 路由、`app.notFound`、定时任务与静态文件目录；
+- 宿主启动时为每个站点加载一次根目录 `index.js` 并保持常驻 goja runtime；由 JS 在加载阶段注册 HTTP 路由、`app.notFound`、定时任务、静态文件目录与 Go 直转反向代理 `app.proxy`；
 - 页面（如首页、服务、关于、隐私、404）全部由 `index.js` 注册的路由处理器执行逻辑并调用 Go 提供的模板引擎方法 `ctx.render(templateName, data[, status])` 渲染 `templates/*.html`；
-- 站点可以是纯静态文件（`index.js` 只调用 `app.static`），也可以是带动态路由/定时任务的站点；处理器、notFound 与定时任务支持 `async`/`await` 和 Promise，可访问 GORM 风格的 `app.db`（MySQL/PostgreSQL/SQLite，事务与链式 CRUD）；
-- 支持站点内相对 `require` 模块、模板/JS 文件自动热重载、未知 Host 触发站点目录重扫；馨抚官网联系表单通过 `async` 处理器写入生产 SQLite，保留 1 年并每日自动清理；
-- 自动 SSL 证书管理（ACME DNS-01）：每个证书独立选择 DNS provider（`aliyun`/`dnspod`）与部署驱动（`aliyun-alb`/`local`）；域名与证书目标统一配置在各站点 `site.toml`，启动时从所有站点 `site.json` 汇总；ACME 邮箱/目录只配置在应用 `config.toml`。
+- 站点可以是纯静态文件（`index.js` 只调用 `app.static`），也可以是带动态路由/定时任务/反向代理的站点；处理器、notFound 与定时任务支持 `async`/`await` 和 Promise，可访问 GORM 风格的 `app.db`（MySQL/PostgreSQL/SQLite，事务与链式 CRUD）与内置 HTTP 客户端 `require("http")`；
+- 支持站点内相对 `require` 模块与内置 CommonJS 工具库（`http`/`hash`/`crypto`/`jwt`/`url`）、`app.settings` 只读站点配置、可配运行时总超时、模板/JS 文件自动热重载、未知 Host 触发站点目录重扫；馨抚官网联系表单通过 `async` 处理器写入生产 SQLite，保留 1 年并每日自动清理；
+- 自动 SSL 证书管理（ACME DNS-01）：每个证书内联配置 DNS provider 参数（`aliyun`/`dnspod`，可配凭证环境变量名/endpoint/TTL，密钥值只从环境变量读取）与部署驱动（`aliyun-alb`/`local`）；域名与证书目标统一配置在各站点 `site.toml`，启动时从所有站点 `site.json` 汇总；ACME 邮箱/目录只配置在应用 `config.toml`。
 
 > **登记信息与合规口径**
 > - 网站中的企业名称、统一社会信用代码、类型、负责人、成立日期、经营场所与经营范围，均依据用户提供的营业执照（副本）整理。
@@ -27,24 +27,26 @@
 - **JS 注册能力**：
   - 静态目录：`app.static(prefix, dir)`
   - HTTP 路由：`app.get/post/put/patch/delete/head/options/any(path, handler)`
+  - 反向代理：`app.proxy(pattern, config)`（纯配置注册，命中后 Go 直接转发，不进入 goja）
   - 404 兜底：`app.notFound(handler)`
   - 定时任务：`app.every(ms, handler)` 与 5 段 `app.cron("分 时 日 月 周", handler)`
-  - 站点信息：`app.baseURL`、`app.assetVersion`（内容数据通过站点 JS 模块 `require("./lib/site-data")` 使用，不再提供 `app.data`）
+  - 站点信息与配置：`app.baseURL`、`app.assetVersion`、`app.settings`（来自 `site.toml` 的 `[site.settings]`，深度冻结只读）
   - 数据库：`app.db`（配置了 `[databases.<name>]` 或兼容 `[database]` 的站点存在）
-- **async/await 与 Promise**：路由处理器、`app.notFound`、`app.every`/`app.cron` 回调都可以是 `async` 函数或返回原生 Promise；同一站点 JS 仍在单事件循环串行执行，数据库 I/O 在 Go worker goroutine 中运行，等待期间不会阻塞其他请求；每次处理器/定时任务总超时 2 秒（包含所有 `await` 与数据库查询），超时取消查询并忽略宿主旧结果；热重载/Stop 取消在途宿主操作与数据库查询并等待请求收尾。
+- **async/await 与 Promise**：路由处理器、`app.notFound`、`app.every`/`app.cron` 回调都可以是 `async` 函数或返回原生 Promise；同一站点 JS 仍在单事件循环串行执行，数据库/HTTP I/O 在 Go worker goroutine 中运行，等待期间不会阻塞其他请求；每次处理器/定时任务总超时默认 2 秒（包含所有 `await`、数据库查询与内置 HTTP 请求），可通过 `site.toml` 的 `[site] runtime_timeout` 配置为 10ms–10m；超时取消查询/请求并忽略宿主旧结果；热重载/Stop 取消在途宿主操作、数据库查询、HTTP 请求、反向代理请求与旧健康检查并等待请求收尾。
 - **GORM 多连接与读写分离**：`site.toml` 用 `[databases.<name>]` 配置多个命名连接（旧 `[database]` 兼容为默认连接），每个连接独立驱动/DSN/连接池与可选 `read_dsn_envs` 只读副本；`app.db` 是可调用函数对象，支持默认连接代理、`app.db("name")`/`app.db.name`、显式 `.read`/`.write` 句柄；读操作（`find/first/count/pluck/raw`）轮询只读池，全部失败回退主库并记录 WARN；写操作与事务始终走主库；支持 MySQL、PostgreSQL、纯 Go SQLite（`CGO_ENABLED=0` 可构建）；DSN 只从环境变量读取，延迟建池，缺 env/连接失败不影响静态页面与其他连接。
 - **运行时模板引擎**：Go 提供 `ctx.render(templateName, data[, status])`，使用 `html/template` 从站点 runtime 的 `templates/` 渲染；自动合并 `BaseURL/AssetVersion/Year/Path/Canonical/OGImage` 基础变量与处理器传入的 `data`（页面内容数据由 JS 模块合并传入）；`JSONLD` 自动按安全 JS 注入；支持默认/自定义状态码（200–599）与 HTML 自动转义。
-- **相对模块加载**：`require("./lib/contact")` 仅加载站点内相对 `.js` 文件（自动补 `.js` 或目录 `index.js`），支持 CommonJS 语义、模块缓存与循环引用；仅在加载阶段可用；不暴露 `fs`、网络、`process` 或 Node 内置模块。
-- **自动热重载**：每站点后台轮询 `index.js`、依赖模块、`templates/**` 与 `site.json`（默认 1 秒）；变化时构建全新 runtime，成功才替换并停止旧定时任务与旧数据库连接池（先停旧再启新）；失败保留旧 runtime 与旧状态。未知 Host 触发站点目录重扫（默认最多每秒一次），新站点免重启发现。
+- **模块加载与内置工具库**：`require("./lib/contact")` 继续加载站点内相对 `.js` 文件（自动补 `.js` 或目录 `index.js`），支持 CommonJS 语义、模块缓存与循环引用；另提供内置 CommonJS 模块 `http`、`hash`、`crypto`、`jwt`、`url`（bare 名优先解析并在 runtime 内缓存），同步工具库加载阶段即可用，`http` 请求方法仅处理器/notFound/定时任务可用并绑定当前操作上下文；仍不暴露 `fs`、`process`、原始 socket 或 Node 内置模块。
+- **反向代理 `app.proxy`**：加载阶段纯配置注册；支持 `exact`/`prefix`/`regex` 匹配与 `methods` 过滤（优先级 `exact > 最长 prefix > regex 注册顺序`，代理优先于 JS 路由/静态/`app.notFound`，宿主 `/api/healthz` 仍优先）；多上游权重/备份与 `roundRobin`/`weightedRoundRobin`/`leastConn`/`random` 负载均衡、主动健康检查、路径/查询/头/Host 改写、连接/响应/空闲超时、幂等重试与线性退避、TLS/SNI/CA/mTLS、WebSocket/SSE 流式、gzip 压缩协调、请求体限制（413）与自定义错误响应；命中后 Go 直接转发，不使用 JS 操作或 `runtime_timeout`，随站点 runtime 热重载原子替换并停止旧健康检查与在途代理请求。
+- **自动热重载**：每站点后台轮询 `index.js`、依赖模块、`templates/**` 与 `site.json`（默认 1 秒）；变化时构建全新 runtime，成功才替换并停止旧定时任务、旧数据库连接池、旧反向代理健康检查（先停旧再启新）；失败保留旧 runtime、旧代理与旧状态。未知 Host 触发站点目录重扫（默认最多每秒一次），新站点免重启发现；`site.json` 中 `runtime_timeout_ms` 或 `settings` 变化会重建 runtime。
 - **静态文件安全**：静态目录完全由 JS 注册；`os.OpenRoot` 阻止路径穿越与符号链接逃逸；拒绝目录列表；`site.json`、根 `index.js`、`templates/`、`lib/` 等 `public/` 之外的所有服务端文件永不静态暴露；`/api`、`/api/*` 不进入静态回退。
-- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`（`[site]` 域名/证书配置与 `[databases]`，拒绝内容数据与旧 `hosts`）、根 `index.js`，复制模板/静态/JS 模块（含 `lib/site-data.js`）并生成 `site.json`（含 `hosts`、`certificates`、`base_url`、`asset_version` 与脱敏 `databases`，不含 `data`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
+- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`（`[site]` 域名/证书/超时/设置配置与 `[databases]`，拒绝内容数据与旧 `hosts`）、根 `index.js`，复制模板/静态/JS 模块（含 `lib/site-data.js`）并生成 `site.json`（含 `hosts`、`certificates`（含脱敏规范化 `dns` 配置）、`base_url`、`asset_version`、可选 `runtime_timeout_ms`/`settings` 与脱敏 `databases`，不含 `data`/密钥值）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
 - **联系表单持久化**：`sites/guizhouxinfu/lib/contact.js` 以 `async` 处理器注册 `POST /api/contact`，校验后写入 SQLite 表 `contact_messages` 并返回 `XF-YYYYMMDD-XXXXXX` 参考编号；16KB 按 UTF-8 字节计算；蜜罐/校验失败不写库；数据库失败返回 500 文案；每日 cron 自动清理超过 1 年的记录；不记录 IP/User-Agent。
 - **安全与性能**：CSP 等安全响应头；文本响应自动 gzip；渲染页面默认 `Cache-Control: no-cache`；带内容指纹的 CSS/JS 长期缓存；HTTP→HTTPS 301/308 重定向（`/api/healthz` 豁免）。
 - **SEO**：页面模板由 JS 传入 `Title/Desc/Canonical/JSONLD` 等；`/sitemap.xml`、`/robots.txt` 由站点 JS 路由动态输出（馨抚站点示例）。
 - **品牌视觉与可访问性**：暖纸色、松柏绿与柿子橙的“山城质感 × 现代编辑设计”；语义化结构、跳到主内容、可见焦点、表单错误 `aria-live`、移动端导航、`prefers-reduced-motion`；运行时**不请求任何外部图片 / 字体 / 脚本**。
 - **中文字体子集**：思源宋体 / 思源黑体（Noto Serif SC / Noto Sans SC）与 Instrument Serif 按站点实际用字分块生成 woff2，约 610 KB，随站点静态目录发布。
-- **自动 SSL**：使用 `golang.org/x/crypto/acme` 完成 DNS-01 签发；DNS provider 支持阿里云 Alidns 与腾讯云 DNSPod，部署驱动支持 `aliyun-alb`（CAS 上传 + ALB 默认/扩展证书同步）与 `local`（固定写入 `<data>/certs/<siteID>/<certName>/`），自动续期与失败重试逻辑保持。
-- **运维**：优雅关闭（SIGINT / SIGTERM，停止站点 watcher、事件循环、定时任务、在途数据库操作并关闭连接池）、`/api/healthz` 健康检查、跨平台静态编译（`CGO_ENABLED=0`）。
+- **自动 SSL**：使用 `golang.org/x/crypto/acme` 完成 DNS-01 签发；每个证书在 `site.toml` 的 `[site.certificates.<name>.dns]` 内联配置 DNS provider 参数，支持阿里云 Alidns 与腾讯云 DNSPod（可配凭证环境变量名/endpoint/TTL，密钥值只从环境变量读取）；部署驱动支持 `aliyun-alb`（CAS 上传 + ALB 默认/扩展证书同步）与 `local`（固定写入 `<data>/certs/<siteID>/<certName>/`），自动续期与失败重试逻辑保持。
+- **运维**：优雅关闭（SIGINT / SIGTERM，停止站点 watcher、事件循环、定时任务、反向代理健康检查与在途代理/数据库/HTTP 操作并关闭连接池）、`/api/healthz` 健康检查、跨平台静态编译（`CGO_ENABLED=0`）。
 
 ---
 
@@ -73,13 +75,15 @@
 ```text
 .
 ├── main.go                      # 入口：参数（含 -generate/-out/-sites-dir）、HTTP 服务、SSL 协程、优雅关闭
-├── sitegen.go                   # 站点打包器：site.toml 域名/证书/[databases] 校验、资源复制、site.json（hosts/certificates/asset_version/databases）
+├── sitegen.go                   # 站点打包器：site.toml 域名/证书/[dns]/runtime_timeout/settings/[databases] 校验、资源复制、site.json
 ├── runtime.go                   # 常驻站点 runtime：事件循环、app 注册、路由、ctx/响应、静态目录、定时任务、热重载
-├── async.go                     # Promise/async 操作生命周期、2 秒超时/取消、DB Promise 桥接、async 上下文跟踪
+├── async.go                     # Promise/async 操作生命周期、可配总超时/取消、DB/HTTP Promise 桥接、async 上下文跟踪
 ├── db.go                        # 每站点多命名数据库连接管理器、主库/只读连接池、轮询与回退、延迟打开/关闭
 ├── db_api.go                    # 暴露给 JS 的可调用 app.db、命名连接、显式 read/write、链式 API 与事务
 ├── templates.go                 # 运行时 html/template 加载与渲染（ctx.render）
-├── jsrequire.go                 # 站点内相对 require 模块加载器
+├── jsrequire.go                 # 站点内相对 require 与内置模块（http/hash/crypto/jwt/url）加载器
+├── js_builtins.go / js_http.go / js_hash.go / js_crypto.go / js_jwt.go / js_url.go # 内置 CommonJS 工具库
+├── proxy.go / proxy_config.go   # app.proxy 反向代理：配置校验/匹配/Go 直转/负载均衡/健康检查/重试/TLS/WebSocket/流式
 ├── jsscheduler.go               # 5 段 cron 解析/Next 与定时任务校验
 ├── server.go                    # 多站点 Host 路由、registry 重扫/并发加载、healthz
 ├── middleware.go                # 安全响应头、gzip、HTTP→HTTPS 重定向、base-url 规范化、JSON 输出
@@ -90,14 +94,14 @@
 ├── deploy.go / deploy_aliyun_alb.go / deploy_local.go / deploy_test.go # 证书部署驱动抽象、ALB 与本地驱动
 ├── acme.go / acme_test.go       # ACME DNS-01 证书签发及测试
 ├── ssl.go / ssl_test.go         # SSL 状态机、provider/driver 选择、多证书续期与状态管理及测试
-├── *_test.go                    # 生成器、runtime/async、数据库、模板、require、cron、服务器、Xinfu、联系表单、配置测试
+├── *_test.go                    # 生成器、runtime/async、数据库、模板、require、内置工具库、反向代理、cron、服务器、Xinfu、联系表单、配置测试
 ├── go.mod / go.sum
 ├── build.ps1                    # 一键构建三平台二进制并生成所有站点到 dist/sites/<id>
 ├── scripts/
 │   └── fetch-fonts.mjs          # 按站点实际用字抓取并生成字体子集（需 Node 18+ 与外网，仅维护字体时使用）
 ├── sites/
 │   └── guizhouxinfu/            # 独立站点源（不与其他站点共享模板）
-│       ├── site.toml            # 仅 Go 配置：[site]（含 domains/certificates）+ [databases.main]（无内容数据）
+│       ├── site.toml            # 仅 Go 配置：[site]（含 domains/certificates/dns/runtime_timeout/settings）+ [databases.main]（无内容数据）
 │       ├── index.js             # 服务端 JS 唯一入口（站点根目录，必须存在）
 │       ├── lib/
 │       │   ├── contact.js       # 联系表单 async 处理：校验、SQLite 持久化、1 年清理
@@ -163,7 +167,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 打开 <http://127.0.0.1:18086>。也可以使用构建产物：
 
 ```powershell
-.\build.ps1 -Version 1.9.0
+.\build.ps1 -Version 1.10.0
 .\dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
 ```
 
@@ -172,14 +176,14 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 ### 4.2 生成器行为
 
 - 输出结构：
-  - `site.json`：`id`、`hosts`（由 `[[site.domains]]` 派生）、`default`、`base_url`、`asset_version`，配置了证书时包含 `certificates` 数组（`name`/`zone`/已展开的 `domains`/`dns_provider`/`deploy`，`deploy` 规范化含 `driver` 与对应 `listener_id`/`region`/`default` 或仅本地 `driver`），配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；不包含页面内容数据 `data`；
+  - `site.json`：`id`、`hosts`（由 `[[site.domains]]` 派生）、`default`、`base_url`、`asset_version`，可选 `runtime_timeout_ms` 与 `settings`，配置了证书时包含 `certificates` 数组（`name`/`zone`/已展开的 `domains`/规范化脱敏后的 `dns` 对象/`deploy`，`deploy` 规范化含 `driver` 与对应 `listener_id`/`region`/`default` 或仅本地 `driver`），配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；不包含页面内容数据 `data`、密钥值或环境变量展开；
   - 站点根 `index.js` 与所有服务端 JS 模块（站点源中除 `templates/`、`static/`、`public/` 外的 `.js`，如 `lib/pages.js`、`lib/site-data.js`、`lib/contact.js`，保持相对路径，拒绝符号链接/特殊文件）；
   - `templates/**`：原样复制（可不存在/为空；只允许普通 `.html` 文件，发现非 `.html`/符号链接/特殊文件报错）；
   - `public/**`：源 `static/**` 复制到 `public/static/**`（若存在），可选源 `public/**` 原样复制到 `public/**`（若存在）；两源输出路径冲突报错；
   - 不生成页面 HTML、`sitemap.xml`、`robots.txt`（由站点 JS 路由或源 `public/` 提供）。
 - `asset_version`：完成复制后对 `public/**` 全部文件按相对路径排序计算 SHA-256 前 10 位十六进制，写入 `site.json`；模板通过 `{{.AssetVersion}}` 使用。
 - 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]`、顶层内容数据（如 `Company`/`Services`/`Interests`）或旧 `[site].hosts` 报错并提示迁移。
-- 校验：非法/重复/通配符路由域名、`base_url` 主机不在 `domains`、未定义/未绑定证书分组、非法证书名/zone/`extra_domains`、重复 SAN、SAN 不在 zone、SAN 超过 100、缺失/非法 `dns_provider` 或 `deploy.driver`、`aliyun-alb` 缺 `listener_id`、`local` 带 `listener_id`/`region`/`default`、旧 `alb_default`、同站点同 listener 多个 `deploy.default`（全局每 listener 恰好一个由启动聚合校验）、顶层内容数据、TOML 未知 `[site]`/`[[site.domains]]`/`[site.certificates.<name>]`/`deploy`/`[databases.<name>]` 字段、数据库 driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
+- 校验：非法/重复/通配符路由域名、`base_url` 主机不在 `domains`、未定义/未绑定证书分组、非法证书名/zone/`extra_domains`、重复 SAN、SAN 不在 zone、SAN 超过 100、缺失/非法 `[site.certificates.<name>.dns]`（`type` 必填且仅 `aliyun`/`dnspod`，provider 字段不匹配/未知字段/env 变量名非法/endpoint 非 http(s)/ttl 非 60–86400 整数、旧顶层 `dns_provider` 报错提示迁移）或 `deploy.driver`、`aliyun-alb` 缺 `listener_id`、`local` 带 `listener_id`/`region`/`default`、旧 `alb_default`、同站点同 listener 多个 `deploy.default`（全局每 listener 恰好一个由启动聚合校验）、`runtime_timeout` 非 10ms–10m 的 Go duration、`settings` 非表或无法 JSON 序列化、顶层内容数据、TOML 未知 `[site]`/`[[site.domains]]`/`[site.certificates.<name>]`/`[site.certificates.<name>.dns]`/`deploy`/`[databases.<name>]` 字段、数据库 driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
 - 输出使用临时目录替换旧输出，失败保留旧输出；输出根目录权限 `0755`（Unix）。
 - 生成模式不读取 `config.toml`、不读取环境变量/凭证、不连接数据库、不启动 HTTP、不访问网络。
 
@@ -187,13 +191,20 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 
 ## 5. 站点源格式 `site.toml`
 
-`site.toml` **只给 Go 使用**，仅包含 `[site]`（路由域名与证书分组）与可选的 `[databases.<name>]` 数据库配置，不再有 `[[pages]]`，也**不承载页面内容数据**：
+`site.toml` **只给 Go 使用**，仅包含 `[site]`（路由域名、证书分组、运行超时与只读设置）与可选的 `[databases.<name>]` 数据库配置，不再有 `[[pages]]`，也**不承载页面内容数据**：
 
 ```toml
 [site]
 id = "guizhouxinfu"                 # ^[a-z0-9][a-z0-9_-]{0,31}$
 base_url = "https://guizhouxinfu.com"   # 以 http(s):// 开头，不能以 / 结尾；主机须属于 domains
 default = true                      # 未知 Host 的兜底站点；多个站点时最多一个 true
+runtime_timeout = "10s"             # 可选；Go duration，默认 2s，范围 10ms–10m
+
+[site.settings]                     # 可选；任意嵌套 TOML 表，运行时深度冻结为 app.settings
+apiBase = "https://api.example.com"
+apiKey = "runtime-configurable-key"
+nested = { timeoutMs = 3000 }
+list = ["a", "b"]
 
 [[site.domains]]                    # 路由域名，至少 1 项；不允许通配符/端口/协议/路径/IP
 host = "guizhouxinfu.com"
@@ -206,7 +217,19 @@ certificate = "website"
 [site.certificates.website]         # 可选；可配置多个证书分组
 zone = "guizhouxinfu.com"           # 该组域名所属 DNS Zone（非通配符）
 extra_domains = ["*.guizhouxinfu.com"]  # 可选；仅加入证书 SAN、不参与路由（如通配符）
-dns_provider = "aliyun"             # 必填：aliyun | dnspod
+
+[site.certificates.website.dns]     # 必填；内联 DNS provider 配置
+type = "aliyun"                     # 必填：aliyun | dnspod
+# access_key_id_env = "ALIBABA_CLOUD_ACCESS_KEY_ID"          # 可选，默认同名
+# access_key_secret_env = "ALIBABA_CLOUD_ACCESS_KEY_SECRET"  # 可选，默认同名
+# endpoint = "https://alidns.aliyuncs.com"                   # 可选，默认官方地址
+# ttl = 600                                                # 可选，默认 600，范围 60–86400
+# DNSPod 示例；
+# type = "dnspod"
+# secret_id_env = "TENCENTCLOUD_SECRET_ID"
+# secret_key_env = "TENCENTCLOUD_SECRET_KEY"
+# endpoint = "https://dnspod.tencentcloudapi.com"
+# ttl = 600
 
 [site.certificates.website.deploy]  # 必填；部署驱动
 driver = "aliyun-alb"               # aliyun-alb | local
@@ -247,13 +270,14 @@ module.exports = {
 
 约束说明：
 
-- `[site]` 只允许 `id`、`base_url`、`default`、`domains`、`certificates`；未知字段报错；出现 `[[pages]]` 报错；出现任何顶层内容数据键报错（提示放入站点 JS 模块）；出现旧 `hosts` 报错并提示改用 `[[site.domains]]`。
+- `[site]` 只允许 `id`、`base_url`、`default`、`domains`、`certificates`、`runtime_timeout`、`settings`；未知字段报错；出现 `[[pages]]` 报错；出现任何顶层内容数据键报错（提示放入站点 JS 模块）；出现旧 `hosts` 报错并提示改用 `[[site.domains]]`。`runtime_timeout` 为 Go duration 字符串，范围 10ms–10m，省略默认 2 秒；`settings` 为任意嵌套 TOML 表，生成器转成 JSON 兼容值写入 `site.json.settings`，不做任何环境变量展开。
 - `[[site.domains]]` 仅允许 `host`（必填）与 `certificate`（可选）字段；`host` 自动转小写、去末尾 `.`，拒绝通配符、协议、端口、路径、IP 与重复；`base_url` 的 hostname 必须是本站点 `domains` 之一。
-- `[site.certificates.<name>]` 分组名匹配 `^[a-z][a-z0-9_-]{0,31}$`；允许字段 `zone`（必填）、`extra_domains`（可选非空字符串数组）、`dns_provider`（必填：`aliyun`|`dnspod`）、`deploy`（必填表）；证书最终 SAN = 绑定的路由域名（按 `domains` 声明顺序）+ `extra_domains`，去重后 1–100 个且全部位于 `zone` 或其子域；每个分组必须至少绑定一个域名；同一域名不能出现在多个证书；旧 `alb_default` 已移除并报错提示改用 `deploy.default`。
+- `[site.certificates.<name>]` 分组名匹配 `^[a-z][a-z0-9_-]{0,31}$`；允许字段 `zone`（必填）、`extra_domains`（可选非空字符串数组）、`dns`（必填表）、`deploy`（必填表）；证书最终 SAN = 绑定的路由域名（按 `domains` 声明顺序）+ `extra_domains`，去重后 1–100 个且全部位于 `zone` 或其子域；每个分组必须至少绑定一个域名；同一域名不能出现在多个证书；旧 `alb_default` 已移除并报错提示改用 `deploy.default`；旧顶层 `dns_provider` 已移除并报错提示迁移到 `[site.certificates.<name>.dns]`。
+- `[site.certificates.<name>.dns]`：`type` 必填（`aliyun`|`dnspod`）；`aliyun` 仅允许 `type`/`access_key_id_env`/`access_key_secret_env`/`endpoint`/`ttl`，`dnspod` 仅允许 `type`/`secret_id_env`/`secret_key_env`/`endpoint`/`ttl`；环境变量名字段需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，默认沿用原有 `ALIBABA_CLOUD_ACCESS_KEY_ID`/`ALIBABA_CLOUD_ACCESS_KEY_SECRET` 与 `TENCENTCLOUD_SECRET_ID`/`TENCENTCLOUD_SECRET_KEY`；`endpoint` 必须是合法 `http(s)://` URL（去末尾 `/`），默认 Alidns/DNSPod 官方地址；`ttl` 为 60–86400 整数，默认 600；`site.json` 输出规范化脱敏后的 `dns` 对象（不含密钥值），密钥缺失只影响该证书签发。
 - `[site.certificates.<name>.deploy]`：`driver` 必填（`aliyun-alb`|`local`）；`aliyun-alb` 必填 `listener_id`，可选 `region`（默认 `cn-hangzhou`）与 `default`（布尔）；`local` 仅允许 `driver` 字段（写入固定路径，不需要额外配置）。全局按 `listener_id` 分组校验：每个存在 `aliyun-alb` 目标的 listener 必须有且仅有一个 `default = true`；不同 listener 各自独立。生成器只能检查单站点范围（同站点同 listener 最多一个 true；允许默认证书由共享 listener 的另一站点提供），全局恰好一个在启动聚合时校验；不满足时启动记录 ERROR 并跳过自动 SSL。
 - `[databases.<name>]` 允许字段：`driver`（必填）、`dsn_env`、`read_dsn_envs`、`default`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 与 `read_dsn_envs` 每项需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，`read_dsn_envs` 非空且不重复；连接名需匹配 `^[a-z][a-z0-9_]{0,31}$` 且不能是保留名（`table/raw/exec/transaction/read/write/connection/name/length/prototype/constructor/call/apply/bind/arguments/caller/toString/valueOf/hasOwnProperty/__proto__`）。
 - 默认连接：`[database]` 旧格式等价于名为 `default` 的默认连接（允许 `read_dsn_envs`，不允许 `default` 字段），不能与 `[databases]` 同时出现；`[databases]` 仅一个连接且未写 `default` 时自动成为默认（显式 `default = false` 则不自动）；多个 `default=true` 报错；多个连接均未设置 default 时允许存在但无默认连接。
-- `site.json` 输出 `databases` 脱敏映射与展开后的 `certificates`；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
+- `site.json` 输出 `databases` 脱敏映射、展开后的 `certificates`、可选 `runtime_timeout_ms` 与 `settings`；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
 - 页面路由、页面标题/描述/JSON-LD、模板选择与内容数据全部在站点 JS（`lib/pages.js`、`lib/site-data.js`）中定义；模板通过 `{{.Company.Name}}`、`{{range .Services}}` 等访问 JS 合并传入的数据。
 
 ---
@@ -269,6 +293,7 @@ module.exports = {
 // sites/guizhouxinfu/index.js
 var contact = require("./lib/contact");
 var pages = require("./lib/pages");
+var crypto = require("crypto");          // 内置 CommonJS 模块：http/hash/crypto/jwt/url
 app.static("/static", "public/static");
 app.get("/", pages.home);
 app.get("/services", pages.services);
@@ -284,21 +309,22 @@ app.notFound(pages.notFound);
 ```
 
 - `require` 规则：
-  - 仅接受 `./` 或 `../` 相对路径（禁止裸模块名、绝对路径、URL、Node 内置模块名）；
-  - 解析顺序：精确 `.js` 文件 → `<路径>.js` → `<路径>/index.js`；
+  - bare 内置名仅允许 `http`、`hash`、`crypto`、`jwt`、`url`（优先于相对路径校验，每个 runtime 缓存，`require("http") === require("http")`）；其他裸名/绝对路径/URL 报错；
+  - 相对路径 `./` 或 `../` 解析顺序：精确 `.js` 文件 → `<路径>.js` → `<路径>/index.js`；
   - 仅加载 `.js` 普通文件，解析后（含符号链接真实路径）必须位于站点根目录内；
   - CommonJS：支持 `module.exports = ...` 与 `exports.foo = ...`；每个 runtime 模块缓存，顶层只执行一次；循环引用返回已缓存的部分 `exports`；
-  - **仅在加载阶段可用**（`index.js` 与模块顶层执行期间），请求处理器/定时任务中调用抛出错误。
-- 不暴露 `process`、`Buffer`、`fs`、网络 API、持久化 API、`setTimeout`/`setInterval`、Node 内置模块、`__filename`/`__dirname`。
+  - **站点内相对 `require` 仅在加载阶段可用**（`index.js` 与模块顶层执行期间），请求处理器/定时任务中调用抛出错误；内置同步工具 `hash`/`crypto`/`jwt`/`url` 在加载阶段与处理器/定时任务均可用，`http` 的请求方法仅处理器/`app.notFound`/定时任务可用并绑定当前操作上下文（加载阶段调用抛错）。
+- 不暴露 `process`、`Buffer`、`process.env`、`fs`、`child_process`、原始 TCP/UDP socket、持久化 API、`setTimeout`/`setInterval`、Node 内置模块、`__filename`/`__dirname`。
 
 ### 6.2 全局 `app` API
 
-所有注册方法仅在加载阶段可用；加载完成后在处理器或定时任务中再次调用会抛错。
+所有注册方法（`app.static`/`app.get` 等路由、`app.notFound`、`app.every`/`app.cron`、`app.proxy`）仅在加载阶段可用；加载完成后在处理器或定时任务中再次调用会抛错。
 
-#### `app.baseURL`、`app.assetVersion`
+#### `app.baseURL`、`app.assetVersion`、`app.settings`
 
 - `app.baseURL`：`site.json.base_url` 字符串。
 - `app.assetVersion`：`site.json.asset_version` 字符串。
+- `app.settings`：来自 `site.toml` 的 `[site.settings]`（经生成器写入 `site.json.settings`）的 JS 值，加载阶段、处理器、notFound、定时任务均可读；运行时深度冻结（嵌套对象/数组只读，非严格模式赋值被忽略、严格模式抛错）；未配置时为冻结空对象 `{}`；不自动展开环境变量，也不暴露 `process.env`。
 - 不再提供 `app.data`：页面内容数据归站点 JS 模块所有（如 `require("./lib/site-data")`），不再由 `site.toml`/`site.json` 注入。
 
 #### 静态目录：`app.static(prefix, dir)`
@@ -316,7 +342,7 @@ app.notFound(pages.notFound);
 - `path` 以 `/` 开头，不允许 `?`、`#`、`\`、NUL、`..` 段；只支持**精确路径匹配**（不支持 `:param`、通配符或正则）。
 - `/api/healthz` 为宿主保留路径，JS 注册该路径报错。
 - 同一方法 + 路径重复注册报错；`any` 作为所有方法兜底，具体方法优先于 `any`。
-- 优先级：宿主 `/api/healthz` > 精确方法处理器 > `any` 处理器 > 静态目录 > `app.notFound` > 根静态 404.html / 纯文本 404。
+- 优先级：宿主 `/api/healthz` > 反向代理 `app.proxy` 匹配 > 精确方法处理器 > `any` 处理器 > 静态目录 > `app.notFound` > 根静态 404.html / 纯文本 404。
 - 方法不匹配（路径已注册但无该方法和 `any`）：405 JSON `{"ok":false,"error":"不支持的请求方法"}`，`Allow` 列出已注册方法（存在 `GET` 时包含 `HEAD`）。
 - `HEAD`：优先 `head` 处理器；没有则回退 `get` 处理器并抑制响应 body；再回退 `any`。
 - `/api`、`/api/*` 保留给路由，不进入静态回退；未命中返回 404 JSON `{"ok":false,"error":"接口不存在"}`。
@@ -325,7 +351,7 @@ app.notFound(pages.notFound);
 #### 404 处理器：`app.notFound(handler)`
 
 - 加载阶段注册且仅允许注册一个函数；重复注册/非函数/运行期注册报错。
-- 在非 `/api` 的 GET/HEAD 请求未命中任何路由与静态文件时调用，遵循与其他处理器相同的 `ctx`、响应助手、状态码、2 秒超时、async/Promise 与错误语义。
+- 在非 `/api` 的 GET/HEAD 请求未命中任何路由与静态文件时调用，遵循与其他处理器相同的 `ctx`、响应助手、状态码、运行时总超时（`[site] runtime_timeout`，默认 2 秒）、async/Promise 与错误语义。
 - 典型用法：`app.notFound(function (ctx) { return ctx.render("404.html", { Title: "页面未找到" }, 404); });`
 - 热重载时随新 runtime 重新注册（失败保留旧 runtime 与旧 notFound）。
 - `/api/*` 未命中不调用 notFound（固定 JSON 404）。
@@ -358,7 +384,7 @@ app.notFound(pages.notFound);
 #### async/await 与 Promise
 
 - 处理器可以是 `async function (ctx) { ... }` 或返回原生 Promise 的普通函数；宿主等待 Promise settled 后按上面的返回值规则转换响应。
-- Promise resolve 的 `ctx.json(...)` 等响应对象正常发送；reject/未捕获异常记录 ERROR 并返回 500 JSON `接口处理失败`；整个处理器（含所有 `await`/数据库查询）总超时 2 秒，超时返回 504 JSON `接口处理超时`。
+- Promise resolve 的 `ctx.json(...)` 等响应对象正常发送；reject/未捕获异常记录 ERROR 并返回 500 JSON `接口处理失败`；整个处理器（含所有 `await`/数据库查询/HTTP 请求）总超时默认 2 秒，可由 `site.toml` 的 `[site] runtime_timeout` 配置（10ms–10m），超时返回 504 JSON `接口处理超时`。
 - 同一站点 JS 始终在单事件循环串行执行；`await` 数据库查询期间不会阻塞其他请求，多个请求可有在途查询/事务。Promise continuation 通过 goja 异步上下文跟踪绑定到所属请求/定时任务操作，共享 Promise 不会串用请求上下文。
 - 加载阶段 `index.js` 保持同步，不支持顶层 `await`；`app.db` 终端操作只能在请求处理器、`app.notFound` 或定时任务中调用。
 
@@ -400,29 +426,29 @@ exports.sitemap = function (ctx) {
   - 5 段本地时间 cron：`分 0-59`、`时 0-23`、`日 1-31`、`月 1-12`、`周 0-7`（`0`/`7` 均为周日）；
   - 支持 `*`、逗号列表、范围 `a-b`、步长 `*/n` / `a-b/n`；字段以 `*` 开头（含 `*/n`）按 Vixie cron 视为不限制；
   - `日` 与 `周` 均被限制时满足任一即触发（Vixie cron 语义）；非法表达式注册报错；无法匹配的表达式不触发。
-- 回调无参数（需要时间可用 `new Date()`），返回值忽略；回调可以是 `async` 函数或返回 Promise；与请求在同一站点事件循环串行执行，不重叠；等待 Promise settled 后才安排下一次调度；单次执行（含所有 `await`/数据库查询）总超时 2 秒，超时或异常记录 ERROR 后继续后续调度。
+- 回调无参数（需要时间可用 `new Date()`），返回值忽略；回调可以是 `async` 函数或返回 Promise；与请求在同一站点事件循环串行执行，不重叠；等待 Promise settled 后才安排下一次调度；单次执行（含所有 `await`/数据库查询/HTTP 请求）总超时默认 2 秒（可由 `[site] runtime_timeout` 配置），超时或异常记录 ERROR 后继续后续调度。
 - 热重载/停止时旧 runtime 的全部定时任务被取消（不再安排下一次调度），先停止旧 runtime 再启动新 runtime 定时任务。
 
 ### 6.5 执行隔离、超时与错误
 
 - 每个请求的 JS 处理器与定时任务都在该站点事件循环中执行，同一 runtime 不会并发执行。
 - 请求体上限 64KB：超出返回 413 JSON `{"ok":false,"error":"请求内容过大"}`，处理器不会执行。
-- 处理器/notFound/定时任务单次执行总超时 2 秒（同步或 async，包含所有 `await` 与数据库查询）：`vm.Interrupt` 中断当前 JS 执行段，数据库查询通过操作 context 取消，HTTP 返回 504 JSON `{"ok":false,"error":"接口处理超时"}`；超时/Stop 后宿主数据库结果不再 resolve/reject、不执行宿主回调、不写旧响应，不污染下一次请求或定时任务；站点代码自行创建的 JS Promise 若在超时后被 JS resolve，goja 仍可能运行其 JS continuation，但宿主操作已结束，其中的数据库调用会立即抛错 `操作已结束`。
+- 处理器/notFound/定时任务单次执行总超时默认 2 秒（由 `site.json.runtime_timeout_ms` 覆盖，来自 `site.toml` 的 `[site] runtime_timeout`，范围 10ms–10m；同步或 async，包含所有 `await`、数据库查询与内置 HTTP 请求）：`vm.Interrupt` 中断当前 JS 执行段，数据库查询/HTTP 请求通过操作 context 取消，HTTP 返回 504 JSON `{"ok":false,"error":"接口处理超时"}`；超时/Stop 后宿主数据库/HTTP 结果不再 resolve/reject、不执行宿主回调、不写旧响应，不污染下一次请求或定时任务；站点代码自行创建的 JS Promise 若在超时后被 JS resolve，goja 仍可能运行其 JS continuation，但宿主操作已结束，其中的数据库/HTTP 调用会立即抛错 `操作已结束`。
 - 未捕获异常/Promise reject/返回值 getter 或 Proxy 抛错/序列化失败/非法状态码：记录 ERROR（站点、路由、错误信息，不记录请求体/响应体），返回 500 JSON `{"ok":false,"error":"接口处理失败"}`；同步与异步路径一致。
-- 热重载/Stop 取消全部在途异步操作与数据库查询，等待 HTTP 请求引用释放后关闭连接池。
-- 提供 `console.log/info/warn/error`，映射到宿主 `slog`（带 `site`、`phase`、`route`/`task` 与消息；不自动记录请求/响应体）。
-- 站点加载/重载脚本同样受 2 秒超时限制；加载失败（缺少 index.js、JS 编译/执行错误、模板解析错误、注册校验失败）记录 ERROR，站点保留 Host 映射但不可用：`/api/*` 返回 500 JSON `{"ok":false,"error":"站点服务不可用"}`，其他路径返回 500 纯文本 `站点服务暂不可用`；不影响其他站点。
+- 热重载/Stop 取消全部在途异步操作、数据库查询、HTTP 请求、反向代理请求与旧健康检查，等待 HTTP 请求引用释放后关闭连接池。
+- 提供 `console.log/info/warn/error`，映射到宿主 `slog`（带 `site`、`phase`、`route`/`task` 与消息；不自动记录请求/响应体）；HTTP/反向代理日志只记录站点、路由/pattern、上游 URL、方法与路径与安全错误摘要，不记录请求/响应体、Authorization/Cookie、查询串敏感值或 TLS 私钥。
+- 站点加载/重载脚本同样受该总超时限制（默认 2 秒）；加载失败（缺少 index.js、JS 编译/执行错误、模板解析错误、注册/代理配置校验失败）记录 ERROR，站点保留 Host 映射但不可用：`/api/*` 返回 500 JSON `{"ok":false,"error":"站点服务不可用"}`，其他路径返回 500 纯文本 `站点服务暂不可用`；不影响其他站点。
 
 ### 6.6 自动热重载与站点发现
 
 - 每站点后台每 1 秒轮询 `index.js`、已加载/尝试加载过的模块文件、`templates/**` 目录列表与 `site.json` 是否存在及其 `ModTime`/`Size`；
-  - 变化后在全新 runtime 解析模板、读取 `site.json`（含 `databases` 脱敏配置）并执行新 `index.js`；**成功才替换**并停止旧事件循环/旧定时任务（取消在途操作、关闭旧数据库连接池）；新请求使用新 runtime/新模板；
-  - 失败（语法/顶层抛错/模块缺失/模板解析失败/注册校验失败/超时）记录 ERROR，**保留旧 runtime、旧路由、旧静态目录、旧模板、旧定时器、旧数据库连接池和旧内存状态**，同一文件状态不会每秒重复报错，直到文件再次变化；
+  - 变化后在全新 runtime 解析模板、读取 `site.json`（含 `databases` 脱敏配置、`settings` 与 `runtime_timeout_ms`）并执行新 `index.js`；**成功才替换**并停止旧事件循环/旧定时任务/旧反向代理健康检查（取消在途操作与代理请求、关闭旧数据库连接池）；新请求使用新 runtime/新模板/新代理表；
+  - 失败（语法/顶层抛错/模块缺失/模板解析失败/注册或代理配置校验失败/超时）记录 ERROR，**保留旧 runtime、旧路由、旧静态目录、旧代理表、旧模板、旧定时器、旧数据库连接池和旧内存状态**，同一文件状态不会每秒重复报错，直到文件再次变化；
   - 模板/模块新增、删除、缺失文件出现后按文件变化重试。
 - 未知 Host 触发站点目录重扫，最多每 1 秒一次（并发未知 Host 共享一次扫描）：
   - 扫描/加载/停止新站点 runtime 在 registry 写锁外执行，不阻塞已有 Host 的请求；
   - 发现新站点目录时加载其 runtime（成功或失败均建立 Host 映射；失败站点可按文件变化热重载恢复）；
-  - 已存在且 `site.json`（含 `base_url`/`asset_version`/`databases` 及兼容旧 `database`）与目录未变的站点保留当前 runtime 与内存状态，不会因重扫重置；数据库配置变化会重建 runtime 并使用新连接池；
+  - 已存在且 `site.json`（含 `base_url`/`asset_version`/`settings`/`runtime_timeout_ms`/`databases` 及兼容旧 `database`）与目录未变的站点保留当前 runtime 与内存状态，不会因重扫重置；数据库/设置/超时配置变化会重建 runtime 并使用新连接池与超时；
   - 被删除的站点停止 runtime、定时任务与 watcher 并从映射移除；
   - `site.json` 严格校验：`id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，`hosts` 非空且为合法非通配符域名；重复 `id`/重复 Host/多个 `default=true` 先到生效并记录 ERROR；无效站点记录 ERROR 并跳过，不创建泄漏 runtime；
   - 未匹配 Host 且有默认站点时使用默认站点，否则静态请求 404、`/api/*` 404 JSON。
@@ -468,13 +494,108 @@ const out = await app.db.transaction(async function (tx) {
 - 连接与调用：`app.db` 为默认连接代理，也支持 `app.db()`（返回默认连接对象）、`app.db("name")`、`app.db.name`；`app.db` 的 `table/raw/exec/transaction/read/write` 等价于默认连接的同名访问。默认连接不存在时调用默认入口/代理方法或访问 `read`/`write` 抛错 `未配置默认数据库连接，请使用 app.db("名称") 或 app.db.<名称> 访问`；访问不存在的名称抛错 `数据库连接不存在: <name>`。旧 `[database]`/旧 `site.json` 的连接名为 `default`；单个命名连接未显式 `default = false` 时自动作为默认连接。
 - 每个连接对象（`app.db("name")`/`app.db.name`）提供 `table`、`raw`、`exec`、`transaction`、`read`、`write`；`read` 句柄只提供 `table`/`raw`（写终端 `create/update/delete` 返回 rejected Promise `只读连接不支持写操作`，无 `exec`/`transaction`）；`write` 句柄提供 `table/raw/exec/transaction` 且全部强制主库。
 - 自动读写路由（默认连接对象）：读操作 `find/first/count/pluck/raw` 走只读轮询/回退逻辑（`raw` 约定用于 SELECT/只读查询；写 SQL/DDL 请用 `exec` 或 `write.raw`）；写操作 `create/update/delete/exec` 与 `transaction` 始终走主库。未配置 `read_dsn_envs` 时读操作直接走主库。
-- 只读路由：每次读操作按轮询选择起始只读池并依次尝试全部只读连接（打开/查询失败均尝试下一个）；任一成功即返回；全部失败时记录 WARN（`只读数据库连接失败，回退主库`，字段含 `site`、`connection`、错误摘要；不含 SQL 参数/请求体），回退主库执行同一只读查询；主库失败则 reject 主库错误。操作 2 秒 context 取消后不再继续尝试/回退。
+- 只读路由：每次读操作按轮询选择起始只读池并依次尝试全部只读连接（打开/查询失败均尝试下一个）；任一成功即返回；全部失败时记录 WARN（`只读数据库连接失败，回退主库`，字段含 `site`、`connection`、错误摘要；不含 SQL 参数/请求体），回退主库执行同一只读查询；主库失败则 reject 主库错误。操作总超时（`runtime_timeout`，默认 2 秒）context 取消后不再继续尝试/回退。
 - 链式查询构造器：`where(query, ...args)`/`where(object)`、`select(...columns)`、`order(expr)`、`limit(n)`、`offset(n)`；终端 `find()`、`first()`、`count()`、`pluck(column)`、`create(obj|array)`、`update(obj)`、`delete()`；根/句柄 `raw(sql, ...args)`、`exec(sql, ...args)`、`transaction(async fn)`。
-- 所有终端操作返回 Promise；`update`/`delete` 必须带至少一个 `where`（否则 reject），`create` 空对象/空数组 reject；`transaction` 回调 resolve 后提交并 resolve 回调结果，throw/reject/数据库错误时回滚并 reject 原始错误（Promise 拒绝原因抛错时安全回滚并返回通用拒绝错误）；事务回调内全部 `table/raw/exec`（含读操作）都使用同一主库事务连接；操作超时由 2 秒总超时机制取消并返回 HTTP 504；`tx` 只提供 `table/raw/exec`，不支持嵌套事务（`tx.transaction` 为 `undefined`，事务中调用任意连接的 `transaction` reject）。
+- 所有终端操作返回 Promise；`update`/`delete` 必须带至少一个 `where`（否则 reject），`create` 空对象/空数组 reject；`transaction` 回调 resolve 后提交并 resolve 回调结果，throw/reject/数据库错误时回滚并 reject 原始错误（Promise 拒绝原因抛错时安全回滚并返回通用拒绝错误）；事务回调内全部 `table/raw/exec`（含读操作）都使用同一主库事务连接；操作超时由运行时总超时机制（`runtime_timeout`，默认 2 秒）取消并返回 HTTP 504；`tx` 只提供 `table/raw/exec`，不支持嵌套事务（`tx.transaction` 为 `undefined`，事务中调用任意连接的 `transaction` reject）。
 - 表名/`pluck` 列名做简单标识符校验（拒绝 `;`、空格等）；`where` 参数、对象条件、`create`/`update` 值由 GORM 参数化绑定；`where`/`order`/`select`/`raw`/`exec` 中的 SQL 片段由站点代码编写，用户输入必须通过参数或对象条件传入。
 - 返回行是普通 JS 对象：`NULL`→`null`，数值/布尔/字符串直接返回，`time.Time`→ISO8601 字符串，`[]byte`→字符串；GORM 查询结果列名即 JS 字段名。
 - `where` 字符串参数语法为 GORM 占位符 `?`；`raw` 用于返回结果集的只读 SQL，`exec` 用于 DML/DDL；`raw`/`exec` 均返回 Promise 并由操作 context 取消。
-- 每个操作使用所属请求/定时任务的 2 秒总超时 context；超时后查询取消，宿主数据库结果晚到时不再 resolve/reject Promise 或执行 JS continuation；已结束操作中的 `app.db` 终端调用立即抛错 `操作已结束`。`Stop`/热重载取消全部在途查询与事务并在请求收尾后关闭该站点所有连接的主库/只读 `sql.DB` 池。
+- 每个操作使用所属请求/定时任务的总超时 context（`runtime_timeout`，默认 2 秒）；超时后查询取消，宿主数据库结果晚到时不再 resolve/reject Promise 或执行 JS continuation；已结束操作中的 `app.db` 终端调用立即抛错 `操作已结束`。`Stop`/热重载取消全部在途查询与事务并在请求收尾后关闭该站点所有连接的主库/只读 `sql.DB` 池。
+
+### 6.8 内置 CommonJS 工具库（`http` / `hash` / `crypto` / `jwt` / `url`）
+
+通过 `require("http")`、`require("hash")`、`require("crypto")`、`require("jwt")`、`require("url")` 加载；bare 名优先解析，每个 runtime 缓存同一模块对象，只读使用，不在加载阶段访问环境变量或文件系统。
+
+**`http`**：Promise 异步客户端，请求方法只能在请求处理器、`app.notFound` 或定时任务中调用（绑定当前操作 context，加载阶段调用抛错；操作超时/Stop/热重载会中止在途请求并忽略迟到结果）。
+
+```js
+const http = require("http");
+const res = await http.post("https://api.example.com/v1/items", {
+  headers: { "X-API-Key": app.settings.apiKey },
+  query: { page: 1, q: "a b" },          // 值支持字符串/数字/布尔/数组；null/undefined 忽略
+  body: { name: "demo" },                // 非字符串自动 JSON 序列化，并在未显式设置 Content-Type 时补 application/json
+  timeoutMs: 5000,                       // 可选；实际截止时间受剩余操作超时约束
+  followRedirects: true,                 // 默认 true；maxRedirects 默认 5
+  maxRequestBytes: 4 * 1024 * 1024,      // 默认 4 MiB
+  maxResponseBytes: 4 * 1024 * 1024,     // 默认 4 MiB（解压后同样计入）
+  decompress: true,                      // 默认 true（支持 gzip 响应解压）
+  responseEncoding: "utf8",              // utf8（默认）| base64
+  tls: { insecureSkipVerify: false, serverName: "", caPem: "", clientCertPem: "", clientKeyPem: "" }
+});
+// res: { status, ok, url, headers(小写键、多值以 ", " 连接), body, bytes(解码前字节数) }
+```
+
+- 便捷方法：`http.request(url, options)` 与 `http.get/head/post/put/patch/delete(url, options)`；`get/head/post/...` 强制对应 HTTP 方法，`request` 默认 GET 并允许 `options.method`；仅接受 `http://`/`https://` URL。
+- 仅网络/超时/大小限制/重定向上限/TLS 或协议错误/取消等 reject Promise；非 2xx 响应正常 resolve（由 JS 根据 `res.status` 判断）。
+- 重定向：301/302/303 将非 HEAD 请求转为 GET 并清空 body，307/308 保留方法与 body；跨 origin 重定向删除 `Authorization`/`Cookie`；超过 `maxRedirects` reject。
+- `headers` 与 `query` 的 null/undefined 值忽略；`body` 为字符串原样发送，为对象/数组按 JSON 发送；请求体/响应体分别受 `maxRequestBytes`/`maxResponseBytes` 正整数限制；响应 headers 的小写键多值逗号连接。
+- TLS 默认校验证书，可按请求用 `tls.caPem` / `serverName` / `insecureSkipVerify` / 成对 `clientCertPem`+`clientKeyPem` 覆盖；PEM 可来自 `app.settings`；日志不记录请求/响应体、Authorization/Cookie 或密钥。
+
+**`hash`**（同步，加载阶段与运行时均可用）：算法大小写不敏感 `md5`/`sha1`/`sha256`/`sha384`/`sha512`；编码 `utf8`（默认输入）/`hex`（默认输出）/`base64`/`base64url`。
+- `hash.createHash(algorithm)` / `hash.createHmac(algorithm, key[, keyEncoding])` 返回 `{ update(data[, inputEncoding]), digest([outputEncoding]) }`（`digest` 只能调用一次）；
+- 便捷函数：`hash.md5/sha1/sha256/sha384/sha512(data[, outputEncoding])`、`hash.hmac(algorithm, key, data, { keyEncoding, dataEncoding, outputEncoding })`。
+
+**`crypto`**（同步）：
+- 随机/编码：`randomBytes(length[, encoding])`（默认 hex，长度 1–1 MiB）、`randomUUID()`、`timingSafeEqual(a, b[, encoding])`（长度不同返回 `false`）；`base64Encode/base64Decode/base64urlEncode/base64urlDecode/hexEncode/hexDecode`（编码默认 utf8 输入、hex 输出，解码默输出 utf8）。
+- AES-CBC（PKCS#7）：`aesCbcEncrypt({ key, iv, data, keyEncoding, ivEncoding, dataEncoding, outputEncoding, padding })` / `aesCbcDecrypt({...})`，默认 utf8 输入、base64 输出、padding=true；非法密钥/IV/padding 抛错。
+- AES-GCM：`aesGcmEncrypt({ key, data, aad, keyEncoding, dataEncoding, aadEncoding, nonceLength, outputEncoding })` 返回 `{ nonce, ciphertext, tag }`（默认 12 字节 nonce、16 字节 tag、base64 编码）；`aesGcmDecrypt({...})` 校验 tag 失败抛错。
+- RSA：`rsaSign({ algorithm: "RSA-SHA256"|"RSA-SHA384"|"RSA-SHA512"|"RSA-SHA1", privateKeyPem, data, dataEncoding, outputEncoding })` 与 `rsaVerify({ algorithm, publicKeyPem, data, signature, dataEncoding, signatureEncoding })` 返回布尔；PEM 支持 PKCS#1/PKCS#8/PKIX/证书公钥。
+- ECDSA：`ecdsaSign/ecdsaVerify({ algorithm: "ES256"|"ES384"|"ES512", privateKeyPem/publicKeyPem, data, ..., format })`，`format` 默认 `ieee`（固定长度 `r||s`，JWT 使用），可选 `der`；P-256/P-384/P-521 对应。
+
+**`jwt`**（同步）：签名使用 base64url 无 padding，ECDSA 使用 IEEE P1363。
+- `jwt.sign(payload, key, options?)`：`algorithm` 支持 `HS256/384/512`、`RS256/384/512`、`ES256/384/512`（默认 HS256）；支持 `expiresIn`（秒数或 `"1h"` duration 字符串）、`notBefore`、`issuer`、`audience`、`subject`、`header`、`keyEncoding`；未提供 `iat` 时自动添加当前秒级时间戳。
+- `jwt.verify(token, key, options?)`：校验签名、拒绝 `alg:none` 与不支持算法、要求 `alg` 匹配 `options.algorithms`（字符串或数组）或默认允许列表、校验 `exp`/`nbf`（支持 `clockToleranceSeconds`、`ignoreExpiration` 可跳过过期）、`issuer`/`audience`；返回 payload 对象，失败抛 JS `Error`；HS 算法拒绝 PEM 形式密钥以防算法混淆。
+- `jwt.decode(token, { complete?: boolean })`：不验签；默认返回 payload，`complete: true` 返回 `{ header, payload, signature }`；格式错误抛错。
+
+**`url`**（同步）：
+- `url.parse(input)` 返回 `{ protocol, hostname, port, host, pathname, search, query, hash }`（重复 query key 为数组）；`url.format(obj)` 生成 URL；
+- `url.encodeQuery(value)` / `url.decodeQuery(input)` 支持字符串/对象/数组（重复 key 按数组，数组编码为重复 key）；`url.percentEncode(value)` 使用 RFC3986 编码（空格 `%20`、保留 `~`、编码 `*`）；不提供 DNS 解析。
+
+### 6.9 反向代理 `app.proxy(pattern, config)`
+
+加载阶段纯配置注册，配置必须是可导出的普通 JS 值（不支持函数/每请求回调）；命中后由 Go 层直接转发，不进入 goja、不创建 JS 操作上下文、不受 `runtime_timeout` 限制。
+
+```js
+app.proxy("/api", {
+  match: "prefix",                 // exact | prefix（默认，按路径边界匹配）| regex（Go RE2 匹配 r.URL.Path）
+  methods: ["GET", "POST"],        // 可选；缺省匹配标准方法 GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS
+  upstreams: [
+    "http://127.0.0.1:9001",
+    { url: "http://127.0.0.1:9002/base", weight: 2, backup: false }
+  ],
+  loadBalancer: "weightedRoundRobin", // roundRobin | weightedRoundRobin（默认，平滑权重）| leastConn | random
+  healthCheck: {
+    enabled: true, path: "/health", intervalMs: 5000, timeoutMs: 2000,
+    unhealthyAfter: 3, healthyAfter: 2, expectedStatus: [200]
+  },
+  rewrite: {
+    stripPrefix: "/api", pathRegex: "^/v1/(.*)$", replacement: "/$1", addPrefix: "",
+    query: { set: {}, add: {}, remove: ["debug"] }
+  },
+  preserveHost: false,
+  host: "backend.internal",
+  headers: {
+    request: { set: {}, add: {}, remove: [] },
+    response: { set: {}, add: {}, remove: [] }
+  },
+  timeouts: { connectMs: 5000, responseMs: 30000, idleMs: 60000 },
+  retry: { attempts: 1, methods: ["GET", "HEAD", "OPTIONS"], statuses: [502, 503, 504], backoffMs: 0 },
+  tls: { insecureSkipVerify: false, serverName: "", caPem: "", clientCertPem: "", clientKeyPem: "" },
+  websocket: true,
+  streaming: { flushIntervalMs: -1 }, // -1 立即刷新（SSE），0 不周期刷新，正数按间隔刷新
+  compression: { gzip: false },       // false 删除上游 Accept-Encoding 由外层 gzip 处理；true 透传/协商 gzip 并避免双重压缩
+  maxBodyBytes: 10 * 1024 * 1024,
+  errorResponse: { status: 502, body: "Bad Gateway", headers: {} }
+});
+```
+
+- 约束：`pattern` 必须以 `/` 开头且不含 `?`/`#`/NUL；`match` 默认 `prefix`；同一站点重复注册相同 `pattern`、未知字段、非法值、非法 URL/header/regex/TLS PEM 或函数值导致加载失败并保留旧 runtime。配置可直接引用 `app.settings` 中的普通值（上游、token、TLS PEM 等）。
+- 匹配优先级：先按 `methods` 过滤；再 `exact > 最长 prefix > regex 注册顺序`；代理优先于 JS 路由、静态目录与 `app.notFound`；宿主 `/api/healthz` 仍优先于代理。命中代理后的失败返回 `errorResponse`，不会落入 JS notFound/静态 404。
+- 上游与负载均衡：`upstreams` 必填非空，元素为 `http(s)://` URL 字符串或 `{ url, weight?, backup? }`（`weight` 默认 1 正整数，`backup` 默认 false；URL 可含基础路径，不可含用户信息/查询/锚点）；健康检查启用时优先健康主上游，全部主上游不健康时使用健康 backup；无可用上游返回 `errorResponse`。健康检查按上游独立后台 GET 探测（启动乐观健康并立即首轮探测，连续失败/成功达阈值切换健康状态）；随 runtime 启动，Stop/热重载停止旧协程。
+- 改写顺序：`stripPrefix`（边界匹配，剩余为空补 `/`）→ `pathRegex`/`replacement`（必须同时配置，Go 正则替换）→ `addPrefix` → 拼接上游 URL 基础路径；查询参数按 `remove` → `set` 覆盖 → `add` 追加保留其他；请求/响应头按 `remove` → `set` → `add`（值为字符串或字符串数组，头名合法且拒绝 CR/LF 与 hop-by-hop 头）；`host` 覆盖上游 `Host`，`preserveHost=true` 保留客户端 Host；自动维护 `X-Forwarded-For`/`X-Forwarded-Proto`/`X-Forwarded-Host`，移除 hop-by-hop 头。
+- 超时/重试/请求体：`connectMs` 连接超时、`responseMs` 等待响应头超时、`idleMs` 空闲连接/流式读超时（均正整数）；`retry.attempts` 为总尝试次数（含首次，1–10），仅当方法在 `retry.methods` 且发生 transport/超时错误或命中 `retry.statuses` 时重试，优先切换其他健康上游，等待 `backoffMs * attempt` 线性退避并遵守请求取消；启用重试时请求体先缓冲并受 `maxBodyBytes` 限制，其他情况流式转发；超过 `maxBodyBytes`（Content-Length 或读取流）返回 413 JSON `{"ok":false,"error":"请求内容过大"}`；最终失败返回最后一次上游响应或 `errorResponse`。
+- TLS/流式/协议：`tls` 应用于所有 https 上游（默认校验证书，`serverName` 覆盖 SNI/校验名，`caPem` 替换根证书，`clientCertPem`/`clientKeyPem` 成对用于 mTLS，PEM 在加载时校验）；`websocket` 默认 true 支持 Upgrade 双向流式转发，false 时拒绝 Upgrade（426）；响应体流式复制不聚合，`streaming.flushIntervalMs` 控制刷新；`compression.gzip=false` 删除上游 `Accept-Encoding`，由站点外层 gzip 中间件处理客户端压缩；`true` 保留上游 gzip 并不再二次压缩。
+- 错误/日志：无可用上游、transport 错误、响应超时等返回 `errorResponse`（默认 502 `Bad Gateway`，`headers` 可覆盖默认 `Content-Type: text/plain; charset=utf-8`）；日志记录站点、pattern、上游 URL、方法、路径与错误摘要，不记录请求/响应体、Authorization/Cookie、查询敏感值或 TLS 私钥。代理请求使用独立请求 context，客户端断开、Stop 或热重载时取消上游请求；代理响应不进入 goja 单事件循环，因此阻塞的 JS 处理器不会阻塞代理请求。
 
 ---
 
@@ -483,8 +604,8 @@ const out = await app.db.transaction(async function (tx) {
 ### 7.1 一键构建（推荐）
 
 ```powershell
-# Windows PowerShell（在项目根目录执行；默认版本 1.9.0）
-.\build.ps1 -Version 1.9.0
+# Windows PowerShell（在项目根目录执行；默认版本 1.10.0）
+.\build.ps1 -Version 1.10.0
 ```
 
 脚本会：
@@ -503,11 +624,11 @@ const out = await app.db.transaction(async function (tx) {
 
 ```bash
 # 当前平台二进制
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.9.0" -o xinfu-site .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.10.0" -o xinfu-site .
 
 # Linux amd64 交叉编译
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags "-s -w -X main.version=1.9.0" -o dist/xinfu-site-linux-amd64 .
+  go build -trimpath -ldflags "-s -w -X main.version=1.10.0" -o dist/xinfu-site-linux-amd64 .
 
 # 生成站点
 ./xinfu-site -generate sites/guizhouxinfu -out dist/sites/guizhouxinfu
@@ -595,12 +716,12 @@ directory = ""                      # 留空 = Let's Encrypt 生产；测试可�
 2. 纯静态站点：`index.js` 只需 `app.static("/", "public");`；动态站点在 `index.js` 注册路由，用 `ctx.render` 渲染模板，可按需注册 `app.every`/`app.cron`/`app.notFound`；需要数据库时在 `site.toml` 添加 `[databases.<name>]`（可按需配置 `read_dsn_envs`），在服务器环境变量中提供主库/只读 DSN，并在 `index.js`/模块中使用 `async`/`await` + `app.db` / `app.db("name")` / `.read` / `.write`。
 3. 生成并上传：
    ```powershell
-   .\build.ps1 -Version 1.9.0
+   .\build.ps1 -Version 1.10.0
    # 或仅生成该站点：
    go run . -generate sites\<id> -out dist\sites\<id>
    ```
    将 `dist/sites/<id>/` 整体上传到服务器 `<sites-root>/<id>/`（线上为 `/mnt/app/website/sites/<id>/`）。
-4. 域名与证书：在站点 `site.toml` 的 `[[site.domains]]` 添加一个或多个路由域名；需要自动证书时添加 `[site.certificates.<name>]`（配置 `zone`、可选 `extra_domains` 通配符、`dns_provider`、`deploy`），并在对应 `[[site.domains]]` 通过 `certificate = "<name>"` 绑定；`aliyun-alb` 需配置 `listener_id`/`region`/`default`，`local` 固定写入 `<data>/certs/<siteID>/<certName>/`。将路由域名 DNS 解析到目标后重启 `xinfu-site`，SSL 管理器在启动时汇总所有站点证书目标并按需签发/部署。
+4. 域名与证书：在站点 `site.toml` 的 `[[site.domains]]` 添加一个或多个路由域名；需要自动证书时添加 `[site.certificates.<name>]`（配置 `zone`、可选 `extra_domains` 通配符、内联 `[site.certificates.<name>.dns]`、`deploy`），并在对应 `[[site.domains]]` 通过 `certificate = "<name>"` 绑定；`aliyun-alb` 需配置 `listener_id`/`region`/`default`，`local` 固定写入 `<data>/certs/<siteID>/<certName>/`。将路由域名 DNS 解析到目标后重启 `xinfu-site`，SSL 管理器在启动时汇总所有站点证书目标并按需签发/部署。
 5. 新站点目录上传后，未知 Host 请求触发重扫即可发现并加载（默认节流 1 秒）；重启 `xinfu-site` 可立即生效并完成自动 SSL 目标汇总。若配置了 `[databases.<name>]`，在新站点的 systemd 环境文件中设置主库及可选只读 DSN 环境变量（SQLite 路径需位于可写目录）。
 6. 验证：`curl -H 'Host: <新域名>' http://127.0.0.1:8080/` 与 `/api/healthz`；如使用数据库，验证 `app.db` 路由写入/查询成功，并在环境变量缺失时确认静态页面仍可访问。
 7. 移除站点：删除 `<sites-root>/<id>/site.json`（或整个目录）后触发未知 Host 重扫（或重启服务），对应 runtime/watcher/定时任务/数据库连接池停止；站点不再参与 SSL 目标汇总（需重启服务生效），历史证书与 ALB 绑定不会自动删除。
@@ -688,7 +809,7 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (
 
 ## 12. 自动 SSL 证书（ACME + 可插拔 DNS provider / 部署驱动）
 
-程序内置多证书自动管理（`config.go` / `acme.go` / `ssl.go` / `aliyun.go` / `dnspod.go` / `deploy_*.go`）：使用 Let's Encrypt ACME DNS-01 签发证书；每个证书独立选择 DNS provider（`aliyun` 或 `dnspod`）与部署驱动（`aliyun-alb` 或 `local`）；后台协程每 12 小时检查一次，每张证书到期前 30 天独立自动续签。不需要外部脚本或 cron。
+程序内置多证书自动管理（`config.go` / `acme.go` / `ssl.go` / `aliyun.go` / `dnspod.go` / `deploy_*.go`）：使用 Let's Encrypt ACME DNS-01 签发证书；每个证书在 `site.toml` 内联配置 DNS provider 参数（`[site.certificates.<name>.dns]`，支持 `aliyun`/`dnspod`、自定义凭证环境变量名/endpoint/TTL，密钥值只从环境变量读取）与部署驱动（`aliyun-alb` 或 `local`）；后台协程每 12 小时检查一次，每张证书到期前 30 天独立自动续签。不需要外部脚本或 cron。
 
 **配置归属**：应用 `config.toml` 只提供 `[sites]` 与 `[acme]`（ACME 邮箱/目录，见第 8.1 节）；域名、证书、DNS provider 与部署驱动全部属于站点，配置在 `site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（见第 5 节）。启动时程序扫描 `<sites-root>/*/site.json`，把各站点的 `certificates` 聚合为 SSL 目标并校验：
 
@@ -698,7 +819,11 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (
 | `site.domains[].certificate` | 否 | 绑定到某证书分组；绑定的 host 自动进入该证书 SAN |
 | `site.certificates.<name>.zone` | 是 | 该组域名所属 DNS Zone；同组所有 SAN 须属于该 Zone 或其子域（跨 Zone 拆成多张证书） |
 | `site.certificates.<name>.extra_domains` | 否 | 仅加入证书 SAN 的额外域名（如 `*.guizhouxinfu.com` 通配符），不参与路由 |
-| `site.certificates.<name>.dns_provider` | 是 | DNS-01 provider：`aliyun`（Alidns）或 `dnspod`（腾讯云 DNSPod API 2021-03-23） |
+| `site.certificates.<name>.dns.type` | 是 | 内联 DNS provider：`aliyun`（Alidns）或 `dnspod`（腾讯云 DNSPod API 2021-03-23）；旧顶层 `dns_provider` 已移除并报错提示迁移 |
+| `dns.access_key_id_env` / `dns.access_key_secret_env` | 否 | `aliyun` 凭证环境变量名，默认 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET` |
+| `dns.secret_id_env` / `dns.secret_key_env` | 否 | `dnspod` 凭证环境变量名，默认 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` |
+| `dns.endpoint` | 否 | DNS API endpoint，合法 `http(s)://` URL；默认 Alidns/DNSPod 官方地址 |
+| `dns.ttl` | 否 | TXT 记录 TTL，60–86400 整数，默认 600 |
 | `site.certificates.<name>.deploy.driver` | 是 | 部署驱动：`aliyun-alb` 或 `local` |
 | `deploy.listener_id` | 条件 | `aliyun-alb` 必填，目标 ALB HTTPS 监听 ID |
 | `deploy.region` | 否 | `aliyun-alb` 可选，默认 `cn-hangzhou` |
@@ -714,9 +839,9 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (
 
 **DNS provider**
 
-- `aliyun`：使用阿里云 Alidns `AddDomainRecord` / `DeleteDomainRecord` / `DescribeDomainInfo`；凭证为 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`。
-- `dnspod`：使用腾讯云 API 3.0（`dnspod.tencentcloudapi.com`，版本 `2021-03-23`，TC3-HMAC-SHA256）；`CreateRecord` 添加 TXT、`DeleteRecord` 删除（按 zone + RecordId）、`DescribeDomainList` 的 `EffectiveDNS` 查询权威 NS；凭证为 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`。
-- 缺少某 provider 凭证或调用失败只影响使用该 provider 的证书，不影响使用其他 provider 的证书与站点 HTTP。
+- `aliyun`：使用阿里云 Alidns `AddDomainRecord` / `DeleteDomainRecord` / `DescribeDomainInfo`；从该证书 `dns.access_key_id_env` / `dns.access_key_secret_env` 指定的环境变量读取 AK/SK（默认 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`）；`dns.endpoint` 可覆盖默认 `https://alidns.aliyuncs.com`，`dns.ttl` 控制 TXT 记录 TTL（默认 600）。
+- `dnspod`：使用腾讯云 API 3.0（`dns.endpoint` 默认 `https://dnspod.tencentcloudapi.com`，版本 `2021-03-23`，TC3-HMAC-SHA256）；`CreateRecord` 添加 TXT、`DeleteRecord` 删除（按 zone + RecordId）、`DescribeDomainList` 的 `EffectiveDNS` 查询权威 NS；从该证书 `dns.secret_id_env` / `dns.secret_key_env` 指定环境变量读取 SecretId/SecretKey（默认 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`）；`dns.ttl` 控制 TXT TTL（默认 600）。
+- 缺少某证书所需环境变量/密钥为空或调用失败只影响该证书的签发并记录该证书 ERROR，不影响其他证书、其他 provider 或站点 HTTP；密钥值不写入 `site.toml`/`site.json`/仓库/日志，`site.json` 仅输出规范化脱敏后的 `dns` 对象。
 - `ssl-state.json` v2 新增可选 `deploy_driver`/`deploy_region` 字段；驱动切换或 ALB region 变更时旧状态失效并重新签发（旧状态缺字段保持兼容）；`aliyun-alb` 的校验会拒绝 `local:` 前缀证书标识。
 
 **部署驱动**
@@ -781,13 +906,13 @@ set -a; . /mnt/app/website/aliyun.env; set +a
 
 部署/升级步骤：
 
-1. 本地执行 `.\build.ps1 -Version 1.9.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含 `hosts`、`certificates` 含 `dns_provider`/`deploy`、脱敏 `databases.main`、无 `data` 与 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`lib/site-data.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
+1. 本地执行 `.\build.ps1 -Version 1.10.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含 `hosts`、`certificates` 含脱敏规范化 `dns`/`deploy`、脱敏 `databases.main`、无 `data`/密钥值与 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`lib/site-data.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
 2. 上传 `dist/xinfu-site-linux-amd64` 与站点包到服务器，替换二进制并将站点产物放到 `/mnt/app/website/sites/<id>/`。
-3. 如升级旧配置：`/mnt/app/website/config.toml` 只保留 `[sites]` 与 `[acme]`（`email`/`directory`），移除 `[[certificates]]`、`[alb]` 与 `[acme].region`；将域名/证书配置写入各站点 `site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（每个证书添加 `dns_provider` 与 `[site.certificates.<name>.deploy]`：`aliyun-alb` 配置 `listener_id`/`region`/`default`，`local` 仅 `driver = "local"`）后重新生成站点。旧 `[site].hosts`、`alb_default`、`-ssl-domain` 与旧 SSL 参数已移除。
+3. 如升级旧配置：`/mnt/app/website/config.toml` 只保留 `[sites]` 与 `[acme]`（`email`/`directory`），移除 `[[certificates]]`、`[alb]` 与 `[acme].region`；将域名/证书配置写入各站点 `site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（每个证书添加内联 `[site.certificates.<name>.dns]` 与 `[site.certificates.<name>.deploy]`：`aliyun-alb` 配置 `listener_id`/`region`/`default`，`local` 仅 `driver = "local"`；旧顶层 `dns_provider` 已移除并报错提示迁移）后重新生成站点。旧 `[site].hosts`、`alb_default`、`-ssl-domain` 与旧 SSL 参数已移除。
 4. 配置数据库环境变量：在 `/mnt/app/website/aliyun.env`（0600）添加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（已存在则不重复添加；不要输出/提交文件内容）；若站点配置了 `read_dsn_envs` 或额外命名连接，同时添加对应只读/额外连接 DSN 环境变量；确认 `data/` 目录对运行用户可写（systemd `ReadWritePaths=/mnt/app/website/data`）。
 5. `systemctl restart xinfu-site`，确认服务 active、日志无配置/站点/SSL/JS/模板/数据库错误。
 6. 验证：
-   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.9.0`；
+   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.10.0`；
    - `/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200 动态渲染；`/nope` 为模板渲染的自定义 404；HTTP 返回 301 到 HTTPS；
    - `/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案；
    - `/sitemap.xml` 与 `/robots.txt` 由 JS 路由返回正确内容/Content-Type；
@@ -866,14 +991,15 @@ server {
 ## 14. 内容维护
 
 - **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点内容数据**：编辑 `sites/guizhouxinfu/lib/site-data.js`（JS 模块，不再放 `site.toml`）。`site.toml` 只保留 Go 配置（`[site]` 域名/证书、`[databases.*]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点；开发时也可依赖 JS 模块热重载（约 1 秒）。
-- **修改域名 / 证书配置**：编辑 `sites/guizhouxinfu/site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（配置 `zone`、`extra_domains`、`dns_provider`、`deploy`；`aliyun-alb` 配 `listener_id`/`region`/`default`，`local` 写固定 `<data>/certs/...`）；重新生成并上传站点、重启服务后生效。ACME 邮箱/目录只编辑 `config.toml` 的 `[acme]`，不再走环境变量。
+- **修改域名 / 证书配置**：编辑 `sites/guizhouxinfu/site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（配置 `zone`、`extra_domains`、内联 `[site.certificates.<name>.dns]`（`type`、凭证环境变量名、`endpoint`、`ttl`）、`deploy`；`aliyun-alb` 配 `listener_id`/`region`/`default`，`local` 写固定 `<data>/certs/...`）；重新生成并上传站点、重启服务后生效。旧顶层 `dns_provider` 已移除并报错提示迁移。ACME 邮箱/目录只编辑 `config.toml` 的 `[acme]`，不再走环境变量。
+- **修改站点设置 / 运行时超时 / 反向代理**：在 `site.toml` 的 `[site.settings]` 添加只读配置（`app.settings`，深度冻结）、`[site] runtime_timeout` 配置处理器/notFound/定时任务及 `app.db`/`http`/`await` 共享总超时（默认 2s，10ms–10m）；在 `index.js`/模块加载阶段调用 `app.proxy(pattern, config)` 注册反向代理；重新生成站点并上传后由 watcher/重启生效。代理配置/payload 不写入日志。
 - **修改页面文案/结构**：编辑 `sites/guizhouxinfu/templates/*.html`（`layout.html` 为公共片段）；模板在运行时通过 `ctx.render` 渲染，修改模板文件后热重载生效（约 1 秒），生产建议重新生成上传。
 - **修改页面路由/页面数据**：`lib/pages.js` 负责路由处理器、标题/描述/JSON-LD 与 `withSiteData` 合并；页面内容数据统一维护在 `lib/site-data.js`，由 `lib/pages.js` `require("./site-data")` 后在每个 `ctx.render` 调用中传入（含 404 页面）。
 - **修改页面路由/标题/描述/JSON-LD**：编辑 `sites/guizhouxinfu/lib/pages.js`，在 `index.js` 中注册/调整路由；sitemap/robots 也由该模块生成。
 - **修改颜色 / 间距 / 响应式**：`sites/guizhouxinfu/static/css/site.css` 顶部设计令牌（`:root`）。主要色值：松柏绿 `#122C25`、暖纸 `#F4EFE5`、柿子橙 `#E2643C`、珊瑚橙深色文字 `#D65B36` / `#A63F1E`。
 - **修改前端交互/表单校验**：`sites/guizhouxinfu/static/js/site.js`；服务端表单规则与 SQLite 写入/清理在 `sites/guizhouxinfu/lib/contact.js`，两端需保持一致；隐私说明在 `templates/privacy.html`，联系页文案在 `templates/contact.html`，页面 metadata 在 `lib/pages.js`，修改留资/保留策略时需同步更新。
 - **修改数据库配置/切换驱动/多连接与读写分离**：编辑 `site.toml` 的 `[databases.<name>]`（driver/dsn_env/read_dsn_envs/default/连接池参数；旧 `[database]` 仍兼容），重新生成站点并在服务器环境变量中提供主库及只读 DSN；`site.json` 只含脱敏配置。MySQL/PostgreSQL 需提供对应 DSN（如 MySQL `user:pass@tcp(host:3306)/db?charset=utf8mb4&parseTime=True&loc=Local`，PostgreSQL `host=... user=... password=... dbname=... sslmode=require`）；SQLite 使用 `file:` URI（可带 `_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）。读操作使用 `read_dsn_envs` 轮询并在全部失败后回退主库；`app.db("name")`/`app.db.name` 访问命名连接，`.read`/`.write` 显式指定只读/主库。
-- **修改服务端接口/定时任务/静态目录**：编辑 `sites/guizhouxinfu/index.js` 及其相对模块（`lib/*.js`）；处理器与定时任务回调支持 `async`/`await`/Promise；生产通过重新生成并上传站点目录发布。
+- **修改服务端接口/定时任务/静态目录/外部 HTTP 调用**：编辑 `sites/guizhouxinfu/index.js` 及其相对模块（`lib/*.js`）；处理器与定时任务回调支持 `async`/`await`/Promise，可使用内置 `hash`/`crypto`/`jwt`/`url` 与 `http` 客户端；生产通过重新生成并上传站点目录发布。
 - **新增页面**：在 `sites/guizhouxinfu/templates/` 添加 `.html` 模板 → 在 `lib/pages.js` 添加页面数据/处理器（可调用 `ctx.render`）→ 在 `index.js` 注册 `app.get(path, handler)`；如需进入 sitemap，同步更新 `pages.sitemap` 的路径列表。
 - **新增站点**：新建 `sites/<id>/`（独立 `site.toml`、`index.js`、模板、静态资源、服务端模块）；纯静态站点只 `app.static`；动态站点按需注册路由/模板/定时任务；`build.ps1` 或 `-generate` 生成并上传；详见第 9.1 节。
 - **更新字体子集**：
@@ -889,6 +1015,21 @@ server {
 ---
 
 ## 15. 已验证与未验证
+
+以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.10.0）：
+
+- 内联 DNS provider 测试：`[site.certificates.<name>.dns]` 解析 Aliyun/DNSPod 默认值、自定义环境变量名/endpoint/TTL、provider 字段隔离、未知字段/非法 env/endpoint/TTL/旧顶层 `dns_provider` 拒绝、`site.json` 脱敏 `dns` 输出；聚合构造 `SSLCertTarget.DNS`、多账号凭证隔离；fake HTTP server 覆盖 Aliyun/DNSPod 自定义 endpoint/Host/签名/TTL 与错误不泄漏密钥。
+- 站点设置与运行时超时测试：`[site] runtime_timeout` 默认/75ms/非法范围（5ms、11m、abc 等）、`[site.settings]` 标量/数组/嵌套表转 JSON、`site.json` 输出；`app.settings` 深度冻结（加载/处理器可见、写入忽略/严格抛错）、registry 重扫在 `settings`/`runtime_timeout_ms` 变化时重建 runtime 并使用新超时；处理器/notFound/定时任务/DB/HTTP 共享总超时。
+- 内置 CommonJS 工具库测试：`hash` 标准向量/HMAC/编码；`crypto` AES-CBC/GCM 往返与篡改/错误密钥、RSA/ECDSA 签验、随机字节/UUID/timingSafeEqual、编解码；`jwt` HS/RS/ES 签验、exp/nbf/iss/aud、拒绝 `alg:none` 与算法混淆（HS 拒绝 PEM）、拒绝非数字 exp/nbf 与 exp<=now、decode 签名格式校验；`url` 解析/格式化/查询编码解码/percentEncode；`http` `httptest` GET/POST/JSON/query/header/多值头/状态码/gzip（含空体 gzip 响应）/重定向（含 301/302/303/307/308 与跨 origin 删敏感头）/超时/操作总超时/请求与响应大小限制/TLS 默认拒绝与自定义 CA/跳过校验/加载阶段调用报错/每次请求后关闭空闲连接/日志不泄漏请求内容。
+- 反向代理测试：`app.proxy` 加载阶段注册、非法配置/函数值/循环引用/重复 pattern/运行期调用报错、exact/prefix 边界/regex 顺序/methods 过滤优先级、代理覆盖 JS 路由/静态/notFound 且宿主 `/api/healthz` 优先、拒绝 `..`/编码路径穿越；路径/查询/请求与响应头/Host/preserveHost/X-Forwarded-*/hop-by-hop 与 `Proxy-*` 改写；错误响应与自定义响应/日志脱敏；四种负载均衡、备份与主备切换、健康检查阈值/首轮探测/连续失败与恢复/随 Stop 与热重载停止旧协程；重试状态/transport 错误/非幂等默认不重试/配置 POST 重放请求体/退避/耗尽；响应头超时/空闲超时/客户端取消/Stop 取消返回 errorResponse、101 升级错误释放上游连接；SSE 立即刷新与分块周期刷新、gzip 流式 Flush；WebSocket 双向升级与禁用 426；TLS 自签默认拒绝/跳过校验/自定义 CA/serverName/mTLS；gzip 协商与避免双重压缩；maxBodyBytes 已知长度与分块 413；直接 Go 转发证明（JS 处理器/notFound 计数 0、阻塞 JS 不影响代理、代理不受 JS 超时限制、Stop 取消在途代理请求）；registry 重载失败/临时损坏 `site.json` 保留旧 runtime、`app.settings` 属性只读。
+- 本地构建/冒烟（v1.10.0）：`go test ./... -count=1`（`ok xinfu.site 17.565s`）、`go vet ./...`、`CGO_ENABLED=0 go build ./...`、`build.ps1 -Version 1.10.0` 通过；`dist/sites/guizhouxinfu/site.json` 证书为规范化脱敏 `dns:{type:"aliyun",access_key_id_env:"ALIBABA_CLOUD_ACCESS_KEY_ID",access_key_secret_env:"ALIBABA_CLOUD_ACCESS_KEY_SECRET",endpoint:"https://alidns.aliyuncs.com",ttl:600}` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`，无 `dns_provider`/`data`/密钥值/DSN；本地临时 SQLite 冒烟（127.0.0.1:18092–18095）：`/api/healthz` 返回 `1.10.0`，`xinfu-site -version` 输出 `1.10.0`，6 个页面 200，`/nope`/`/site.json`/`/lib/site-data.js`/`/lib/pages.js`/`/index.js` 404，`/static/css/site.css` 200；`POST /api/contact` 返回 `{"id":"XF-20261228-08C2CA","ok":true}` 并写入临时 SQLite 1 行；缺少阿里云凭证时仅记录该证书错误，HTTP 服务正常。
+
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.10.0** 并验证：
+
+- 部署：初次部署 `dist/xinfu-site-linux-amd64` SHA256 `F4874E8F5A488A8F91E6373508CEFB5352187F082EE2516695108DCE8EEE0914`、站点包 SHA256 `5444DCAF61E7B6D9AABE7257681695C23133063624D27621AB63D96B76DEA9B2`；最终审查修复（代理循环配置/路径穿越/101 资源释放/gzip 流式 Flush/WriteTimeout、registry 失败保留旧 runtime、HTTP 空闲连接清理、JWT 声明校验、内联 DNS 显式 TTL 等）重新构建并部署：二进制最终 SHA256 `E85F84F17A1ED5374934F1C62D25B8BB1DDDF3910F9E7F273525482AE92227FB`，站点包最终 SHA256 `79D557D712969028ECE985A8280FF373CE0E489D76AFCCFEE4E4C89421691C0C`；站点解压至 `/mnt/app/website/sites/guizhouxinfu/`；部署前备份 `config.toml`、`site.json`、`ssl-state.json`、原二进制与站点包到 `/mnt/app/website/backups/v1.10.0/`；`site.json` 证书已输出脱敏内联 `dns:{type:"aliyun",access_key_id_env:"ALIBABA_CLOUD_ACCESS_KEY_ID",access_key_secret_env:"ALIBABA_CLOUD_ACCESS_KEY_SECRET",endpoint:"https://alidns.aliyuncs.com",ttl:600}` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`；`config.toml`、`aliyun.env`、`data/`、`ssl-state.json` 保持不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.10.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.10.0`；部署后 `journalctl -u xinfu-site -p warning` 无记录。
+- 页面与静态安全：`https://guizhouxinfu.com/api/healthz` 返回 `version:1.10.0`；`/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy`、`/sitemap.xml`、`/robots.txt`、`/static/css/site.css` 200；`/nope`、`/site.json`、`/lib/site-data.js` 404。
+- 线上数据与证书：`/mnt/app/website/data/contact.db` `contact_messages` 保持 6 行（未新增写入）；`data/ssl-state.json` 目标 key `guizhouxinfu/website` 与证书标识 `29367949-cn-hangzhou` 保持不变；ALB `list-listener-certificates --listener-id lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）。
 
 以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.9.0）：
 
@@ -966,7 +1107,8 @@ v1.4.0 历史记录：曾部署同一 ECS + ALB 并验证 JS 路由动态页面�
 
 - `api.guizhouxinfu.com` 的 DNS 解析记录与 ALB 按 Host 转发到 API 服务的规则尚未配置（API 服务部署时补充；泛域名证书已可覆盖该域名）。
 - 独立证书（多 `[site.certificates.<name>]` + ALB 扩展 SNI 证书关联/解绑）由单元测试与客户端接口契约测试覆盖，尚未在线上监听实际挂载多张独立证书验证。
-- 腾讯云 DNSPod provider 与 `local` 部署驱动由单元测试/契约测试覆盖，尚未在生产环境实际签发或使用（生产使用阿里云 Alidns + `aliyun-alb`）。
+- 腾讯云 DNSPod provider、自定义 DNS endpoint / TTL / 多账号环境变量与 `local` 部署驱动由单元测试/契约测试覆盖，尚未在生产环境实际触发签发或使用（生产当前为阿里云 Alidns 默认 endpoint/env 名 + `aliyun-alb`）。
+- 反向代理 `app.proxy`、`app.settings`、`runtime_timeout` 与内置 `http`/`hash`/`crypto`/`jwt`/`url` 库已由单元测试、本地 httptest 服务与构建产物冒烟覆盖，但馨抚官网当前未启用反向代理或外部 HTTP 调用，尚未在线上真实流量验证这些可选功能与第三方上游的兼容性。
 - Linux arm64 二进制仅交叉编译，未在 ARM 主机运行。
 - 未在 Firefox、Safari 真机上测试（样式使用了 `text-wrap: balance`、`backdrop-filter` 等现代 CSS 特性，旧浏览器会平稳降级）。
 - 高德地图搜索链接仅作为外部跳转，未验证具体坐标标注效果。

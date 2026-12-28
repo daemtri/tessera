@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -187,73 +188,14 @@ func (r *siteRegistry) reloadLocked() {
 	var newDef *staticSite
 	seenIDs := make(map[string]bool)
 	var created []*siteRuntime
-
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+	existingByDir := make(map[string]*staticSite, len(existingSites))
+	for _, old := range existingSites {
+		if old != nil && old.dir != "" {
+			existingByDir[old.dir] = old
 		}
-		siteDir := filepath.Join(r.root, entry.Name())
-		raw, err := os.ReadFile(filepath.Join(siteDir, "site.json"))
-		if err != nil {
-			r.log.Error("读取站点元数据失败", "site", entry.Name(), "err", err)
-			continue
-		}
-		var meta SiteRuntimeMeta
-		if err := json.Unmarshal(raw, &meta); err != nil {
-			r.log.Error("解析站点元数据失败", "site", entry.Name(), "err", err)
-			continue
-		}
-		meta.ID = strings.TrimSpace(meta.ID)
-		if meta.ID == "" {
-			meta.ID = entry.Name()
-		}
-		if !siteIDRe.MatchString(meta.ID) {
-			r.log.Error("站点 id 无效", "site", entry.Name(), "id", meta.ID)
-			continue
-		}
-		if seenIDs[meta.ID] {
-			r.log.Error("站点 id 重复，忽略后者", "site", meta.ID, "dir", entry.Name())
-			continue
-		}
-		hosts, err := validateRuntimeSiteHosts(meta.Hosts)
-		if err != nil {
-			r.log.Error("站点 Host 无效", "site", meta.ID, "err", err)
-			continue
-		}
-		meta.Hosts = hosts
-		absDir, err := filepath.Abs(siteDir)
-		if err != nil {
-			r.log.Error("解析站点目录失败", "site", meta.ID, "err", err)
-			continue
-		}
-		seenIDs[meta.ID] = true
-
-		var site *staticSite
-		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir &&
-			old.meta.BaseURL == meta.BaseURL &&
-			old.meta.AssetVersion == meta.AssetVersion &&
-			reflect.DeepEqual(old.meta.Databases, meta.Databases) &&
-			reflect.DeepEqual(old.meta.Database, meta.Database) {
-			site = &staticSite{meta: meta, dir: absDir, rt: old.rt}
-		} else {
-			rt := newSiteRuntime(runtimeConfig{
-				SiteID:        meta.ID,
-				SiteDir:       absDir,
-				Logger:        r.log,
-				Timeout:       r.runtimeTimeout,
-				WatchInterval: r.watchInterval,
-				BaseURL:       meta.BaseURL,
-				AssetVersion:  meta.AssetVersion,
-				Databases:     meta.Databases,
-				Database:      meta.Database,
-			})
-			if err := rt.Load(); err != nil {
-				r.log.Error("加载站点 JS 失败", "site", meta.ID, "err", err)
-			}
-			site = &staticSite{meta: meta, dir: absDir, rt: rt}
-			created = append(created, rt)
-		}
-		for _, host := range hosts {
+	}
+	addSite := func(meta SiteRuntimeMeta, site *staticSite) {
+		for _, host := range meta.Hosts {
 			if existing, ok := newByHost[host]; ok {
 				r.log.Error("站点 Host 重复，忽略后者", "host", host, "first", existing.meta.ID, "second", meta.ID)
 				continue
@@ -268,6 +210,108 @@ func (r *siteRegistry) reloadLocked() {
 			}
 		}
 		newSites[meta.ID] = site
+	}
+	fallbackOld := func(dir string) bool {
+		if dir == "" {
+			return false
+		}
+		old := existingByDir[dir]
+		if old == nil || seenIDs[old.meta.ID] {
+			return false
+		}
+		seenIDs[old.meta.ID] = true
+		addSite(old.meta, old)
+		return true
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		siteDir := filepath.Join(r.root, entry.Name())
+		absDir, absErr := filepath.Abs(siteDir)
+		raw, err := os.ReadFile(filepath.Join(siteDir, "site.json"))
+		if err != nil {
+			r.log.Error("读取站点元数据失败", "site", entry.Name(), "err", err)
+			if !errors.Is(err, os.ErrNotExist) && absErr == nil {
+				fallbackOld(absDir)
+			}
+			continue
+		}
+		var meta SiteRuntimeMeta
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			r.log.Error("解析站点元数据失败", "site", entry.Name(), "err", err)
+			if absErr == nil {
+				fallbackOld(absDir)
+			}
+			continue
+		}
+		meta.ID = strings.TrimSpace(meta.ID)
+		if meta.ID == "" {
+			meta.ID = entry.Name()
+		}
+		if !siteIDRe.MatchString(meta.ID) {
+			r.log.Error("站点 id 无效", "site", entry.Name(), "id", meta.ID)
+			if absErr == nil {
+				fallbackOld(absDir)
+			}
+			continue
+		}
+		if seenIDs[meta.ID] {
+			r.log.Error("站点 id 重复，忽略后者", "site", meta.ID, "dir", entry.Name())
+			if absErr == nil {
+				fallbackOld(absDir)
+			}
+			continue
+		}
+		hosts, err := validateRuntimeSiteHosts(meta.Hosts)
+		if err != nil {
+			r.log.Error("站点 Host 无效", "site", meta.ID, "err", err)
+			if absErr == nil {
+				fallbackOld(absDir)
+			}
+			continue
+		}
+		meta.Hosts = hosts
+		if absErr != nil {
+			r.log.Error("解析站点目录失败", "site", meta.ID, "err", absErr)
+			continue
+		}
+
+		var site *staticSite
+		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir &&
+			old.meta.BaseURL == meta.BaseURL &&
+			old.meta.AssetVersion == meta.AssetVersion &&
+			old.meta.RuntimeTimeoutMs == meta.RuntimeTimeoutMs &&
+			reflect.DeepEqual(old.meta.Settings, meta.Settings) &&
+			reflect.DeepEqual(old.meta.Databases, meta.Databases) &&
+			reflect.DeepEqual(old.meta.Database, meta.Database) {
+			site = &staticSite{meta: meta, dir: absDir, rt: old.rt}
+		} else {
+			rt := newSiteRuntime(runtimeConfig{
+				SiteID:        meta.ID,
+				SiteDir:       absDir,
+				Logger:        r.log,
+				Timeout:       r.runtimeTimeout,
+				WatchInterval: r.watchInterval,
+				BaseURL:       meta.BaseURL,
+				AssetVersion:  meta.AssetVersion,
+				Settings:      meta.Settings,
+				Databases:     meta.Databases,
+				Database:      meta.Database,
+			})
+			if err := rt.Load(); err != nil {
+				r.log.Error("加载站点 JS 失败", "site", meta.ID, "err", err)
+				if fallbackOld(absDir) {
+					rt.Stop()
+					continue
+				}
+			}
+			site = &staticSite{meta: meta, dir: absDir, rt: rt}
+			created = append(created, rt)
+		}
+		seenIDs[meta.ID] = true
+		addSite(meta, site)
 	}
 
 	r.mu.Lock()

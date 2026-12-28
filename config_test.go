@@ -109,10 +109,10 @@ func TestLoadSiteCertTargets(t *testing.T) {
 	writeSiteMetaJSON(t, root, "site-a", SiteRuntimeMeta{
 		ID: "sitea",
 		Certificates: []SiteCertificateMeta{{
-			Name:        "website",
-			Zone:        "example.com",
-			Domains:     []string{"example.com", "www.example.com", "*.example.com"},
-			DNSProvider: "aliyun",
+			Name:    "website",
+			Zone:    "example.com",
+			Domains: []string{"example.com", "www.example.com", "*.example.com"},
+			DNS:     SSLCertDNS{Type: "aliyun"},
 			Deploy: SiteCertificateDeployMeta{
 				Driver:     "aliyun-alb",
 				ListenerID: "lsn-a",
@@ -124,10 +124,10 @@ func TestLoadSiteCertTargets(t *testing.T) {
 	writeSiteMetaJSON(t, root, "site-b", SiteRuntimeMeta{
 		ID: "siteb",
 		Certificates: []SiteCertificateMeta{{
-			Name:        "api",
-			Zone:        "example.com",
-			Domains:     []string{"api.example.com"},
-			DNSProvider: "aliyun",
+			Name:    "api",
+			Zone:    "example.com",
+			Domains: []string{"api.example.com"},
+			DNS:     SSLCertDNS{Type: "aliyun"},
 			Deploy: SiteCertificateDeployMeta{
 				Driver:     "aliyun-alb",
 				ListenerID: "lsn-a",
@@ -138,11 +138,11 @@ func TestLoadSiteCertTargets(t *testing.T) {
 	writeSiteMetaJSON(t, root, "site-c", SiteRuntimeMeta{
 		ID: "sitec",
 		Certificates: []SiteCertificateMeta{{
-			Name:        "local",
-			Zone:        "example.com",
-			Domains:     []string{"local.example.com"},
-			DNSProvider: "dnspod",
-			Deploy:      SiteCertificateDeployMeta{Driver: "local"},
+			Name:    "local",
+			Zone:    "example.com",
+			Domains: []string{"local.example.com"},
+			DNS:     SSLCertDNS{Type: "dnspod"},
+			Deploy:  SiteCertificateDeployMeta{Driver: "local"},
 		}},
 	})
 	writeSiteMetaJSON(t, root, "plain", SiteRuntimeMeta{ID: "plain"})
@@ -153,28 +153,28 @@ func TestLoadSiteCertTargets(t *testing.T) {
 	}
 	want := []SSLCertTarget{
 		{
-			SiteID:      "sitea",
-			Name:        "website",
-			Domains:     []string{"example.com", "www.example.com", "*.example.com"},
-			DNSZone:     "example.com",
-			DNSProvider: "aliyun",
-			Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-hangzhou", Default: true},
+			SiteID:  "sitea",
+			Name:    "website",
+			Domains: []string{"example.com", "www.example.com", "*.example.com"},
+			DNSZone: "example.com",
+			DNS:     mustTestDNS(t, "aliyun"),
+			Deploy:  SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-hangzhou", Default: true},
 		},
 		{
-			SiteID:      "siteb",
-			Name:        "api",
-			Domains:     []string{"api.example.com"},
-			DNSZone:     "example.com",
-			DNSProvider: "aliyun",
-			Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-beijing"},
+			SiteID:  "siteb",
+			Name:    "api",
+			Domains: []string{"api.example.com"},
+			DNSZone: "example.com",
+			DNS:     mustTestDNS(t, "aliyun"),
+			Deploy:  SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-beijing"},
 		},
 		{
-			SiteID:      "sitec",
-			Name:        "local",
-			Domains:     []string{"local.example.com"},
-			DNSZone:     "example.com",
-			DNSProvider: "dnspod",
-			Deploy:      SSLCertDeploy{Driver: "local"},
+			SiteID:  "sitec",
+			Name:    "local",
+			Domains: []string{"local.example.com"},
+			DNSZone: "example.com",
+			DNS:     mustTestDNS(t, "dnspod"),
+			Deploy:  SSLCertDeploy{Driver: "local"},
 		},
 	}
 	if !reflect.DeepEqual(targets, want) {
@@ -186,13 +186,13 @@ func TestLoadSiteCertTargets(t *testing.T) {
 	writeSiteMetaJSON(t, multiListenerRoot, "a", SiteRuntimeMeta{
 		ID: "multia",
 		Certificates: []SiteCertificateMeta{
-			{Name: "one", Zone: "example.com", Domains: []string{"one.example.com"}, DNSProvider: "aliyun", Deploy: SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-1", Default: true}},
+			{Name: "one", Zone: "example.com", Domains: []string{"one.example.com"}, DNS: SSLCertDNS{Type: "aliyun"}, Deploy: SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-1", Default: true}},
 		},
 	})
 	writeSiteMetaJSON(t, multiListenerRoot, "b", SiteRuntimeMeta{
 		ID: "multib",
 		Certificates: []SiteCertificateMeta{
-			{Name: "two", Zone: "example.com", Domains: []string{"two.example.com"}, DNSProvider: "dnspod", Deploy: SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-2", Default: true}},
+			{Name: "two", Zone: "example.com", Domains: []string{"two.example.com"}, DNS: SSLCertDNS{Type: "dnspod"}, Deploy: SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-2", Default: true}},
 		},
 	})
 	targets, err = loadSiteCertTargets(multiListenerRoot)
@@ -211,11 +211,11 @@ func TestLoadSiteCertTargetsInvalid(t *testing.T) {
 		return SiteRuntimeMeta{
 			ID: siteID,
 			Certificates: []SiteCertificateMeta{{
-				Name:        certName,
-				Zone:        zone,
-				Domains:     domains,
-				DNSProvider: provider,
-				Deploy:      deploy,
+				Name:    certName,
+				Zone:    zone,
+				Domains: domains,
+				DNS:     SSLCertDNS{Type: provider},
+				Deploy:  deploy,
 			}},
 		}
 	}
@@ -282,8 +282,8 @@ func TestLoadSiteCertTargetsInvalid(t *testing.T) {
 			writeSiteMetaJSON(t, root, "a", SiteRuntimeMeta{
 				ID: "sitea",
 				Certificates: []SiteCertificateMeta{
-					{Name: "api", Zone: "example.com", Domains: []string{"api.example.com"}, DNSProvider: "aliyun", Deploy: SiteCertificateDeployMeta{Driver: "local"}},
-					{Name: "api", Zone: "example.com", Domains: []string{"admin.example.com"}, DNSProvider: "aliyun", Deploy: SiteCertificateDeployMeta{Driver: "local"}},
+					{Name: "api", Zone: "example.com", Domains: []string{"api.example.com"}, DNS: SSLCertDNS{Type: "aliyun"}, Deploy: SiteCertificateDeployMeta{Driver: "local"}},
+					{Name: "api", Zone: "example.com", Domains: []string{"admin.example.com"}, DNS: SSLCertDNS{Type: "aliyun"}, Deploy: SiteCertificateDeployMeta{Driver: "local"}},
 				},
 			})
 		}},
@@ -336,11 +336,11 @@ directory = "https://acme.example/dir"
 		writeSiteMetaJSON(t, root, "sitea", SiteRuntimeMeta{
 			ID: "sitea",
 			Certificates: []SiteCertificateMeta{{
-				Name:        "website",
-				Zone:        "example.com",
-				Domains:     []string{"example.com", "*.example.com"},
-				DNSProvider: "aliyun",
-				Deploy:      SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou", Default: true},
+				Name:    "website",
+				Zone:    "example.com",
+				Domains: []string{"example.com", "*.example.com"},
+				DNS:     SSLCertDNS{Type: "aliyun"},
+				Deploy:  SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou", Default: true},
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
@@ -356,7 +356,7 @@ directory = "https://acme.example/dir"
 			cfg.DataDir != "/data" || cfg.Version != "1.9.0" || len(cfg.Certificates) != 1 {
 			t.Fatalf("cfg = %#v", cfg)
 		}
-		if cfg.Certificates[0].SiteID != "sitea" || cfg.Certificates[0].Name != "website" || cfg.Certificates[0].DNSProvider != "aliyun" {
+		if cfg.Certificates[0].SiteID != "sitea" || cfg.Certificates[0].Name != "website" || cfg.Certificates[0].DNS.Type != "aliyun" {
 			t.Fatalf("target = %#v", cfg.Certificates[0])
 		}
 	})
@@ -370,11 +370,11 @@ directory = "https://acme.example/dir"
 		writeSiteMetaJSON(t, siteRoot, "sitea", SiteRuntimeMeta{
 			ID: "sitea",
 			Certificates: []SiteCertificateMeta{{
-				Name:        "website",
-				Zone:        "example.com",
-				Domains:     []string{"example.com"},
-				DNSProvider: "aliyun",
-				Deploy:      SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-test", Default: true},
+				Name:    "website",
+				Zone:    "example.com",
+				Domains: []string{"example.com"},
+				DNS:     SSLCertDNS{Type: "aliyun"},
+				Deploy:  SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-test", Default: true},
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
@@ -392,11 +392,11 @@ directory = "https://acme.example/dir"
 		writeSiteMetaJSON(t, root, "sitea", SiteRuntimeMeta{
 			ID: "sitea",
 			Certificates: []SiteCertificateMeta{{
-				Name:        "website",
-				Zone:        "example.com",
-				Domains:     []string{"example.com"},
-				DNSProvider: "dnspod",
-				Deploy:      SiteCertificateDeployMeta{Driver: "local"},
+				Name:    "website",
+				Zone:    "example.com",
+				Domains: []string{"example.com"},
+				DNS:     SSLCertDNS{Type: "dnspod"},
+				Deploy:  SiteCertificateDeployMeta{Driver: "local"},
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{

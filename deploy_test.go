@@ -16,12 +16,12 @@ import (
 
 func localTestTarget() SSLCertTarget {
 	return SSLCertTarget{
-		SiteID:      "guizhouxinfu",
-		Name:        "local",
-		Domains:     []string{"local.example.com"},
-		DNSZone:     "example.com",
-		DNSProvider: "dnspod",
-		Deploy:      SSLCertDeploy{Driver: "local"},
+		SiteID:  "guizhouxinfu",
+		Name:    "local",
+		Domains: []string{"local.example.com"},
+		DNSZone: "example.com",
+		DNS:     SSLCertDNS{Type: "dnspod"},
+		Deploy:  SSLCertDeploy{Driver: "local"},
 	}
 }
 

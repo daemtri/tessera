@@ -14,7 +14,9 @@
 [site.certificates.website]
   zone = "guizhouxinfu.com"
   extra_domains = ["*.guizhouxinfu.com"]
-  dns_provider = "aliyun"
+
+[site.certificates.website.dns]
+  type = "aliyun"
 
 [site.certificates.website.deploy]
   driver = "aliyun-alb"

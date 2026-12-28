@@ -32,6 +32,7 @@ type runtimeConfig struct {
 	WatchInterval time.Duration
 	BaseURL       string
 	AssetVersion  string
+	Settings      map[string]any
 	Databases     map[string]*SiteDatabaseConfig
 	Database      *SiteDatabaseConfig
 }
@@ -61,6 +62,7 @@ type siteRuntime struct {
 	loadMu      sync.Mutex
 	mu          sync.RWMutex
 	active      *runtimeInstance
+	loadingInst *runtimeInstance
 	stopped     bool
 
 	watchMu   sync.Mutex
@@ -145,6 +147,10 @@ func (rt *siteRuntime) Load() error {
 		}
 		loadCfg.BaseURL = meta.BaseURL
 		loadCfg.AssetVersion = meta.AssetVersion
+		if meta.RuntimeTimeoutMs > 0 {
+			loadCfg.Timeout = time.Duration(meta.RuntimeTimeoutMs) * time.Millisecond
+		}
+		loadCfg.Settings = meta.Settings
 		loadCfg.Databases = meta.Databases
 		loadCfg.Database = meta.Database
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -155,7 +161,23 @@ func (rt *siteRuntime) Load() error {
 	if err != nil {
 		return failWith(err)
 	}
+	rt.mu.Lock()
+	if rt.stopped {
+		rt.mu.Unlock()
+		inst.stop()
+		return errors.New("runtime stopped")
+	}
+	rt.loadingInst = inst
+	rt.mu.Unlock()
+	clearLoading := func() {
+		rt.mu.Lock()
+		if rt.loadingInst == inst {
+			rt.loadingInst = nil
+		}
+		rt.mu.Unlock()
+	}
 	if err := inst.loadScript(); err != nil {
+		clearLoading()
 		inst.stop()
 		files := append(baseWatchFiles, inst.loader.watchFiles()...)
 		failSnaps := make(map[string]string, len(baseSnaps)+len(inst.loader.snapshots))
@@ -172,6 +194,9 @@ func (rt *siteRuntime) Load() error {
 	attemptFiles := append(append(inst.loader.watchFiles(), templateFiles...), metaPath)
 
 	rt.mu.Lock()
+	if rt.loadingInst == inst {
+		rt.loadingInst = nil
+	}
 	if rt.stopped {
 		rt.mu.Unlock()
 		inst.stop()
@@ -281,11 +306,8 @@ func (rt *siteRuntime) StartWatcher() {
 	if interval <= 0 {
 		interval = time.Second
 	}
-	initial := rt.loadedFP
 	rt.watchMu.Unlock()
-	if initial == "" {
-		initial = rt.watchFingerprint()
-	}
+	initial := rt.watchFingerprint()
 	go rt.watchLoop(interval, initial, stopCh, doneCh)
 }
 
@@ -310,17 +332,10 @@ func (rt *siteRuntime) watchLoop(interval time.Duration, last string, stopCh, do
 				if !stopped {
 					rt.log.Error("站点 JS 热重载失败", "site", rt.cfg.SiteID, "err", err)
 				}
-				if fp := rt.loadedFingerprint(); fp != "" {
-					last = fp
-				} else {
-					last = rt.watchFingerprint()
-				}
+				last = rt.watchFingerprint()
 				continue
 			}
-			last = rt.loadedFingerprint()
-			if last == "" {
-				last = rt.watchFingerprint()
-			}
+			last = rt.watchFingerprint()
 		}
 	}
 }
@@ -367,8 +382,13 @@ func (rt *siteRuntime) Stop() {
 	}
 	rt.stopped = true
 	active := rt.active
+	loading := rt.loadingInst
 	rt.active = nil
+	rt.loadingInst = nil
 	rt.mu.Unlock()
+	if loading != nil {
+		loading.stop()
+	}
 	rt.stopWatcher()
 	if active != nil {
 		active.stop()
@@ -412,12 +432,14 @@ type runtimeInstance struct {
 	maxBody      int64
 	baseURL      string
 	assetVersion string
+	settings     map[string]any
 	vm           *goja.Runtime
 	loader       *moduleLoader
 	tpl          *template.Template
 	routes       map[string]map[string]goja.Callable
 	notFound     goja.Callable
 	mounts       []staticMount
+	proxies      []*proxyRoute
 	timers       []timerSpec
 	loading      bool
 	phase        string
@@ -472,6 +494,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		maxBody:      cfg.MaxBody,
 		baseURL:      cfg.BaseURL,
 		assetVersion: cfg.AssetVersion,
+		settings:     cfg.Settings,
 		vm:           vm,
 		loader:       loader,
 		tpl:          tpl,
@@ -483,6 +506,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		ops:          make(map[*runtimeOperation]struct{}),
 		db:           newRuntimeDatabases(normalizeRuntimeDatabases(cfg), cfg.SiteID, cfg.Logger),
 	}
+	loader.loadBuiltin = inst.loadBuiltinModule
 	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.vm.SetAsyncContextTracker(&runtimeAsyncContextTracker{inst: inst})
 	inst.installRuntimeConsole()
@@ -587,6 +611,7 @@ func (inst *runtimeInstance) stop() {
 		}
 		inst.timersMu.Unlock()
 		close(inst.stopCh)
+		inst.stopProxies()
 		inst.cancelOperations(errRuntimeStopped)
 		inst.vm.Interrupt("stop")
 		select {
@@ -742,6 +767,13 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 	if err := set("assetVersion", inst.assetVersion); err != nil {
 		return err
 	}
+	settingsVal, err := inst.runtimeSettingsValue()
+	if err != nil {
+		return err
+	}
+	if err := appObj.DefineDataProperty("settings", settingsVal, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE); err != nil {
+		return err
+	}
 	if err := set("static", func(call goja.FunctionCall) goja.Value {
 		inst.requireLoadingPhase()
 		prefix := inst.jsStringArg(call, 0, "prefix")
@@ -815,7 +847,61 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 	}); err != nil {
 		return err
 	}
+	if err := set("proxy", func(call goja.FunctionCall) goja.Value {
+		inst.requireLoadingPhase()
+		pattern := inst.jsStringArg(call, 0, "pattern")
+		if len(call.Arguments) < 2 || isNilRuntimeJSValue(call.Argument(1)) {
+			panic(inst.vm.NewGoError(errors.New("app.proxy 需要 pattern 与配置对象")))
+		}
+		exported, err := exportJSValue(call.Argument(1))
+		if err != nil {
+			panic(inst.vm.NewGoError(err))
+		}
+		raw, ok := exported.(map[string]any)
+		if !ok {
+			panic(inst.vm.NewGoError(errors.New("app.proxy 配置必须是对象")))
+		}
+		if err := validateProxyConfigValue(raw, "app.proxy 配置"); err != nil {
+			panic(inst.vm.NewGoError(err))
+		}
+		if err := inst.registerProxy(pattern, raw); err != nil {
+			panic(inst.vm.NewGoError(err))
+		}
+		return goja.Undefined()
+	}); err != nil {
+		return err
+	}
 	return inst.vm.Set("app", appObj)
+}
+
+func (inst *runtimeInstance) runtimeSettingsValue() (goja.Value, error) {
+	settings := inst.settings
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return nil, fmt.Errorf("序列化站点 settings: %w", err)
+	}
+	const script = `(function (raw) {
+  function deepFreeze(v) {
+    if (v && typeof v === "object") {
+      Object.keys(v).forEach(function (k) { deepFreeze(v[k]); });
+      Object.freeze(v);
+    }
+    return v;
+  }
+  return deepFreeze(JSON.parse(raw));
+})`
+	fnVal, err := inst.vm.RunString(script)
+	if err != nil {
+		return nil, err
+	}
+	fn, ok := goja.AssertFunction(fnVal)
+	if !ok {
+		return nil, errors.New("settings 初始化函数无效")
+	}
+	return fn(goja.Undefined(), inst.vm.ToValue(string(raw)))
 }
 
 func (inst *runtimeInstance) requireLoadingPhase() {
@@ -958,6 +1044,12 @@ func (inst *runtimeInstance) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	if p == "" {
 		p = "/"
+	}
+	if p != "/api/healthz" {
+		if route := inst.matchProxy(r); route != nil {
+			route.ServeHTTP(w, r)
+			return
+		}
 	}
 	if handlers, exists := inst.routes[p]; exists {
 		method := strings.ToUpper(r.Method)
@@ -1546,6 +1638,7 @@ func (inst *runtimeInstance) serveNotFound(w http.ResponseWriter, r *http.Reques
 }
 
 func (inst *runtimeInstance) startTimers() {
+	inst.startProxies()
 	for _, spec := range inst.timers {
 		inst.scheduleTimer(spec)
 	}

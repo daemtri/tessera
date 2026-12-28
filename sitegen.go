@@ -27,19 +27,21 @@ type SiteCertificateDeployMeta struct {
 }
 
 type SiteCertificateMeta struct {
-	Name        string                    `json:"name"`
-	Zone        string                    `json:"zone"`
-	Domains     []string                  `json:"domains"`
-	DNSProvider string                    `json:"dns_provider"`
-	Deploy      SiteCertificateDeployMeta `json:"deploy"`
+	Name    string                    `json:"name"`
+	Zone    string                    `json:"zone"`
+	Domains []string                  `json:"domains"`
+	DNS     SSLCertDNS                `json:"dns"`
+	Deploy  SiteCertificateDeployMeta `json:"deploy"`
 }
 
 type SiteMeta struct {
-	ID           string                `toml:"id"`
-	Hosts        []string              `toml:"hosts"`
-	BaseURL      string                `toml:"base_url"`
-	Default      bool                  `toml:"default"`
-	Certificates []SiteCertificateMeta `toml:"-"`
+	ID               string                `toml:"id"`
+	Hosts            []string              `toml:"hosts"`
+	BaseURL          string                `toml:"base_url"`
+	Default          bool                  `toml:"default"`
+	Certificates     []SiteCertificateMeta `toml:"-"`
+	RuntimeTimeoutMs int64                 `toml:"-"`
+	Settings         map[string]any        `toml:"-"`
 }
 
 type SiteDatabaseConfig struct {
@@ -59,14 +61,16 @@ type SiteSource struct {
 }
 
 type SiteRuntimeMeta struct {
-	ID           string                         `json:"id"`
-	Hosts        []string                       `json:"hosts"`
-	Default      bool                           `json:"default"`
-	BaseURL      string                         `json:"base_url,omitempty"`
-	AssetVersion string                         `json:"asset_version,omitempty"`
-	Databases    map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
-	Database     *SiteDatabaseConfig            `json:"database,omitempty"`
-	Certificates []SiteCertificateMeta          `json:"certificates,omitempty"`
+	ID               string                         `json:"id"`
+	Hosts            []string                       `json:"hosts"`
+	Default          bool                           `json:"default"`
+	BaseURL          string                         `json:"base_url,omitempty"`
+	AssetVersion     string                         `json:"asset_version,omitempty"`
+	RuntimeTimeoutMs int64                          `json:"runtime_timeout_ms,omitempty"`
+	Settings         map[string]any                 `json:"settings,omitempty"`
+	Databases        map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
+	Database         *SiteDatabaseConfig            `json:"database,omitempty"`
+	Certificates     []SiteCertificateMeta          `json:"certificates,omitempty"`
 }
 
 var (
@@ -83,8 +87,83 @@ type siteCertSource struct {
 	Name         string
 	Zone         string
 	ExtraDomains []string
-	DNSProvider  string
+	DNS          SSLCertDNS
 	Deploy       SiteCertificateDeployMeta
+}
+
+func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
+	table, ok := raw.(map[string]any)
+	if !ok {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 必须是表", tomlPath, certName)
+	}
+	allowed := map[string]bool{
+		"type": true, "access_key_id_env": true, "access_key_secret_env": true,
+		"secret_id_env": true, "secret_key_env": true, "endpoint": true, "ttl": true,
+	}
+	keys := make([]string, 0, len(table))
+	for key := range table {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !allowed[key] {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 包含未知字段 %q", tomlPath, certName, key)
+		}
+	}
+	typRaw, err := rawString(table, "type", true)
+	if err != nil {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+	}
+	dns := SSLCertDNS{Type: typRaw}
+	readEnv := func(key string, dst *string) error {
+		if _, exists := table[key]; !exists {
+			return nil
+		}
+		v, err := rawString(table, key, true)
+		if err != nil {
+			return fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+		}
+		if !databaseDSNEnvRe.MatchString(v) {
+			return fmt.Errorf("%s [site.certificates.%s].dns.%s 环境变量名 %q 无效", tomlPath, certName, key, v)
+		}
+		*dst = v
+		return nil
+	}
+	if err := readEnv("access_key_id_env", &dns.AccessKeyIDEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("access_key_secret_env", &dns.AccessKeySecretEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("secret_id_env", &dns.SecretIDEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("secret_key_env", &dns.SecretKeyEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if _, exists := table["endpoint"]; exists {
+		v, err := rawString(table, "endpoint", true)
+		if err != nil {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+		}
+		if strings.TrimSpace(v) == "" {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.endpoint 不能为空", tomlPath, certName)
+		}
+		dns.Endpoint = v
+	}
+	if ttl, ok, err := rawOptionalInt(table, "ttl"); err != nil {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+	} else if ok {
+		if ttl < 60 || ttl > 86400 {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.ttl %d 必须在 60–86400 之间", tomlPath, certName, ttl)
+		}
+		dns.TTL = int64(ttl)
+	}
+	normalized, err := normalizeSSLCertDNSConfig(dns)
+	if err != nil {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 无效: %w", tomlPath, certName, err)
+	}
+	return normalized, nil
 }
 
 func parseSiteDeploy(tomlPath, certName string, raw any) (SiteCertificateDeployMeta, error) {
@@ -245,7 +324,10 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 			if key == "alb_default" {
 				return nil, fmt.Errorf("%s [site.certificates.%s].alb_default 已移除；请改用 [site.certificates.%s.deploy] 的 default 字段", tomlPath, name, name)
 			}
-			if key != "zone" && key != "extra_domains" && key != "dns_provider" && key != "deploy" {
+			if key == "dns_provider" {
+				return nil, fmt.Errorf("%s [site.certificates.%s].dns_provider 已移除；请改用 [site.certificates.%s.dns] 配置 type/凭证环境变量/endpoint/ttl", tomlPath, name, name)
+			}
+			if key != "zone" && key != "extra_domains" && key != "dns" && key != "deploy" {
 				return nil, fmt.Errorf("%s [site.certificates.%s] 包含未知字段 %q", tomlPath, name, key)
 			}
 		}
@@ -283,13 +365,13 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 				extras = append(extras, extra)
 			}
 		}
-		providerRaw, err := rawString(table, "dns_provider", true)
-		if err != nil {
-			return nil, fmt.Errorf("%s [site.certificates.%s].%v", tomlPath, name, err)
+		dnsRaw, exists := table["dns"]
+		if !exists || dnsRaw == nil {
+			return nil, fmt.Errorf("%s [site.certificates.%s] 缺少 dns 配置", tomlPath, name)
 		}
-		provider := strings.ToLower(strings.TrimSpace(providerRaw))
-		if provider != "aliyun" && provider != "dnspod" {
-			return nil, fmt.Errorf("%s [site.certificates.%s].dns_provider %q 无效（支持 aliyun、dnspod）", tomlPath, name, providerRaw)
+		dns, err := parseSiteDNSTable(tomlPath, name, dnsRaw)
+		if err != nil {
+			return nil, err
 		}
 		deployRaw, exists := table["deploy"]
 		if !exists || deployRaw == nil {
@@ -299,7 +381,7 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 		if err != nil {
 			return nil, err
 		}
-		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, DNSProvider: provider, Deploy: deploy}
+		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, DNS: dns, Deploy: deploy}
 	}
 	return out, nil
 }
@@ -363,11 +445,11 @@ func buildSiteCertificates(tomlPath string, domains []siteDomainSource, certSour
 			}
 		}
 		out = append(out, SiteCertificateMeta{
-			Name:        src.Name,
-			Zone:        src.Zone,
-			Domains:     sans,
-			DNSProvider: src.DNSProvider,
-			Deploy:      src.Deploy,
+			Name:    src.Name,
+			Zone:    src.Zone,
+			Domains: sans,
+			DNS:     src.DNS,
+			Deploy:  src.Deploy,
 		})
 	}
 	return out, nil
@@ -389,9 +471,35 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	}
 	for key := range siteRaw {
 		switch key {
-		case "id", "base_url", "default", "domains", "certificates":
+		case "id", "base_url", "default", "domains", "certificates", "runtime_timeout", "settings":
 		default:
 			return nil, fmt.Errorf("%s [site] 包含未知字段 %q", tomlPath, key)
+		}
+	}
+	var runtimeTimeoutMs int64
+	if _, exists := siteRaw["runtime_timeout"]; exists {
+		rawTimeout, err := rawString(siteRaw, "runtime_timeout", true)
+		if err != nil {
+			return nil, fmt.Errorf("%s [site].runtime_timeout 必须是字符串", tomlPath)
+		}
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d < 10*time.Millisecond || d > 10*time.Minute {
+			return nil, fmt.Errorf("%s [site].runtime_timeout %q 无效（需为 10ms–10m 的时长）", tomlPath, rawTimeout)
+		}
+		runtimeTimeoutMs = d.Milliseconds()
+	}
+	var settings map[string]any
+	if rawSettings, exists := siteRaw["settings"]; exists {
+		table, ok := rawSettings.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s [site.settings] 必须是表", tomlPath)
+		}
+		encoded, err := json.Marshal(table)
+		if err != nil {
+			return nil, fmt.Errorf("%s [site.settings] 无法序列化为 JSON: %w", tomlPath, err)
+		}
+		if err := json.Unmarshal(encoded, &settings); err != nil {
+			return nil, fmt.Errorf("%s [site.settings] 无效: %w", tomlPath, err)
 		}
 	}
 	id, err := rawString(siteRaw, "id", true)
@@ -451,11 +559,13 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 
 	return &SiteSource{
 		Site: SiteMeta{
-			ID:           id,
-			Hosts:        hosts,
-			BaseURL:      baseURL,
-			Default:      defaultSite,
-			Certificates: certificates,
+			ID:               id,
+			Hosts:            hosts,
+			BaseURL:          baseURL,
+			Default:          defaultSite,
+			Certificates:     certificates,
+			RuntimeTimeoutMs: runtimeTimeoutMs,
+			Settings:         settings,
 		},
 		Databases: databases,
 	}, nil
@@ -837,13 +947,15 @@ func generateSite(siteDir, outDir string) error {
 	}
 
 	metaBytes, err := json.MarshalIndent(SiteRuntimeMeta{
-		ID:           src.Site.ID,
-		Hosts:        src.Site.Hosts,
-		Default:      src.Site.Default,
-		BaseURL:      src.Site.BaseURL,
-		AssetVersion: assetVersion,
-		Databases:    src.Databases,
-		Certificates: src.Site.Certificates,
+		ID:               src.Site.ID,
+		Hosts:            src.Site.Hosts,
+		Default:          src.Site.Default,
+		BaseURL:          src.Site.BaseURL,
+		AssetVersion:     assetVersion,
+		RuntimeTimeoutMs: src.Site.RuntimeTimeoutMs,
+		Settings:         src.Site.Settings,
+		Databases:        src.Databases,
+		Certificates:     src.Site.Certificates,
 	}, "", "  ")
 	if err != nil {
 		return err

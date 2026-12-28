@@ -42,13 +42,18 @@ func newDNSPodClient(secretID, secretKey string) *dnspodClient {
 
 type dnspodProvider struct {
 	client *dnspodClient
+	ttl    int64
 }
 
 func newDNSPodProvider(secretID, secretKey string) *dnspodProvider {
-	return &dnspodProvider{client: newDNSPodClient(secretID, secretKey)}
+	return &dnspodProvider{client: newDNSPodClient(secretID, secretKey), ttl: 600}
 }
 
-func (p *dnspodProvider) AddTXTRecord(ctx context.Context, zone, rr, value string, ttl int64) (string, error) {
+func (p *dnspodProvider) AddTXTRecord(ctx context.Context, zone, rr, value string) (string, error) {
+	ttl := p.ttl
+	if ttl == 0 {
+		ttl = 600
+	}
 	return p.client.createRecord(ctx, zone, rr, value, ttl)
 }
 
@@ -66,7 +71,7 @@ func hmacSHA256(key, data []byte) []byte {
 	return h.Sum(nil)
 }
 
-func dnspodAuthorization(secretID, secretKey, host, action, timestamp string, payload []byte) string {
+func dnspodAuthorization(secretID, secretKey, host, uriPath, action, timestamp string, payload []byte) string {
 	ts, err := strconv.ParseInt(timestamp, 10, 64)
 	if err != nil {
 		ts = time.Now().Unix()
@@ -75,7 +80,7 @@ func dnspodAuthorization(secretID, secretKey, host, action, timestamp string, pa
 	bodyHash := sha256.Sum256(payload)
 	canonicalHeaders := "content-type:application/json; charset=utf-8\nhost:" + host + "\nx-tc-action:" + strings.ToLower(action) + "\n"
 	signedHeaders := "content-type;host;x-tc-action"
-	canonicalRequest := "POST\n/\n\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + hex.EncodeToString(bodyHash[:])
+	canonicalRequest := "POST\n" + uriPath + "\n\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + hex.EncodeToString(bodyHash[:])
 	crHash := sha256.Sum256([]byte(canonicalRequest))
 	scope := day + "/" + dnspodService + "/tc3_request"
 	stringToSign := "TC3-HMAC-SHA256\n" + timestamp + "\n" + scope + "\n" + hex.EncodeToString(crHash[:])
@@ -100,11 +105,17 @@ func (c *dnspodClient) call(ctx context.Context, action string, payload any) (ma
 	if err != nil {
 		return nil, fmt.Errorf("腾讯云 DNSPod %s 请求构造失败: %w", action, err)
 	}
+	uriPath := parsed.EscapedPath()
+	if uriPath == "" {
+		uriPath = "/"
+	} else {
+		uriPath = strings.TrimRight(uriPath, "/") + "/"
+	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("X-TC-Action", action)
 	req.Header.Set("X-TC-Version", dnspodVersion)
 	req.Header.Set("X-TC-Timestamp", timestamp)
-	req.Header.Set("Authorization", dnspodAuthorization(c.secretID, c.secretKey, parsed.Host, action, timestamp, body))
+	req.Header.Set("Authorization", dnspodAuthorization(c.secretID, c.secretKey, parsed.Host, uriPath, action, timestamp, body))
 	req.Host = parsed.Host
 
 	resp, err := c.httpClient.Do(req)

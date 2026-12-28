@@ -106,6 +106,22 @@ func (g *gzipResponseWriter) Close() error {
 	return nil
 }
 
+func (g *gzipResponseWriter) FlushError() error {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.gz != nil {
+		if err := g.gz.Flush(); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(g.ResponseWriter).Flush()
+}
+
+func (g *gzipResponseWriter) Flush() {
+	_ = g.FlushError()
+}
+
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
 func gzipHandler(next http.Handler, log *slog.Logger) http.Handler {
