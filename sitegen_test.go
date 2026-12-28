@@ -262,6 +262,12 @@ func TestGenerateXinfuSite(t *testing.T) {
 	if meta.BaseURL != "https://guizhouxinfu.com" || meta.AssetVersion == "" {
 		t.Fatalf("xinfu site.json base/asset = %#v", meta)
 	}
+	if meta.Database == nil || meta.Database.Driver != "sqlite" || meta.Database.DSNEnv != "XINFU_DB_DSN" {
+		t.Fatalf("xinfu site.json database = %#v", meta.Database)
+	}
+	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"dsn"`) {
+		t.Fatal("xinfu site.json must not contain DSN value")
+	}
 	company, _ := meta.Data["Company"].(map[string]any)
 	if company["Name"] != "贵州馨抚网络科技有限公司贵阳第二分公司" {
 		t.Fatalf("xinfu site.json data.Company = %#v", company)
@@ -277,29 +283,37 @@ func TestXinfuContactAndPrivacyCopy(t *testing.T) {
 		t.Fatalf("generateSite xinfu: %v", err)
 	}
 	contact := readFile(t, filepath.Join(outDir, "templates", "contact.html"))
-	for _, banned := range []string{"会尽快与您联系", "已记录", "同意贵司使用上述信息与我联系", "收到留言后尽快联系", "欢迎直接提交留言"} {
+	for _, banned := range []string{"会尽快与您联系", "已记录", "不会保存", "不保存留言", "仅用于提交时的即时校验", "不会用于后续联系", "校验通过", "同意贵司使用上述信息与我联系", "收到留言后尽快联系", "欢迎直接提交留言"} {
 		if strings.Contains(contact, banned) {
 			t.Fatalf("contact template still contains misleading copy %q", banned)
 		}
 	}
-	if !strings.Contains(contact, "不会保存") {
-		t.Fatal("contact template should state form content is not saved")
-	}
-	privacy := readFile(t, filepath.Join(outDir, "templates", "privacy.html"))
-	for _, banned := range []string{`href="/contact"`, "提交项目咨询或隐私请求", `通过本网站<a href="/contact">`, `欢迎通过<a href="/contact">`} {
-		if strings.Contains(privacy, banned) {
-			t.Fatalf("privacy template still directs requests to the non-persistent form: %q", banned)
+	for _, want := range []string{"提交成功", "保存", "1 年", "自动删除", "隐私说明"} {
+		if !strings.Contains(contact, want) {
+			t.Fatalf("contact template missing updated copy %q", want)
 		}
 	}
-	if !strings.Contains(privacy, "办公地址") || !strings.Contains(privacy, "负责人") {
-		t.Fatal("privacy template should direct users to office address / person in charge")
+	privacy := readFile(t, filepath.Join(outDir, "templates", "privacy.html"))
+	for _, banned := range []string{`href="/contact"`, "提交项目咨询或隐私请求", `通过本网站<a href="/contact">`, `欢迎通过<a href="/contact">`, "不会保存", "不保存留言", "仅用于提交时的即时校验", "表单内容仅用于提交时的即时校验处理"} {
+		if strings.Contains(privacy, banned) {
+			t.Fatalf("privacy template still contains outdated copy: %q", banned)
+		}
+	}
+	for _, want := range []string{"办公地址", "负责人", "1 年", "到期自动删除", "查阅", "更正", "删除", "保存期限"} {
+		if !strings.Contains(privacy, want) {
+			t.Fatalf("privacy template missing %q", want)
+		}
 	}
 	pages := readFile(t, filepath.Join(outDir, "lib", "pages.js"))
-	if strings.Contains(pages, "如何收集、使用和保护") {
-		t.Fatal("privacy page metadata still claims collecting/using/protecting form data")
+	for _, banned := range []string{"不会保存", "不保存留言", "仅用于提交时的即时校验"} {
+		if strings.Contains(pages, banned) {
+			t.Fatalf("page metadata still contains outdated copy %q", banned)
+		}
 	}
-	if !strings.Contains(pages, "不会保存") {
-		t.Fatal("privacy page metadata should mention form content is not saved")
+	for _, want := range []string{"1 年", "到期自动删除", "保存"} {
+		if !strings.Contains(pages, want) {
+			t.Fatalf("page metadata missing updated copy %q", want)
+		}
 	}
 }
 

@@ -28,8 +28,8 @@ func TestXinfuPagesAndRoutes(t *testing.T) {
 		{"/services", []string{`class="page-services"`, "服务矩阵"}, nil},
 		{"/about", []string{`class="page-about"`, "关于我们"}, nil},
 		{"/scope", []string{`class="page-scope"`, "经营范围"}, nil},
-		{"/contact", []string{`class="page-contact"`, "不会保存"}, []string{"会尽快与您联系", "已记录"}},
-		{"/privacy", []string{`class="page-privacy"`, "办公地址", "负责人"}, []string{"提交项目咨询或隐私请求", "通过联系页面", "通过本网站"}},
+		{"/contact", []string{`class="page-contact"`, "提交成功", "1 年", "自动删除", "保存"}, []string{"不会保存", "不保存留言", "仅用于提交时的即时校验", "不会用于后续联系", "会尽快与您联系", "已记录"}},
+		{"/privacy", []string{`class="page-privacy"`, "办公地址", "负责人", "1 年", "到期自动删除", "查阅", "更正", "删除", "保存期限"}, []string{"提交项目咨询或隐私请求", "通过联系页面", "通过本网站", "不会保存", "不保存留言", "仅用于提交时的即时校验"}},
 	}
 	for _, tc := range cases {
 		rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", tc.path, nil)
@@ -51,6 +51,11 @@ func TestXinfuPagesAndRoutes(t *testing.T) {
 		for _, bad := range tc.forbidden {
 			if strings.Contains(body, bad) {
 				t.Fatalf("GET %s contains forbidden %q", tc.path, bad)
+			}
+		}
+		for _, bad := range []string{"不会保存", "不保存留言", "仅用于提交时的即时校验", "不会用于后续联系"} {
+			if strings.Contains(body, bad) {
+				t.Fatalf("GET %s still contains old non-persistent copy %q", tc.path, bad)
 			}
 		}
 	}

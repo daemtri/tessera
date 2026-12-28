@@ -14,6 +14,39 @@ import (
 
 var errRuntimeStopped = errors.New("runtime stopped")
 
+// runtimeAsyncContextTracker propagates the owning request/timer operation through
+// Promise reactions and async/await continuations using goja's async context API.
+type runtimeAsyncContextTracker struct {
+	inst  *runtimeInstance
+	saved []*runtimeOperation
+}
+
+func (t *runtimeAsyncContextTracker) Grab() interface{} {
+	if t.inst.currentOp == nil {
+		return nil
+	}
+	return t.inst.currentOp
+}
+
+func (t *runtimeAsyncContextTracker) Resumed(trackingObject interface{}) {
+	t.saved = append(t.saved, t.inst.currentOp)
+	if op, ok := trackingObject.(*runtimeOperation); ok {
+		t.inst.currentOp = op
+	} else {
+		t.inst.currentOp = nil
+	}
+}
+
+func (t *runtimeAsyncContextTracker) Exited() {
+	if len(t.saved) == 0 {
+		t.inst.currentOp = nil
+		return
+	}
+	last := len(t.saved) - 1
+	t.inst.currentOp = t.saved[last]
+	t.saved = t.saved[:last]
+}
+
 type runtimeOperation struct {
 	inst     *runtimeInstance
 	ctx      context.Context

@@ -325,3 +325,7 @@ ScopeRaw = "法律、法规、国务院决定规定禁止的不得经营；法�
   default = true
   hosts = ["guizhouxinfu.com", "www.guizhouxinfu.com"]
   id = "guizhouxinfu"
+
+[database]
+  driver = "sqlite"
+  dsn_env = "XINFU_DB_DSN"

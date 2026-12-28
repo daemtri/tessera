@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"io/fs"
 	"net/http"
@@ -9,10 +10,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func contactTestSite(t *testing.T) string {
+func contactTestRoot(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	siteDir := filepath.Join(root, "xinfu")
@@ -41,6 +43,14 @@ func contactTestSite(t *testing.T) string {
 	return root
 }
 
+func contactTestSite(t *testing.T) (string, string) {
+	t.Helper()
+	root := contactTestRoot(t)
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	return root, dsn
+}
+
 func postContact(t *testing.T, h http.Handler, body, contentType string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/contact", strings.NewReader(body))
@@ -53,12 +63,59 @@ func postContact(t *testing.T, h http.Handler, body, contentType string) *httpte
 	return rec
 }
 
+func openContactTestDB(t *testing.T, dsn string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func contactRows(t *testing.T, dsn string) []map[string]any {
+	t.Helper()
+	db := openContactTestDB(t, dsn)
+	rows, err := db.Query(`SELECT reference, name, company, phone, email, interest, message, consent, created_at
+		FROM contact_messages ORDER BY rowid`)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return nil
+		}
+		t.Fatalf("query contact_messages: %v", err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("columns: %v", err)
+	}
+	var out []map[string]any
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatalf("scan row: %v", err)
+		}
+		m := make(map[string]any, len(cols))
+		for i, col := range cols {
+			m[col] = vals[i]
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	return out
+}
+
 func TestContactJSHandler(t *testing.T) {
-	root := contactTestSite(t)
+	root, dsn := contactTestSite(t)
 	h := newTestServer(t, root).Handler()
 
 	before := snapshotFiles(t, root)
-
 	validPayload := `{"name":"张三","company":"测试公司","phone":"13800138000","email":"zhang@example.com","interest":"软件定制与系统集成","message":"我们希望开发一个企业官网和配套管理系统。","consent":true,"website":""}`
 	idRe := regexp.MustCompile(`^XF-\d{8}-[0-9A-F]{6}$`)
 
@@ -70,19 +127,39 @@ func TestContactJSHandler(t *testing.T) {
 	if body["ok"] != true {
 		t.Fatalf("valid contact body = %#v", body)
 	}
-	if id, _ := body["id"].(string); !idRe.MatchString(id) {
-		t.Fatalf("valid contact id = %q", id)
+	firstID, _ := body["id"].(string)
+	if !idRe.MatchString(firstID) {
+		t.Fatalf("valid contact id = %q", firstID)
 	}
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("contact cache-control = %q", cc)
 	}
+	rows := contactRows(t, dsn)
+	if len(rows) != 1 {
+		t.Fatalf("rows after first submit = %d %#v", len(rows), rows)
+	}
+	row := rows[0]
+	if row["reference"] != firstID || row["name"] != "张三" || row["company"] != "测试公司" ||
+		row["phone"] != "13800138000" || row["email"] != "zhang@example.com" ||
+		row["interest"] != "软件定制与系统集成" || row["message"] != "我们希望开发一个企业官网和配套管理系统。" {
+		t.Fatalf("stored row = %#v", row)
+	}
+	if consent, ok := row["consent"].(int64); !ok || consent != 1 {
+		t.Fatalf("stored consent = %#v (%T)", row["consent"], row["consent"])
+	}
+	if created, _ := row["created_at"].(string); created == "" || !strings.Contains(created, "T") {
+		t.Fatalf("stored created_at = %#v", row["created_at"])
+	}
+	if len(row) != 9 {
+		t.Fatalf("stored row has unexpected columns: %#v", row)
+	}
 
-	// 所有 8 个咨询方向均有效；手机/邮箱可只填一项。
+	// 所有 8 个咨询方向均有效；手机/邮箱可只填一项，清洗后入库。
 	for _, interest := range []string{
 		"软件定制与系统集成", "数据服务与技术咨询", "数字营销与广告传播", "数字文创与内容服务",
 		"企业咨询与教育培训", "会展活动与综合策划", "许可项目咨询", "其他合作",
 	} {
-		payload := `{"name":"李四","phone":"13800138000","interest":"` + interest + `","message":"我们有一个项目希望进一步沟通合作细节。","consent":true,"website":""}`
+		payload := `{"name":"  李四  ","company":" 测试 公司 ","phone":" 13800138000 ","interest":"` + interest + `","message":"  我们有一个项目希望进一步沟通合作细节。  ","consent":true,"website":""}`
 		rec := postContact(t, h, payload, "application/json")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("interest %q with phone only => %d %q", interest, rec.Code, rec.Body.String())
@@ -95,8 +172,19 @@ func TestContactJSHandler(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("email only => %d %q", rec.Code, rec.Body.String())
 	}
+	rows = contactRows(t, dsn)
+	if len(rows) != 10 {
+		t.Fatalf("rows after valid submissions = %d", len(rows))
+	}
+	if rows[1]["name"] != "李四" || rows[1]["company"] != "测试 公司" || rows[1]["phone"] != "13800138000" ||
+		rows[1]["message"] != "我们有一个项目希望进一步沟通合作细节。" {
+		t.Fatalf("sanitized row = %#v", rows[1])
+	}
+	if rows[9]["phone"] != "" || rows[9]["email"] != "li@example.com" {
+		t.Fatalf("email-only row = %#v", rows[9])
+	}
 
-	// 蜜罐字段非空（即使其余字段为空）也返回成功编号。
+	// 蜜罐字段非空（即使其余字段为空）也返回成功编号，但不写库。
 	rec = postContact(t, h, `{"website":"http://spam.example"}`, "application/json")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("honeypot => %d %q", rec.Code, rec.Body.String())
@@ -108,8 +196,11 @@ func TestContactJSHandler(t *testing.T) {
 	if id, _ := body["id"].(string); !idRe.MatchString(id) {
 		t.Fatalf("honeypot id = %q", id)
 	}
+	if got := len(contactRows(t, dsn)); got != 10 {
+		t.Fatalf("honeypot inserted a row: count=%d", got)
+	}
 
-	// 422 校验错误。
+	// 422 校验错误不写库。
 	modify := func(base string, fn func(map[string]any)) string {
 		var m map[string]any
 		if err := json.Unmarshal([]byte(base), &m); err != nil {
@@ -217,14 +308,166 @@ func TestContactJSHandler(t *testing.T) {
 		}
 	}
 
+	if got := len(contactRows(t, dsn)); got != 10 {
+		t.Fatalf("invalid requests changed row count: %d", got)
+	}
 	after := snapshotFiles(t, root)
 	if strings.Join(before, "\n") != strings.Join(after, "\n") {
-		t.Fatalf("contact handler changed files:\nbefore=%v\nafter=%v", before, after)
+		t.Fatalf("contact handler changed site files:\nbefore=%v\nafter=%v", before, after)
 	}
 	for _, p := range after {
-		if strings.Contains(p, "leads.jsonl") || strings.Contains(p, "data") {
-			t.Fatalf("unexpected data file created: %s", p)
+		if strings.Contains(p, "leads.jsonl") || strings.Contains(p, ".db") {
+			t.Fatalf("unexpected data file in site root: %s", p)
 		}
+	}
+}
+
+func TestContactDBFailureAndMissingEnv(t *testing.T) {
+	validPayload := `{"name":"张三","phone":"13800138000","interest":"软件定制与系统集成","message":"我们希望开发一个企业官网和配套管理系统。","consent":true,"website":""}`
+
+	t.Run("missing-env", func(t *testing.T) {
+		root := contactTestRoot(t)
+		t.Setenv("XINFU_DB_DSN", "")
+		h := newTestServer(t, root).Handler()
+		if rec := doRequest(h, http.MethodGet, "xinfu.local", "/", nil); rec.Code != http.StatusOK {
+			t.Fatalf("GET / without DSN => %d", rec.Code)
+		}
+		if rec := doRequest(h, http.MethodGet, "xinfu.local", "/contact", nil); rec.Code != http.StatusOK {
+			t.Fatalf("GET /contact without DSN => %d", rec.Code)
+		}
+		rec := postContact(t, h, validPayload, "application/json")
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST contact without DSN => %d %q", rec.Code, rec.Body.String())
+		}
+		body := decodeServerJSON(t, rec)
+		if body["ok"] != false || body["error"] != "提交失败，请稍后重试。" {
+			t.Fatalf("missing env body = %#v", body)
+		}
+		for _, p := range snapshotFiles(t, root) {
+			if strings.HasSuffix(p, ".db") || strings.Contains(p, "leads.jsonl") {
+				t.Fatalf("unexpected data file without env: %s", p)
+			}
+		}
+	})
+
+	t.Run("unwritable-dsn", func(t *testing.T) {
+		root := contactTestRoot(t)
+		badDSN := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "contact.db")) + "?_pragma=busy_timeout(5000)"
+		t.Setenv("XINFU_DB_DSN", badDSN)
+		h := newTestServer(t, root).Handler()
+		if rec := doRequest(h, http.MethodGet, "xinfu.local", "/", nil); rec.Code != http.StatusOK {
+			t.Fatalf("GET / with bad DSN => %d", rec.Code)
+		}
+		rec := postContact(t, h, validPayload, "application/json")
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST contact with bad DSN => %d %q", rec.Code, rec.Body.String())
+		}
+		body := decodeServerJSON(t, rec)
+		if body["ok"] != false || body["error"] != "提交失败，请稍后重试。" {
+			t.Fatalf("bad DSN body = %#v", body)
+		}
+	})
+}
+
+func TestContactCleanup(t *testing.T) {
+	root := contactTestRoot(t)
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	indexPath := filepath.Join(root, "xinfu", "index.js")
+	indexJS := `
+var contact = require("./lib/contact");
+app.get("/api/cleanup", async function () {
+  await contact.cleanup();
+  return { ok: true };
+});
+app.post("/api/contact", contact.post);
+app.get("/api/count", async function () {
+  return { n: await app.db.table("contact_messages").count() };
+});`
+	if err := os.WriteFile(indexPath, []byte(indexJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestServer(t, root).Handler()
+
+	// Cleanup before any submission (table missing) must not crash the site.
+	if rec := doRequest(h, http.MethodGet, "xinfu.local", "/api/cleanup", nil); rec.Code != http.StatusOK {
+		t.Fatalf("cleanup before table exists => %d %q", rec.Code, rec.Body.String())
+	}
+
+	validPayload := `{"name":"新记录","phone":"13800138000","interest":"其他合作","message":"这是一条仍然在保留期限内的新记录。","consent":true,"website":""}`
+	rec := postContact(t, h, validPayload, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid submit => %d %q", rec.Code, rec.Body.String())
+	}
+	newID := decodeServerJSON(t, rec)["id"].(string)
+	db := openContactTestDB(t, dsn)
+	if _, err := db.Exec(`INSERT INTO contact_messages (reference, name, company, phone, email, interest, message, consent, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"XF-OLD-000001", "旧记录", "", "13800138000", "", "其他合作", "这是一条超过一年保留期限的旧记录。", 1, "2024-01-01T00:00:00.000Z"); err != nil {
+		t.Fatalf("insert old contact row: %v", err)
+	}
+	if rows := contactRows(t, dsn); len(rows) != 2 {
+		t.Fatalf("rows before cleanup = %d", len(rows))
+	}
+	if rec := doRequest(h, http.MethodGet, "xinfu.local", "/api/cleanup", nil); rec.Code != http.StatusOK {
+		t.Fatalf("cleanup => %d %q", rec.Code, rec.Body.String())
+	}
+	rows := contactRows(t, dsn)
+	if len(rows) != 1 || rows[0]["reference"] != newID {
+		t.Fatalf("rows after cleanup = %#v", rows)
+	}
+	if got := decodeServerJSON(t, doRequest(h, http.MethodGet, "xinfu.local", "/api/count", nil)); got["n"] != float64(1) {
+		t.Fatalf("count after cleanup = %#v", got)
+	}
+}
+
+func TestContactConcurrentSubmits(t *testing.T) {
+	root, dsn := contactTestSite(t)
+	h := newTestServer(t, root).Handler()
+	payload := `{"name":"并发","phone":"13800138000","interest":"其他合作","message":"这是一条并发提交的联系表单测试内容。","consent":true,"website":""}`
+	var wg sync.WaitGroup
+	ids := make(chan string, 4)
+	failures := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/contact", strings.NewReader(payload))
+			req.Host = "xinfu.local"
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				failures <- rec.Body.String()
+				return
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["ok"] != true {
+				failures <- rec.Body.String()
+				return
+			}
+			id, _ := body["id"].(string)
+			ids <- id
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(failures)
+	for msg := range failures {
+		t.Fatalf("concurrent submit failed: %s", msg)
+	}
+	seen := map[string]bool{}
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("duplicate reference id %q", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != 4 {
+		t.Fatalf("unique ids = %d, want 4", len(seen))
+	}
+	if rows := contactRows(t, dsn); len(rows) != 4 {
+		t.Fatalf("rows after concurrent submits = %d", len(rows))
 	}
 }
 

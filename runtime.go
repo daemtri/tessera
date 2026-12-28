@@ -474,6 +474,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		db:           newRuntimeDB(cfg.Database, cfg.SiteID, cfg.Logger),
 	}
 	inst.refCond = sync.NewCond(&inst.refMu)
+	inst.vm.SetAsyncContextTracker(&runtimeAsyncContextTracker{inst: inst})
 	inst.installRuntimeConsole()
 	if err := inst.installRuntimeAwaitHelper(); err != nil {
 		return nil, err

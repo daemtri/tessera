@@ -11,4 +11,5 @@ app.get("/privacy", pages.privacy);
 app.get("/sitemap.xml", pages.sitemap);
 app.get("/robots.txt", pages.robots);
 app.post("/api/contact", contact.post);
+app.cron("17 3 * * *", contact.cleanup);
 app.notFound(pages.notFound);
