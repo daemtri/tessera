@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod tls;
+
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
