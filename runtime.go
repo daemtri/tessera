@@ -442,6 +442,7 @@ type runtimeInstance struct {
 	opsMu        sync.Mutex
 	ops          map[*runtimeOperation]struct{}
 	awaitPromise goja.Callable
+	db           *runtimeDB
 }
 
 func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtimeInstance, error) {
@@ -470,6 +471,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		doneCh:       make(chan struct{}),
 		timerCancels: make(map[uint64]*time.Timer),
 		ops:          make(map[*runtimeOperation]struct{}),
+		db:           newRuntimeDB(cfg.Database, cfg.SiteID, cfg.Logger),
 	}
 	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.installRuntimeConsole()
@@ -477,6 +479,12 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		return nil, err
 	}
 	if err := inst.installRuntimeApp(); err != nil {
+		return nil, err
+	}
+	if err := inst.installRuntimeDB(); err != nil {
+		if inst.db != nil {
+			inst.db.close()
+		}
 		return nil, err
 	}
 	go inst.run()
@@ -579,6 +587,9 @@ func (inst *runtimeInstance) stop() {
 			if inst.mounts[i].root != nil {
 				_ = inst.mounts[i].root.Close()
 			}
+		}
+		if inst.db != nil {
+			inst.db.close()
 		}
 	})
 }
@@ -1634,7 +1645,7 @@ func (inst *runtimeInstance) startTimerTaskOperation(spec timerSpec) {
 	_, err := inst.runOperationJS(op, func() (goja.Value, error) {
 		value, err := spec.handler(goja.Undefined())
 		if err != nil {
-			op.complete(runtimeHandlerResult{err: err})
+			op.complete(runtimeHandlerResult{err: runtimeNormalizeError(err)})
 			return nil, nil
 		}
 		if runtimeIsPromise(value) {
@@ -1647,6 +1658,6 @@ func (inst *runtimeInstance) startTimerTaskOperation(spec timerSpec) {
 		return nil, nil
 	})
 	if err != nil && !op.isDone() {
-		op.complete(runtimeHandlerResult{err: err})
+		op.complete(runtimeHandlerResult{err: runtimeNormalizeError(err)})
 	}
 }

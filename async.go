@@ -129,6 +129,20 @@ func runtimePanicError(rec any) error {
 	return fmt.Errorf("%v", rec)
 }
 
+func runtimeNormalizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errRuntimeTimeout) || errors.Is(err, errRuntimeStopped) {
+		return err
+	}
+	var ie *goja.InterruptedError
+	if errors.As(err, &ie) {
+		return errRuntimeTimeout
+	}
+	return err
+}
+
 func (inst *runtimeInstance) safeResponseFromValue(value goja.Value) (resp *runtimeResponse, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -187,7 +201,7 @@ func (inst *runtimeInstance) startHandlerOperation(op *runtimeOperation, handler
 		}
 		value, err := handler(goja.Undefined(), ctxObj)
 		if err != nil {
-			op.complete(runtimeHandlerResult{err: err})
+			op.complete(runtimeHandlerResult{err: runtimeNormalizeError(err)})
 			return nil, nil
 		}
 		if runtimeIsPromise(value) {
@@ -199,7 +213,7 @@ func (inst *runtimeInstance) startHandlerOperation(op *runtimeOperation, handler
 		return nil, nil
 	})
 	if err != nil && !op.isDone() {
-		op.complete(runtimeHandlerResult{err: err})
+		op.complete(runtimeHandlerResult{err: runtimeNormalizeError(err)})
 	}
 }
 
@@ -228,6 +242,53 @@ func (inst *runtimeInstance) attachHandlerPromise(op *runtimeOperation, value go
 		resp, err := inst.safeResponseFromValue(v)
 		return runtimeHandlerResult{resp: resp, err: err}
 	})
+}
+
+func (inst *runtimeInstance) rejectedDBPromise(err error) goja.Value {
+	promise, _, reject := inst.vm.NewPromise()
+	_ = reject(inst.vm.NewGoError(err))
+	return inst.vm.ToValue(promise)
+}
+
+func (inst *runtimeInstance) startDBPromise(op *runtimeOperation, work func(context.Context) (any, error)) goja.Value {
+	promise, resolve, reject := inst.vm.NewPromise()
+	go func() {
+		var result any
+		var err error
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					result = nil
+					err = runtimePanicError(rec)
+				}
+			}()
+			result, err = work(op.ctx)
+		}()
+		if op.isDone() {
+			return
+		}
+		inst.postRuntimeJob(op.ctx, func() {
+			if op.isDone() {
+				return
+			}
+			_, runErr := inst.runOperationJS(op, func() (goja.Value, error) {
+				if err != nil {
+					if rerr := reject(inst.vm.NewGoError(err)); rerr != nil {
+						return nil, rerr
+					}
+					return nil, nil
+				}
+				if rerr := resolve(inst.vm.ToValue(result)); rerr != nil {
+					return nil, rerr
+				}
+				return nil, nil
+			})
+			if runErr != nil && !op.isDone() {
+				op.complete(runtimeHandlerResult{err: runErr})
+			}
+		})
+	}()
+	return inst.vm.ToValue(promise)
 }
 
 // postRuntimeJob schedules fn on the event loop without waiting for it.
