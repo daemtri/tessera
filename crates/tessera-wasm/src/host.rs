@@ -1,0 +1,596 @@
+//! Shared Wasmtime engine, worker thread and HTTP request/response bridging.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use http::{HeaderValue, Request, StatusCode, header};
+use http_body_util::BodyExt as _;
+use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
+use tokio::sync::oneshot;
+use wasmtime::component::types::ComponentItem;
+use wasmtime::component::{Component, Linker};
+use wasmtime::{Config, Engine, Store, UpdateDeadline};
+use wasmtime_wasi::p2 as wasi_p2;
+use wasmtime_wasi_http::WasiHttpView as _;
+use wasmtime_wasi_http::p2::bindings::Proxy;
+use wasmtime_wasi_http::p2::bindings::ProxyPre;
+use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
+use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
+
+use crate::wasi::{HostState, build_host_state};
+use crate::{WasmConfig, WasmError};
+
+const DEFAULT_FUEL: u64 = 1_000_000_000_000;
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+const INCOMING_HANDLER_EXPORT: &str = "wasi:http/incoming-handler@0.2.0";
+
+static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+
+fn shared_engine() -> Result<Engine, WasmError> {
+    let initialized = ENGINE.get_or_init(|| {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).map_err(|err| format!("{err:#}"))?;
+        let ticker = engine.clone();
+        std::thread::Builder::new()
+            .name("tessera-wasm-epoch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(EPOCH_TICK);
+                    ticker.increment_epoch();
+                }
+            })
+            .map_err(|err| format!("failed to spawn epoch ticker: {err}"))?;
+        Ok(engine)
+    });
+    initialized
+        .clone()
+        .map_err(|err| WasmError::Compile(format!("failed to create wasmtime engine: {err}")))
+}
+
+/// Error raised by the store epoch callback when a request deadline expires.
+#[derive(Debug)]
+struct TimeoutError;
+
+impl std::fmt::Display for TimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wasm request timed out")
+    }
+}
+
+impl std::error::Error for TimeoutError {}
+
+fn configure_store(
+    store: &mut Store<HostState>,
+    config: &WasmConfig,
+    deadline: Instant,
+) -> Result<(), wasmtime::Error> {
+    store.set_fuel(config.wasm.fuel.unwrap_or(DEFAULT_FUEL))?;
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        if Instant::now() >= deadline {
+            Err(TimeoutError.into())
+        } else {
+            Ok(UpdateDeadline::Continue(1))
+        }
+    });
+    Ok(())
+}
+
+fn is_core_module(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && &bytes[0..4] == b"\0asm" {
+        return bytes[4..8] == [0x01, 0x00, 0x00, 0x00];
+    }
+    let text = String::from_utf8_lossy(bytes);
+    text.trim_start().starts_with("(module")
+}
+
+fn missing_export(message: impl Into<String>) -> WasmError {
+    WasmError::MissingExport(message.into())
+}
+
+fn find_incoming_handler(component: &Component, engine: &Engine) -> Option<ComponentItem> {
+    if let Some((item, _)) = component.get_export(None, INCOMING_HANDLER_EXPORT) {
+        return Some(item);
+    }
+    component
+        .component_type()
+        .exports(engine)
+        .find(|(name, _)| {
+            name.strip_prefix("wasi:http/incoming-handler@")
+                .is_some_and(|version| version == "0.2" || version.starts_with("0.2."))
+                || *name == "wasi:http/incoming-handler"
+        })
+        .map(|(_, export)| export.ty)
+}
+
+fn validate_exports(component: &Component, engine: &Engine) -> Result<(), WasmError> {
+    let Some(item) = find_incoming_handler(component, engine) else {
+        return Err(missing_export(
+            "component does not export wasi:http/incoming-handler@0.2.x",
+        ));
+    };
+    match item {
+        ComponentItem::ComponentInstance(instance) => match instance.get_export(engine, "handle") {
+            Some(export) if matches!(export.ty, ComponentItem::ComponentFunc(_)) => Ok(()),
+            _ => Err(missing_export(
+                "wasi:http/incoming-handler export is missing callable `handle`",
+            )),
+        },
+        _ => Err(missing_export(
+            "wasi:http/incoming-handler export is not an interface instance",
+        )),
+    }
+}
+
+fn compile_and_validate(engine: &Engine, bytes: &[u8]) -> Result<Component, WasmError> {
+    if is_core_module(bytes) {
+        return Err(missing_export(
+            "core WebAssembly module is not a component; expected a component exporting wasi:http/incoming-handler@0.2.x",
+        ));
+    }
+    let component =
+        Component::new(engine, bytes).map_err(|err| WasmError::Compile(format!("{err:#}")))?;
+    validate_exports(&component, engine)?;
+    Ok(component)
+}
+
+pub(crate) fn check_component(path: &Path) -> Result<(), WasmError> {
+    let engine = shared_engine()?;
+    let bytes = std::fs::read(path)
+        .map_err(|err| WasmError::Io(format!("failed to read {}: {err}", path.display())))?;
+    compile_and_validate(&engine, &bytes)?;
+    Ok(())
+}
+
+fn build_pre(engine: &Engine, component: &Component) -> Result<ProxyPre<HostState>, WasmError> {
+    let mut linker: Linker<HostState> = Linker::new(engine);
+    wasi_p2::add_to_linker_async(&mut linker)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI imports: {err:#}")))?;
+    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP imports: {err:#}")))?;
+    let instance_pre = linker
+        .instantiate_pre(component)
+        .map_err(|err| WasmError::Load(format!("failed to pre-instantiate component: {err:#}")))?;
+    ProxyPre::new(instance_pre)
+        .map_err(|err| WasmError::MissingExport(format!("invalid wasi:http component: {err:#}")))
+}
+
+struct Loaded {
+    store: Store<HostState>,
+    proxy: Proxy,
+}
+
+async fn instantiate(
+    engine: &Engine,
+    pre: &ProxyPre<HostState>,
+    config: &WasmConfig,
+) -> Result<Loaded, String> {
+    let state = build_host_state(config);
+    let mut store = Store::new(engine, state);
+    store.limiter(|state| &mut state.limits);
+    let deadline = Instant::now() + config.runtime_timeout;
+    configure_store(&mut store, config, deadline).map_err(|err| format!("{err:#}"))?;
+    let proxy = pre
+        .instantiate_async(&mut store)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    Ok(Loaded { store, proxy })
+}
+
+async fn instantiate_with_timeout(
+    engine: &Engine,
+    pre: &ProxyPre<HostState>,
+    config: &WasmConfig,
+) -> Result<Loaded, String> {
+    match tokio::time::timeout(config.runtime_timeout, instantiate(engine, pre, config)).await {
+        Ok(result) => result,
+        Err(_) => Err("component instantiation timed out".into()),
+    }
+}
+
+struct RequestFailure {
+    message: String,
+    timeout: bool,
+}
+
+impl RequestFailure {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timeout: false,
+        }
+    }
+
+    fn timed_out() -> Self {
+        Self {
+            message: "wasm request timed out".into(),
+            timeout: true,
+        }
+    }
+}
+
+fn map_call_error(err: wasmtime::Error, deadline: Instant) -> RequestFailure {
+    if err.downcast_ref::<TimeoutError>().is_some() {
+        return RequestFailure::timed_out();
+    }
+    if Instant::now() >= deadline
+        && err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("epoch deadline")
+    {
+        return RequestFailure::timed_out();
+    }
+    RequestFailure::failed(format!("{err:#}"))
+}
+
+fn build_request(
+    req: RuntimeRequest,
+    max_body: usize,
+) -> Result<Request<http_body_util::Full<Bytes>>, RequestFailure> {
+    if req.body.len() > max_body {
+        return Err(RequestFailure::failed(format!(
+            "request body exceeds limit of {max_body} bytes"
+        )));
+    }
+    let mut builder = Request::builder().method(req.method).uri(req.uri);
+    let headers = builder.headers_mut().unwrap();
+    for (name, value) in req.headers.iter() {
+        headers.append(name, value.clone());
+    }
+    if !headers.contains_key(header::HOST)
+        && !req.host.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&req.host)
+    {
+        headers.insert(header::HOST, value);
+    }
+    builder
+        .body(http_body_util::Full::new(req.body))
+        .map_err(|err| RequestFailure::failed(format!("invalid request: {err}")))
+}
+
+async fn handle_request(
+    loaded: &mut Loaded,
+    req: RuntimeRequest,
+    config: &WasmConfig,
+) -> Result<RuntimeResponse, RequestFailure> {
+    let deadline = Instant::now() + config.runtime_timeout;
+    configure_store(&mut loaded.store, config, deadline)
+        .map_err(|err| RequestFailure::failed(format!("failed to configure store: {err:#}")))?;
+    let hyper_req = build_request(req, config.max_request_body)?;
+    let (tx, mut rx) = oneshot::channel();
+    let incoming = loaded
+        .store
+        .data_mut()
+        .http()
+        .new_incoming_request(Scheme::Http, hyper_req)
+        .map_err(|err| {
+            RequestFailure::failed(format!("failed to build incoming request: {err:#}"))
+        })?;
+    let out = loaded
+        .store
+        .data_mut()
+        .http()
+        .new_response_outparam(tx)
+        .map_err(|err| {
+            RequestFailure::failed(format!("failed to build response outparam: {err:#}"))
+        })?;
+
+    let handler = loaded.proxy.wasi_http_incoming_handler();
+    let call = handler.call_handle(&mut loaded.store, incoming, out);
+    tokio::pin!(call);
+
+    let mut response: Option<http::Response<HyperOutgoingBody>> = None;
+    let mut call_done = false;
+    let mut call_result: Option<wasmtime::Result<()>> = None;
+
+    while response.is_none() && !call_done {
+        tokio::select! {
+            result = &mut rx => {
+                match result {
+                    Ok(Ok(resp)) => response = Some(resp),
+                    Ok(Err(code)) => {
+                        return Err(RequestFailure::failed(format!(
+                            "guest set an HTTP error response: {code:?}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(RequestFailure::failed(
+                            "guest did not call response-outparam::set",
+                        ));
+                    }
+                }
+            }
+            result = &mut call, if !call_done => {
+                call_done = true;
+                call_result = Some(result);
+            }
+        }
+    }
+
+    if call_done {
+        let result = call_result.take().expect("call result recorded");
+        if let Err(err) = result {
+            return Err(map_call_error(err, deadline));
+        }
+        if response.is_none() {
+            match rx.try_recv() {
+                Ok(Ok(resp)) => response = Some(resp),
+                Ok(Err(code)) => {
+                    return Err(RequestFailure::failed(format!(
+                        "guest set an HTTP error response: {code:?}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RequestFailure::failed(
+                        "guest returned without setting a response",
+                    ));
+                }
+            }
+        }
+    }
+
+    let response = response.expect("response obtained");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut body = response.into_body();
+    let mut collected = BytesMut::new();
+    let mut body_done = false;
+
+    loop {
+        if call_done && body_done {
+            break;
+        }
+        tokio::select! {
+            result = &mut call, if !call_done => {
+                call_done = true;
+                if let Err(err) = result {
+                    return Err(map_call_error(err, deadline));
+                }
+            }
+            frame = body.frame(), if !body_done => {
+                match frame {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            if collected.len().saturating_add(data.len()) > config.max_response_body {
+                                return Err(RequestFailure::failed(format!(
+                                    "response body exceeds limit of {} bytes",
+                                    config.max_response_body
+                                )));
+                            }
+                            collected.extend_from_slice(&data);
+                        }
+                    }
+                    Some(Err(err)) => {
+                        return Err(RequestFailure::failed(format!(
+                            "failed to read response body: {err}"
+                        )));
+                    }
+                    None => body_done = true,
+                }
+            }
+        }
+    }
+
+    Ok(RuntimeResponse {
+        status: StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
+        headers,
+        body: collected.freeze(),
+    })
+}
+
+enum Command {
+    Request {
+        req: Box<RuntimeRequest>,
+        reply: oneshot::Sender<Result<RuntimeResponse, RuntimeError>>,
+    },
+    Shutdown,
+}
+
+struct Inner {
+    site_id: String,
+    shutdown: Arc<AtomicBool>,
+}
+
+struct WasmHandle {
+    inner: Arc<Inner>,
+    tx: mpsc::Sender<Command>,
+}
+
+pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmError> {
+    let site_id = config.site_id.clone();
+    let (tx, rx) = mpsc::channel::<Command>();
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_thread = shutdown.clone();
+    let thread_name = format!("tessera-wasm-{site_id}");
+
+    std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || run_worker(config, rx, init_tx, shutdown_thread))
+        .map_err(|err| WasmError::Runtime(format!("failed to spawn wasm worker: {err}")))?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => Ok(Arc::new(WasmHandle {
+            inner: Arc::new(Inner { site_id, shutdown }),
+            tx,
+        })),
+        Ok(Err(err)) => {
+            tracing::error!(
+                site = %site_id,
+                error = %err,
+                "failed to load wasm runtime"
+            );
+            Err(err)
+        }
+        Err(_) => Err(WasmError::Runtime(
+            "wasm worker exited during initialization".to_string(),
+        )),
+    }
+}
+
+fn run_worker(
+    config: WasmConfig,
+    rx: mpsc::Receiver<Command>,
+    init_tx: mpsc::SyncSender<Result<(), WasmError>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let engine = match shared_engine() {
+        Ok(engine) => engine,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let path = config.site_dir.join("index.wasm");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = init_tx.send(Err(WasmError::Io(format!(
+                "failed to read {}: {err}",
+                path.display()
+            ))));
+            return;
+        }
+    };
+    let component = match compile_and_validate(&engine, &bytes) {
+        Ok(component) => component,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let pre = match build_pre(&engine, &component) {
+        Ok(pre) => pre,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = init_tx.send(Err(WasmError::Runtime(format!(
+                "failed to create wasm worker runtime: {err}"
+            ))));
+            return;
+        }
+    };
+    let mut loaded = match rt.block_on(instantiate_with_timeout(&engine, &pre, &config)) {
+        Ok(loaded) => Some(loaded),
+        Err(err) => {
+            let _ = init_tx.send(Err(WasmError::Load(format!(
+                "failed to instantiate component: {err}"
+            ))));
+            return;
+        }
+    };
+    let _ = init_tx.send(Ok(()));
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let command = match rx.recv() {
+            Ok(command) => command,
+            Err(_) => break,
+        };
+        match command {
+            Command::Request { req, reply } => {
+                let result = process_request(&rt, &mut loaded, *req, &config, &engine, &pre);
+                let _ = reply.send(result);
+            }
+            Command::Shutdown => break,
+        }
+    }
+    drop(loaded);
+}
+
+fn process_request(
+    rt: &tokio::runtime::Runtime,
+    loaded: &mut Option<Loaded>,
+    req: RuntimeRequest,
+    config: &WasmConfig,
+    engine: &Engine,
+    pre: &ProxyPre<HostState>,
+) -> Result<RuntimeResponse, RuntimeError> {
+    if req.body.len() > config.max_request_body {
+        return Err(RuntimeError::Failed(format!(
+            "request body exceeds limit of {} bytes",
+            config.max_request_body
+        )));
+    }
+    if loaded.is_none() {
+        match rt.block_on(instantiate_with_timeout(engine, pre, config)) {
+            Ok(instance) => *loaded = Some(instance),
+            Err(err) => {
+                return Err(RuntimeError::Unavailable(format!(
+                    "failed to instantiate wasm component: {err}"
+                )));
+            }
+        }
+    }
+
+    let timeout = config.runtime_timeout;
+    let outcome = {
+        let instance = loaded.as_mut().expect("instance loaded");
+        rt.block_on(async {
+            match tokio::time::timeout(timeout, handle_request(instance, req, config)).await {
+                Ok(result) => result,
+                Err(_) => Err(RequestFailure::timed_out()),
+            }
+        })
+    };
+
+    match outcome {
+        Ok(resp) => Ok(resp),
+        Err(failure) => {
+            *loaded = None;
+            if failure.timeout {
+                Err(RuntimeError::Timeout)
+            } else {
+                Err(RuntimeError::Failed(failure.message))
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SiteRuntime for WasmHandle {
+    async fn handle(&self, req: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError> {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return Err(RuntimeError::Unavailable(format!(
+                "wasm runtime for site {} is shut down",
+                self.inner.site_id
+            )));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Command::Request {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| RuntimeError::Unavailable("wasm worker is not running".to_string()))?;
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => Err(RuntimeError::Unavailable(
+                "wasm worker stopped before replying".to_string(),
+            )),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        let _ = self.tx.send(Command::Shutdown);
+    }
+}

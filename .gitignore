@@ -5,3 +5,7 @@
 /.fontvenv/
 /.cache/
 *.log
+
+# wasm fixture guest build artifacts
+crates/tessera-wasm/tests/fixtures/guest/Cargo.lock
+crates/tessera-wasm/tests/fixtures/guest/target/

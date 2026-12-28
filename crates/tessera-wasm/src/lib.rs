@@ -1,0 +1,51 @@
+//! Wasmtime-based WebAssembly Component site runtime using WASI Preview 2.
+
+mod host;
+mod wasi;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tessera_runtime::SiteRuntime;
+
+/// Configuration for a WebAssembly site runtime.
+#[derive(Debug, Clone)]
+pub struct WasmConfig {
+    pub site_id: String,
+    pub site_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub wasm: tessera_config::WasmConfig,
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    pub runtime_timeout: Duration,
+    pub max_request_body: usize,
+    pub max_response_body: usize,
+}
+
+/// Errors returned while checking, loading or running a WebAssembly component.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WasmError {
+    #[error("wasm io error: {0}")]
+    Io(String),
+    #[error("wasm compile error: {0}")]
+    Compile(String),
+    #[error("wasm missing export: {0}")]
+    MissingExport(String),
+    #[error("wasm load error: {0}")]
+    Load(String),
+    #[error("wasm runtime error: {0}")]
+    Runtime(String),
+}
+
+/// Spawn a WebAssembly site runtime on its own worker thread.
+pub fn spawn_wasm_runtime(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmError> {
+    host::spawn(config)
+}
+
+/// Compile and validate a WebAssembly component without executing it.
+///
+/// The component must export `wasi:http/incoming-handler@0.2.x` with a callable
+/// `handle` function. Core WebAssembly modules are rejected.
+pub fn check_wasm_component(path: &std::path::Path) -> Result<(), WasmError> {
+    host::check_component(path)
+}
