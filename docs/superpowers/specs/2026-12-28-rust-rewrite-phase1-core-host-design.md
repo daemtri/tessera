@@ -35,7 +35,8 @@
 - `clap`：CLI
 - `tracing`：结构化日志
 - `notify`：文件系统变更监听
-- `reqwest` + rustls（Wasm 网络 capability 客户端；也在后续阶段复用于代理/ACME）
+- `reqwest` + rustls（Wasm HTTP capability 客户端；也在后续阶段复用于代理/ACME）
+- `tokio::net`（Wasm TCP/UDP socket capability）
 - `sha2`：`asset_version` 计算；`mime_guess`：静态文件类型
 - `thiserror` / `anyhow`：错误类型与 CLI 错误上下文
 
@@ -167,7 +168,7 @@ max_idle_conns = 5
 conn_max_lifetime = "30m"
 conn_max_idle_time = "5m"
 
-# 仅 Wasm 站点允许出现 [wasm]、[wasm.env]、[wasm.fs]、[wasm.net]；JS 站点出现即报错
+# 仅 Wasm 站点允许出现 [wasm]、[wasm.env]、[wasm.fs]；JS 站点出现即报错
 ```
 
 字段与校验规则：
@@ -311,7 +312,7 @@ conn_max_idle_time = "5m"
 - 调用流程：宿主读取请求体（≤1 MiB）→ 编码 `TSRQ` → 调用 `tessera_alloc(req_len)` 并在 guest 内存写入请求帧（检查越界/零指针）→ 调用 `tessera_handle(ptr,len)`；返回值非 0 或 trap 时返回 500 通用错误；返回 0 后调用 `tessera_response_ptr/len` 读取 `TSRS` 帧（≤16 MiB）并校验 magic/version/status/headers 后写回 HTTP 响应。
 - 响应头过滤 hop-by-hop 头并重算 `Content-Length`；非法头名/值、状态码不在 100–599 视为 guest 错误返回 500；不向客户端暴露 trap 细节。
 
-### 8.2 能力配置（默认全部拒绝）
+### 8.2 能力配置（文件系统/环境隔离，网络默认开放）
 
 ```toml
 [wasm]
@@ -328,42 +329,49 @@ mounts = [
   # data:<rel> 相对每站点数据目录 <data_dir>/sites/<id>/；目录自动创建；可写
   { guest = "/data", path = "data:cache", writable = true },
 ]
-
-[wasm.net]
-allow = ["https://api.example.com", "https://*.partner.com:8443"]  # 也支持 "*"（任意 http/https）
-max_response_bytes = 4194304      # 默认 4 MiB
 ```
 
 能力规则：
 
 - **文件系统**：通过 WASI preview1 preopen dir 暴露；只允许 `site:<相对路径>`（只读，`writable=true` 报配置错误）与 `data:<相对路径>`（映射到 `<data_dir>/sites/<id>/`，可读写）；禁止空 `guest`、重复 `guest`、`..`、绝对 host 路径与任意宿主机路径；挂载目录 canonicalize 后必须位于对应根内；符号链接/`..` 逃逸由 WASI/cap-std 拒绝。
-- **网络**：只通过宿主导入模块 `tessera` 的 HTTP capability，不暴露原始 TCP/UDP socket。`allow` 支持：
-  - `"*"`：允许任意 `http`/`https` origin（包括私有/回环/链路本地/云元数据 IP，显式等同于关闭目标白名单与私网拦截）；
-  - `"http://*"` / `"https://*"`：允许该 scheme 的任意 host；
-  - `"<scheme>://<host>[:<port>]"`：精确 origin；
-  - `"<scheme>://*.<domain>[:<port>]"`：匹配该域名的子域（不匹配裸域）。
-  非通配条目的域名在连接前/重定向时解析，默认拒绝私有、回环、链路本地与云元数据 IP（显式写出的 IP 字面量条目仅允许该 IP）；HTTP 重定向（最多 5 次）每一跳都重新做 allowlist 校验；强制 TLS 证书校验；禁止非 http(s) scheme、CR/LF 头注入与 hop-by-hop 头。
+- **网络**：默认完全开放，不设目标/地址/端口白名单，不拦截私有/回环/链路本地/云元数据 IP，不限制协议类别；支持出站/监听 TCP、UDP 与 DNS 解析。WASI 上下文启用网络（`inherit_network`/地址解析），并通过 `tessera` 宿主导入暴露 TCP/UDP socket 与 HTTP(S) 便捷能力（见 8.3、8.4）。仅保留资源上限（`runtime_timeout`、内存、请求/响应体上限）与 TLS 证书校验，避免错误配置导致进程失控。
 - **环境变量**：仅 `[wasm.env]` 字符串键值，禁止从宿主进程环境读取/透传。
 - **标准 I/O 与 WASI**：WASI preview1 提供 clock/random/stdout/stderr；stdin 为空；stdout/stderr 捕获到 `tracing`（单请求 ≤64 KiB，截断并标记）；不提供 args/environment（除显式 env）与预打开目录（除显式 mounts）。
 - **资源限制**：线性内存 ≤ `max_memory_bytes`；`runtime_timeout` 通过 Wasmtime epoch 中断（后台 10ms tick）与可选 fuel 共同限制每次调用（含实例化/start）；响应体 ≤16 MiB；超时返回 504 通用错误并销毁实例，trap 返回 500 通用错误并销毁实例。
 
 ### 8.3 出站 HTTP capability ABI
 
-宿主导入模块名为 `tessera`，提供函数：
+宿主导入模块名为 `tessera`，提供无目标限制（无白名单、无私网拦截）的 HTTP(S) 便捷能力：
 
 - `http_request(req_ptr: u32, req_len: u32) -> i32`
   - 读取 guest 内存中的 `THRQ` 请求帧：`magic="THRQ"`、`version=1`、`flags u8=0`、`reserved u16=0`、`method`、`url`（绝对 URL）、`headers`、`body`；
-  - 返回 0 表示成功（响应帧保存在宿主侧，可能是任意 HTTP 状态码），非 0：`1` 帧非法、`2` 策略拒绝、`3` 网络/TLS 错误、`4` 超时、`5` 响应过大；
-  - 请求/响应受 `runtime_timeout`、`[wasm.net] max_response_bytes`、1 MiB 请求体限制。
+  - 返回 0 表示成功（响应帧保存在宿主侧，可能是任意 HTTP 状态码），非 0：`1` 帧非法、`2` 网络/TLS 错误、`3` 超时、`4` 响应过大；
+  - 允许任意 `http`/`https` 目标（含本地/内网地址）；强制 TLS 证书校验；重定向最多 5 次；禁止非 http(s) scheme、CR/LF 头注入与 hop-by-hop 头；请求/响应受 `runtime_timeout`、1 MiB 请求体与 16 MiB 响应体上限约束。
 - `http_response_len() -> u32`：成功时返回响应帧字节数，失败返回 0。
 - `http_response_read(dst_ptr: u32, dst_len: u32) -> i32`：将响应帧复制到 guest 内存，返回复制字节数；越界返回负值。响应帧为 `THRS`：`magic="THRS"`、`version=1`、`status u16`、`reserved u8=0`、`headers`、`body`。
 - 每次 `http_request` 覆盖上一个响应槽；guest 需在下一次 `http_request` 前通过 `http_response_read` 读取；宿主不调用 guest 导出函数进行重入分配。
+
+### 8.4 TCP/UDP socket capability ABI
+
+宿主导入模块 `tessera` 提供阻塞式、无目标/地址/端口限制的 TCP/UDP/DNS 能力；fd 为宿主维护的每实例句柄表，实例销毁时全部关闭；每次操作受当前操作剩余 `runtime_timeout` 约束，超时返回负错误码。地址参数为 guest 内存中的 UTF-8 host（域名/IP/空串），端口为 `u32`：
+
+- `tcp_connect(host_ptr: u32, host_len: u32, port: u32) -> i32`：连接远端，返回 fd（≥0）或负错误码；
+- `tcp_listen(host_ptr: u32, host_len: u32, port: u32) -> i32`：绑定并监听（`0.0.0.0:0` 等由 host 解析），返回 fd；
+- `tcp_accept(fd: i32) -> i32`：接受连接并返回新 fd；
+- `tcp_send(fd: i32, ptr: u32, len: u32) -> i32`：发送字节，返回写入字节数或负错误码；
+- `tcp_recv(fd: i32, ptr: u32, len: u32) -> i32`：读取字节，`0` 表示 EOF，负值为错误；
+- `udp_bind(host_ptr: u32, host_len: u32, port: u32) -> i32`：绑定 UDP socket，返回 fd；
+- `udp_send_to(fd: i32, host_ptr: u32, host_len: u32, port: u32, ptr: u32, len: u32) -> i32`：发送 UDP 数据报，返回发送字节数或负错误码；
+- `udp_recv_from(fd: i32, ptr: u32, len: u32, addr_ptr: u32, addr_cap: u32, port_ptr: u32) -> i32`：接收数据报，写入来源地址（UTF-8 字符串）与端口指针，返回字节数或负错误码；
+- `socket_close(fd: i32) -> i32`：关闭 TCP/UDP fd。
+
+DNS 在 `tcp_connect`/`udp_send_to` 内部由宿主解析；不限制 IPv4/IPv6、回环、内网、链路本地或元数据地址；不限制端口与绑定地址；不暴露原始 IP 包/ICMP。负错误码至少区分非法参数/句柄、DNS/连接/IO 错误、超时；具体数值由测试固定并记录在实现文档。
 
 ## 9. 安全、日志与错误处理
 
 - 配置解析/校验错误、站点加载错误、请求错误均使用 `tracing` 结构化记录；只记录安全摘要（错误分类、站点、路由/路径、耗时），不记录密钥/DSN/请求体/响应体。
 - 文件路径统一使用规范化 + 根目录限制；静态、模板、JS require、Wasm mounts 均拒绝逃逸。
-- WASM 默认无能力；能力只在 `[wasm]` 显式配置时开放，且 `[wasm]` 出现在 JS 站点为校验错误。
+- WASM 默认不挂载文件系统、不继承环境变量；网络默认开放（无目标限制）；`[wasm]`/`[wasm.env]`/`[wasm.fs]` 出现在 JS 站点为校验错误。
 - 所有 JS/Wasm 入口超时和响应大小均有硬限制；超时/陷阱后不污染下一次请求或其他站点。
 - 配置校验错误在 `check` 中返回非零并输出明确字段路径；运行时单站点损坏不影响其他站点。
 
@@ -372,7 +380,7 @@ max_response_bytes = 4194304      # 默认 4 MiB
 - **配置/站点模型**：新扁平 `site.toml` 合法/非法用例（entry 互斥、id=目录名、domains/certificates/db/wasm 字段、重复 host/id/default、未知字段、旧格式拒绝、`site.toml` 600 权限不检查但文档要求）。
 - **宿主**：Host 路由、默认站点、未知 Host 重扫、healthz、重定向、错误 JSON/纯文本、静态路径穿越/符号链接/304/clean URL、模板渲染与自动转义、热重载成功替换/失败保留旧 runtime/删除站点清理。
 - **JS/Boa**：加载期注册限制、同步/异步/模板返回、状态码/headers、`require` 相对路径与越界拒绝、缓存/循环、定时任务与超时中断、单站点互斥、多站点隔离、JS 语法错误保留旧 runtime、请求/响应大小限制。
-- **Wasm/Wasmtime**：使用 WAT/测试模块覆盖 `TSRQ`/`TSRS` 200/404/header/body 回显、非法帧/越界/trap/超时/超大响应、`index.js`+`index.wasm` 互斥；WASI 读写挂载隔离（site 只读、data 可写、逃逸拒绝）、`[wasm.env]` 不继承宿主环境、`[wasm.net]` allowlist/`*`/私网拦截/HTTP capability 帧与错误码、内存/fuel/epoch 限制、实例 trap 后重建。
+- **Wasm/Wasmtime**：使用 WAT/测试模块覆盖 `TSRQ`/`TSRS` 200/404/header/body 回显、非法帧/越界/trap/超时/超大响应、`index.js`+`index.wasm` 互斥；WASI 读写挂载隔离（site 只读、data 可写、逃逸拒绝）、`[wasm.env]` 不继承宿主环境；本地 TCP/UDP echo 测试覆盖 socket capability（连接/监听、收发、DNS/回环/内网不受限、超时/非法句柄）；HTTP capability 帧与错误码；内存/fuel/epoch 限制、实例 trap 后重建。
 - **CLI/构建**：`tessera check` 校验成功/失败；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；Go 代码、模块、构建脚本依赖全部移除，仓库仅由 Cargo 构建。
 
 ## 11. 后续阶段路线图
