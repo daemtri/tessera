@@ -289,7 +289,7 @@ git commit -m "refactor(js): run site operations on async event loop"
 **Interfaces:**
 - Consumes: nothing from JS; pure async primitives.
 - Produces:
-  - `TlsSettings { insecure_skip_verify, server_name, ca_pem, client_cert_pem, client_key_pem }` with `compile(&self) -> Result<CompiledTls, String>`.
+  - `TlsSettings { insecure_skip_verify, server_name, ca_pem, client_cert_pem, client_key_pem }` with `compile(&self) -> Result<CompiledTls, String>`; `CompiledTls` is a cloneable internal struct holding the compiled rustls `ClientConfig` and optional fixed `ServerName`, with redacted `Debug`.
   - `ResponseType::{Text, Base64}`; `HttpRequestSpec { url, method, headers, body, timeout, follow_redirects, max_redirects, max_response_bytes, decompress, response_type, tls: Option<CompiledTls> }`; `HttpResponseData { status, ok, url, headers: Vec<(String,String)>, body, bytes }`.
   - `HttpErrorCode::{Timeout, Cancelled, Network, Tls, Redirect, TooLarge, Protocol, Busy}` with `as_str() -> &'static str`; `HttpTaskError { code, message: &'static str }`.
   - `async fn execute(spec: HttpRequestSpec, cancel: tokio_util::sync::CancellationToken) -> Result<HttpResponseData, HttpTaskError>`.
@@ -377,7 +377,7 @@ git commit -m "feat(js): expose async http builtin and event bridge"
 - Consumes: `tessera_host::build_host`, existing host test helpers pattern (`write_site`, `host_config`, `send`), JS `http` builtin.
 
 - [ ] **Step 1: Write failing test** in `host_js_builtins.rs`:
-  - `js_http_reload_switches_new_requests_and_drains_inflight`: local axum upstream `/slow` sleeps 150ms returns `slow`, `/fast` returns `fast`; site `var http=require("http"); app.get("/api/up", async function(ctx){ var r=await http.get(settingsUrl+ctx.query.p); return ctx.text(r.status, "v1:"+r.body); });`. Assert `/api/up?p=/fast` -> `v1:fast`; start slow in-flight request; rewrite `index.js` with `v2:` prefix and `wait_for_body` `/api/up?p=/fast` -> `v2:fast`; old in-flight finishes `v1:slow` on old runtime; rewrite invalid JS and verify old runtime keeps serving `v2:fast`; start another slow request and call `host.shutdown()`, assert it finishes quickly with 503 (not waiting full upstream delay).
+  - `js_http_reload_switches_new_requests_and_drains_inflight`: local axum upstream `/slow` sleeps 150ms returns `slow`, `/fast` returns `fast`; site.toml sets `[settings] upstream = "<upstream-url>"`; `index.js` uses `var http=require("http"); app.get("/api/up", async function(ctx){ var r=await http.get(app.settings.upstream+ctx.query.p); return ctx.text(r.status, "v1:"+r.body); });`. Assert `/api/up?p=/fast` -> `v1:fast`; start slow in-flight request; rewrite `index.js` with `v2:` prefix and `wait_for_body` `/api/up?p=/fast` -> `v2:fast`; old in-flight finishes `v1:slow` on old runtime; rewrite invalid JS and verify old runtime keeps serving `v2:fast`; start another slow request and call `host.shutdown()`, assert it finishes quickly with 503 (not waiting full upstream delay).
 - [ ] **Step 2: Run failing test**
 
 Run: `cargo test -p tessera-host --test host_js_builtins`
