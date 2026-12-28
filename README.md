@@ -159,12 +159,13 @@ extra_domains = ["*.example.com"]   # 可选；追加到 SAN，非空且必须�
 type = "aliyun"                     # aliyun 或 dnspod
 access_key_id = "<aliyun-ak-id>"             # 占位符，勿提交真实凭据
 access_key_secret = "<aliyun-ak-secret>"     # 占位符
+# endpoint = "https://alidns.aliyuncs.com"    # 可选；覆盖默认 API 地址
+# ttl = 600                                   # 可选；60–86400，默认 600
 # DNSPod 写法：
 # type = "dnspod"
 # secret_id = "<dnspod-secret-id>"
 # secret_key = "<dnspod-secret-key>"
-# endpoint = "https://alidns.aliyuncs.com"    # 可选；覆盖默认 API 地址
-# ttl = 600                                   # 可选；60–86400，默认 600
+# endpoint = "https://dnspod.tencentcloudapi.com"  # 可选；覆盖默认 API 地址
 
 [certificates.website.deploy]
 driver = "aliyun-alb"               # aliyun-alb 或 local
@@ -180,7 +181,7 @@ access_key_secret = "<aliyun-ak-secret>"     # 占位符
 ```
 
 - 证书名需匹配 `^[a-z][a-z0-9_-]{0,31}$`；每个证书至少绑定一个 `[[domains]]` 域名，SAN 为绑定域名（声明顺序）加 `extra_domains` 去重，且所有域名必须在 `zone` 内。
-- `[certificates.<name>.dns].type`：`aliyun` 使用 `access_key_id`/`access_key_secret`，`dnspod` 使用 `secret_id`/`secret_key`，混用字段会报错；`endpoint` 可为可选 HTTP(S) API 地址，`ttl` 范围 60–86400（默认 600）。凭据缺失仅在需要为该目标签发时报错，不影响其余目标。
+- `[certificates.<name>.dns].type`：`aliyun` 使用 `access_key_id`/`access_key_secret`，`dnspod` 使用 `secret_id`/`secret_key`，混用字段会报错；`endpoint` 为可选的 HTTP(S) API 地址，`ttl` 范围 60–86400（默认 600）。凭据缺失仅在需要为该目标签发时报错，不影响其余目标。
 - `[certificates.<name>.deploy]`：`aliyun-alb` 需要 `listener_id` 与内联 `access_key_id`/`access_key_secret`，可选 `region`、`default`（默认 `false`）；`local` 仅允许 `driver = "local"`，出现其他字段会报错。
 - 同一 ALB `listener_id` 在所有站点中必须恰好有一个 `default = true`（`local` 不参与），由 `tessera check` 全局校验。
 
@@ -222,7 +223,7 @@ cargo run -p tessera -- --version
 
 `tessera serve` 会读取所有站点的 `[certificates.<name>]` 目标并在后台自动维护证书；目标为空时不启动该任务。
 
-- **巡检与续期**：启动后立即巡检一次，之后每 12 小时巡检一次；证书在到期前 30 天内、或配置/状态变化、部署校验失败时自动重新签发。配置变更后需重启生效。
+- **巡检与续期**：启动后立即巡检一次，之后每 12 小时巡检一次；证书在到期前 30 天内，或域名列表、部署驱动、ALB region、已记录状态变化，或部署校验失败时自动重新签发（仅修改 `zone`、`ttl`、`endpoint` 不会触发重签）。配置变更后需重启生效。
 - **ACME DNS-01**：使用 `[acme].email`（可选）与 `[acme].directory`（为空即 Let's Encrypt 生产目录）创建或复用账户；为每个域名添加 `_acme-challenge` TXT 记录后，向 zone 的权威 NS 逐个查询并取交集等待生效。无论签发成功、失败、超时还是进程关闭，本次添加的 TXT 记录都会在独立超时内清理（清理失败时记录 WARN 并继续）。
 - **账户密钥**：`<data_dir>/acme-account.key` 为 PKCS#8 PEM（ECDSA P-256，权限 `0600`）；已有密钥直接复用并与旧 Go 版格式兼容，存在时永不覆盖，解析失败只报错并跳过签发。
 - **状态文件**：`<data_dir>/ssl-state.json`（v2），按 `<site>/<cert>` 记录域名、证书标识、到期/签发时间及部署信息；兼容旧版缺失字段，文件损坏或版本不符时按空状态重试。

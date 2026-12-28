@@ -59,7 +59,7 @@ pub struct CertificateConfig {
     pub deploy: DeployConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DnsConfig {
     pub provider: String,
     pub access_key_id: String,
@@ -70,7 +70,21 @@ pub struct DnsConfig {
     pub ttl: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for DnsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsConfig")
+            .field("provider", &self.provider)
+            .field("access_key_id", &"<redacted>")
+            .field("access_key_secret", &"<redacted>")
+            .field("secret_id", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .field("ttl", &self.ttl)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum DeployConfig {
     AliyunAlb {
         listener_id: String,
@@ -80,6 +94,27 @@ pub enum DeployConfig {
         access_key_secret: String,
     },
     Local,
+}
+
+impl std::fmt::Debug for DeployConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AliyunAlb {
+                listener_id,
+                region,
+                default,
+                ..
+            } => f
+                .debug_struct("AliyunAlb")
+                .field("listener_id", listener_id)
+                .field("region", region)
+                .field("default", default)
+                .field("access_key_id", &"<redacted>")
+                .field("access_key_secret", &"<redacted>")
+                .finish(),
+            Self::Local => f.write_str("Local"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

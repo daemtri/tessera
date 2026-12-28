@@ -559,6 +559,83 @@ driver = "local"
 }
 
 #[test]
+fn site_certificate_debug_redacts_credentials() {
+    let src = r#"
+id = "demo"
+base_url = "https://demo.example.com"
+[[domains]]
+host = "demo.example.com"
+certificate = "web"
+[[domains]]
+host = "edge.example.com"
+certificate = "edge"
+
+[certificates.web]
+zone = "example.com"
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "AKID_TEST_SECRET"
+access_key_secret = "AKSECRET_TEST_SECRET"
+endpoint = "https://alidns.example.com/api"
+ttl = 120
+[certificates.web.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-test-1"
+region = "cn-beijing"
+default = true
+access_key_id = "ALB_AKID_TEST_SECRET"
+access_key_secret = "ALB_AKSECRET_TEST_SECRET"
+
+[certificates.edge]
+zone = "edge.example.com"
+[certificates.edge.dns]
+type = "dnspod"
+secret_id = "DNSPOD_SECRET_ID_TEST"
+secret_key = "DNS_SECRET_KEY_TEST"
+[certificates.edge.deploy]
+driver = "local"
+"#;
+    let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
+    let web = &cfg.certificates["web"];
+    let edge = &cfg.certificates["edge"];
+
+    let debug_outputs = [
+        format!("{:?}", web.dns),
+        format!("{:?}", web.deploy),
+        format!("{:?}", edge.dns),
+        format!("{:?}", edge.deploy),
+        format!("{:?}", web),
+        format!("{:?}", cfg),
+    ];
+    for output in &debug_outputs {
+        for secret in [
+            "AKID_TEST_SECRET",
+            "AKSECRET_TEST_SECRET",
+            "ALB_AKID_TEST_SECRET",
+            "ALB_AKSECRET_TEST_SECRET",
+            "DNSPOD_SECRET_ID_TEST",
+            "DNS_SECRET_KEY_TEST",
+        ] {
+            assert!(!output.contains(secret), "leaked {secret} in {output}");
+        }
+        if output != "Local" {
+            assert!(output.contains("<redacted>"), "missing marker in {output}");
+        }
+    }
+
+    let web_debug = format!("{:?}", web);
+    assert!(web_debug.contains("aliyun"), "{web_debug}");
+    assert!(
+        web_debug.contains("https://alidns.example.com/api"),
+        "{web_debug}"
+    );
+    assert!(web_debug.contains("lsn-test-1"), "{web_debug}");
+    assert!(web_debug.contains("cn-beijing"), "{web_debug}");
+    assert!(format!("{:?}", edge.dns).contains("dnspod"));
+    assert_eq!(format!("{:?}", edge.deploy), "Local");
+}
+
+#[test]
 fn site_certificate_validation_errors() {
     let header = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
     let valid_dns = "type = \"aliyun\"\naccess_key_id = \"id\"\naccess_key_secret = \"secret\"\n";
