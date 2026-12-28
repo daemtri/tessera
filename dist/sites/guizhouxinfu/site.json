@@ -27,7 +27,13 @@
         "www.guizhouxinfu.com",
         "*.guizhouxinfu.com"
       ],
-      "dns_provider": "aliyun",
+      "dns": {
+        "type": "aliyun",
+        "access_key_id_env": "ALIBABA_CLOUD_ACCESS_KEY_ID",
+        "access_key_secret_env": "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        "endpoint": "https://alidns.aliyuncs.com",
+        "ttl": 600
+      },
       "deploy": {
         "driver": "aliyun-alb",
         "listener_id": "lsn-5rt44j9d9ib4xkqjse",
