@@ -1,6 +1,7 @@
 mod common;
 use common::*;
 use http::{Method, StatusCode};
+use std::time::{Duration, Instant};
 use tessera_js::spawn_js_runtime;
 
 #[tokio::test]
@@ -356,6 +357,102 @@ async fn scalar_returns_settings_freeze_and_header_validation() {
     assert_eq!(body["text"], "hello");
     assert_eq!(body["h"], "a, b");
     runtime.shutdown();
+}
+
+#[tokio::test]
+async fn thenables_rejections_and_microtask_timeouts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r#"
+      app.get("/then-getter", function () {
+        return { get then() { throw new Error("getter boom"); } };
+      });
+      app.get("/then-throws", function () {
+        return { then: function () { throw new Error("then boom"); } };
+      });
+      app.get("/then-resolve", function () {
+        return { then: function (resolve) { resolve({ ok: true, via: "thenable" }); } };
+      });
+      app.get("/reject", function () {
+        return Promise.reject(new Error("rejected boom"));
+      });
+      app.get("/async-throw", async function () {
+        throw new Error("async boom");
+      });
+      app.get("/microtasks", function () {
+        return Promise.resolve().then(function f() {
+          Promise.resolve().then(f);
+        });
+      });
+      app.get("/self-thenable", function () {
+        var t = {};
+        t.then = function (resolve) { resolve(t); };
+        return Promise.resolve(t);
+      });
+      app.get("/ok", function () { return { ok: true }; });
+      app.get("/async-ok", async function () { return { v: await Promise.resolve(1) }; });
+    "#,
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 100)).unwrap();
+
+    for path in ["/then-getter", "/then-throws", "/reject", "/async-throw"] {
+        let resp = runtime.handle(get(runtime.as_ref(), path)).await.unwrap();
+        assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert_eq!(&resp.body[..], "接口处理失败".as_bytes());
+        let resp = runtime.handle(get(runtime.as_ref(), "/ok")).await.unwrap();
+        assert_eq!(resp.status, StatusCode::OK, "next request after {path}");
+    }
+
+    let resp = runtime
+        .handle(get(runtime.as_ref(), "/then-resolve"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["via"], "thenable");
+
+    for path in ["/microtasks", "/self-thenable"] {
+        let started = Instant::now();
+        let err = runtime
+            .handle(get(runtime.as_ref(), path))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, tessera_runtime::RuntimeError::Timeout),
+            "{path}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{path} took too long"
+        );
+        let resp = runtime
+            .handle(get(runtime.as_ref(), "/async-ok"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK, "next request after {path}");
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["v"], 1);
+    }
+    runtime.shutdown();
+
+    let load_cases = [
+        "Promise.resolve().then(function f() { Promise.resolve().then(f); });",
+        "var t = {}; t.then = function (resolve) { resolve(t); }; Promise.resolve(t);",
+    ];
+    for src in load_cases {
+        let load_dir = tempfile::tempdir().unwrap();
+        std::fs::write(load_dir.path().join("index.js"), src).unwrap();
+        let started = Instant::now();
+        let result = spawn_js_runtime(cfg(load_dir.path(), 100));
+        assert!(
+            matches!(result, Err(tessera_js::JsError::Runtime(_))),
+            "expected load timeout for: {src}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }
 
 #[tokio::test]

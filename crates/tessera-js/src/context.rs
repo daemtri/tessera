@@ -2,10 +2,15 @@
 
 use boa_engine::{
     Context, EngineError, JsError, JsNativeError, JsNativeErrorKind, JsResult, JsValue, Script,
-    Source, js_string,
+    Source, context::ContextBuilder, job::SimpleJobExecutor, js_string,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse};
 
@@ -475,14 +480,99 @@ delete globalThis.__tessera_native_resolve_module;
 
 pub(crate) struct JsEngine {
     context: Context,
+    executor: Rc<SimpleJobExecutor>,
     config: JsConfig,
+}
+
+enum JobRunOutcome {
+    Completed,
+    TimedOut,
+}
+
+struct DeadlineGuard {
+    timed_out: Arc<AtomicBool>,
+    reset_stop: Option<Box<dyn Fn()>>,
+    cancel: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DeadlineGuard {
+    fn new<F>(set_stop: F, deadline: Instant) -> Self
+    where
+        F: Fn(bool) + Clone + Send + 'static,
+    {
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out.store(true, Ordering::SeqCst);
+            set_stop(true);
+            let reset = set_stop.clone();
+            return Self {
+                timed_out,
+                reset_stop: Some(Box::new(move || reset(false))),
+                cancel: None,
+                handle: None,
+            };
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+        let timed_out_thread = timed_out.clone();
+        let set_stop_thread = set_stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("tessera-js-deadline".to_string())
+            .spawn(move || {
+                if let Err(RecvTimeoutError::Timeout) = cancel_rx.recv_timeout(remaining) {
+                    timed_out_thread.store(true, Ordering::SeqCst);
+                    set_stop_thread(true);
+                }
+            })
+            .ok();
+        Self {
+            timed_out,
+            reset_stop: Some(Box::new(move || set_stop(false))),
+            cancel: Some(cancel_tx),
+            handle,
+        }
+    }
+
+    fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::SeqCst)
+    }
+
+    fn finish(&mut self) -> bool {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(reset) = self.reset_stop.take() {
+            reset();
+        }
+        self.timed_out.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
 }
 
 impl JsEngine {
     pub(crate) fn load(config: JsConfig) -> Result<Self, LoadError> {
         let (root, entry_path, source) = module::load_entry(&config.site_dir)?;
+        let executor = Rc::new(SimpleJobExecutor::new());
+        let context = ContextBuilder::new()
+            .job_executor(executor.clone())
+            .build()
+            .map_err(|err| {
+                LoadError::Load(format!("failed to create js context: {}", error_text(&err)))
+            })?;
         let mut engine = Self {
-            context: Context::default(),
+            context,
+            executor,
             config,
         };
         engine.configure_limits();
@@ -538,6 +628,7 @@ impl JsEngine {
     }
 
     fn run_entry(&mut self, source: &str, entry_path: &Path, root: &Path) -> Result<(), LoadError> {
+        let deadline = Instant::now() + self.config.runtime_timeout;
         let dir_literal = module::path_to_string(root)
             .map_err(LoadError::Load)
             .map(|dir| js_string_literal(&dir))?;
@@ -550,9 +641,53 @@ impl JsEngine {
         self.eval_raw(&script)
             .map(|_| ())
             .map_err(|err| self.classify_load_error(&err))?;
-        self.context
-            .run_jobs()
-            .map_err(|err| self.classify_load_error(&err))
+        match self.run_jobs_until(deadline) {
+            Ok(JobRunOutcome::Completed) => Ok(()),
+            Ok(JobRunOutcome::TimedOut) => {
+                tracing::error!(site = %self.config.site_id, "js load timed out");
+                Err(LoadError::Runtime("load timed out".to_string()))
+            }
+            Err(err) => Err(self.classify_load_error(&err)),
+        }
+    }
+
+    fn run_jobs_until(&mut self, deadline: Instant) -> JsResult<JobRunOutcome> {
+        if Instant::now() >= deadline {
+            return Ok(JobRunOutcome::TimedOut);
+        }
+        let stop = self.executor.get_cancellation_token();
+        let mut guard = DeadlineGuard::new(
+            move |value: bool| stop.store(value, Ordering::SeqCst),
+            deadline,
+        );
+        let result = self.context.run_jobs();
+        let timed_out = guard.finish();
+        match result {
+            Ok(()) => {
+                if timed_out || Instant::now() >= deadline {
+                    Ok(JobRunOutcome::TimedOut)
+                } else {
+                    Ok(JobRunOutcome::Completed)
+                }
+            }
+            Err(err) => {
+                if timed_out {
+                    Ok(JobRunOutcome::TimedOut)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn timeout_failure(&self, route: &str) -> RuntimeError {
+        tracing::error!(
+            site = %self.config.site_id,
+            route = %route,
+            error = "timeout",
+            "js request timed out"
+        );
+        RuntimeError::Timeout
     }
 
     fn classify_load_error(&mut self, err: &JsError) -> LoadError {
@@ -656,8 +791,23 @@ impl JsEngine {
         is_api: bool,
         route: &str,
     ) -> Result<RuntimeResponse, RuntimeError> {
+        if Instant::now() >= deadline {
+            return Err(self.timeout_failure(route));
+        }
+        let stop = self.executor.get_cancellation_token();
+        let guard = DeadlineGuard::new(
+            move |value: bool| stop.store(value, Ordering::SeqCst),
+            deadline,
+        );
         loop {
-            if let Err(err) = self.context.run_jobs() {
+            if guard.timed_out() || Instant::now() >= deadline {
+                return Err(self.timeout_failure(route));
+            }
+            let run_result = self.context.run_jobs();
+            if guard.timed_out() || Instant::now() >= deadline {
+                return Err(self.timeout_failure(route));
+            }
+            if let Err(err) = run_result {
                 return self.handle_eval_error(err, is_api, route);
             }
             match self.read_outcome() {
@@ -666,14 +816,8 @@ impl JsEngine {
                 Err(err) => return self.handle_eval_error(err, is_api, route),
             }
             let now = Instant::now();
-            if now >= deadline {
-                tracing::error!(
-                    site = %self.config.site_id,
-                    route = %route,
-                    error = "timeout",
-                    "js request timed out"
-                );
-                return Err(RuntimeError::Timeout);
+            if guard.timed_out() || now >= deadline {
+                return Err(self.timeout_failure(route));
             }
             let remaining = deadline.saturating_duration_since(now);
             std::thread::sleep(remaining.min(Duration::from_millis(1)));
@@ -772,13 +916,7 @@ impl JsEngine {
         route: &str,
     ) -> Result<RuntimeResponse, RuntimeError> {
         if is_runtime_limit_error(&err) {
-            tracing::error!(
-                site = %self.config.site_id,
-                route = %route,
-                error = "timeout",
-                "js request timed out"
-            );
-            return Err(RuntimeError::Timeout);
+            return Err(self.timeout_failure(route));
         }
         let summary = truncate_chars(&err.to_string(), 512);
         tracing::error!(
