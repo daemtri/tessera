@@ -776,6 +776,73 @@ fn normalize_host_variants() {
     assert_eq!(tessera_host::normalize_host("a..b"), "");
 }
 
+#[derive(Clone)]
+struct SharedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn malformed_site_toml_does_not_log_secret_values() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let dsn_dir = sites.join("dsnleak");
+    std::fs::create_dir_all(&dsn_dir).unwrap();
+    std::fs::write(
+        dsn_dir.join("index.js"),
+        "app.get(\"/\", function(){ return 1; });",
+    )
+    .unwrap();
+    std::fs::write(
+        dsn_dir.join("site.toml"),
+        "id = \"dsnleak\"\nbase_url = \"https://dsnleak.example.com\"\n[[domains]]\nhost = \"dsnleak.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
+    )
+    .unwrap();
+    let key_dir = sites.join("keyleak");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    std::fs::write(
+        key_dir.join("index.js"),
+        "app.get(\"/\", function(){ return 1; });",
+    )
+    .unwrap();
+    std::fs::write(
+        key_dir.join("site.toml"),
+        "id = \"keyleak\"\nbase_url = \"https://keyleak.example.com\"\n[[domains]]\nhost = \"keyleak.example.com\"\naccess_key_secret = \"S3CR3T-KEY\n",
+    )
+    .unwrap();
+
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer_buffer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || SharedWriter(writer_buffer.clone()))
+        .finish();
+    let host = tracing::subscriber::with_default(subscriber, || {
+        tessera_host::build_host(host_config(root.path(), sites, None))
+    })
+    .unwrap();
+    host.shutdown();
+
+    let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("skipping site with invalid config"),
+        "expected ERROR log for invalid site config, got: {logs}"
+    );
+    assert!(!logs.contains("S3CR3T"), "secret leaked into logs: {logs}");
+    assert!(
+        !logs.contains("postgres://user"),
+        "DSN leaked into logs: {logs}"
+    );
+}
+
 #[tokio::test]
 async fn build_host_reports_missing_sites_root_and_serve_bind_error() {
     let root = tempfile::tempdir().unwrap();

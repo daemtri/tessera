@@ -33,4 +33,14 @@ impl ConfigError {
             source,
         }
     }
+
+    /// Return a log-safe summary that omits offending source lines, raw
+    /// values and other content that may contain secrets or DSNs.
+    pub fn sanitized(&self) -> String {
+        match self {
+            Self::Invalid { path, .. } => path.clone(),
+            Self::Toml(source) => source.message().to_string(),
+            Self::Io { path, .. } => path.clone(),
+        }
+    }
 }

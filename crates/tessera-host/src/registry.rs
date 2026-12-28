@@ -89,7 +89,7 @@ impl SiteRegistry {
                 Err(err) => {
                     tracing::error!(
                         site_dir = %dir_name,
-                        error = %truncate_chars(&err.to_string(), 300),
+                        error = %truncate_chars(&err.sanitized(), 300),
                         "skipping site with invalid config"
                     );
                     continue;
