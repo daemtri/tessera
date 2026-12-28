@@ -47,9 +47,9 @@ func main() {
 		configPath = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
 
 		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "Let's Encrypt 账户联系邮箱（可选，无 config.toml 时生效）")
-		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "旧版兼容：需要更新默认证书的 ALB HTTPS 监听 ID")
-		sslRegion        = flag.String("ssl-region", envOr("XF_SSL_REGION", "cn-hangzhou"), "旧版兼容：阿里云地域")
-		sslACMEDirectory = flag.String("ssl-acme-directory", envOr("XF_SSL_ACME_DIRECTORY", ""), "旧版兼容：ACME 目录地址（默认 Let's Encrypt 生产环境）")
+		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "ALB HTTPS 监听 ID（无 config.toml 时生效）")
+		sslRegion        = flag.String("ssl-region", envOr("XF_SSL_REGION", "cn-hangzhou"), "阿里云地域（无 config.toml 时生效）")
+		sslACMEDirectory = flag.String("ssl-acme-directory", envOr("XF_SSL_ACME_DIRECTORY", ""), "ACME 目录地址（默认 Let's Encrypt 生产环境，无 config.toml 时生效）")
 	)
 	flag.Parse()
 
@@ -88,11 +88,21 @@ func main() {
 		os.Exit(1)
 	}
 
+	sitesRoot, sitesErr := resolveSitesRoot(*configPath, exePath, *sitesDir)
+	if sitesErr != nil {
+		logger.Error("解析站点根目录配置失败，使用默认站点根目录", "err", sitesErr)
+		if exeErr == nil && strings.TrimSpace(exePath) != "" {
+			sitesRoot = filepath.Join(filepath.Dir(exePath), "sites")
+		} else {
+			sitesRoot = "sites"
+		}
+	}
+
 	var sslMgr *sslManager
 	sslCfg, sslErr := resolveSSLConfig(SSLStartupOptions{
 		ExplicitConfigPath: *configPath,
 		ExecutablePath:     exePath,
-		SitesRoot:          *sitesDir,
+		SitesRoot:          sitesRoot,
 		Email:              *sslEmail,
 		ListenerID:         *albListenerID,
 		Region:             *sslRegion,
@@ -123,15 +133,6 @@ func main() {
 		}
 	}
 
-	sitesRoot, sitesErr := resolveSitesRoot(*configPath, exePath, *sitesDir)
-	if sitesErr != nil {
-		logger.Error("解析站点根目录配置失败，使用默认站点根目录", "err", sitesErr)
-		if exeErr == nil && strings.TrimSpace(exePath) != "" {
-			sitesRoot = filepath.Join(filepath.Dir(exePath), "sites")
-		} else {
-			sitesRoot = "sites"
-		}
-	}
 	siteServer := NewSiteServer(ServerConfig{
 		BaseURL:    normalizedBaseURL,
 		TrustProxy: *trustProxy,
