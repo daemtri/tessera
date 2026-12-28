@@ -222,7 +222,7 @@ func (m *sslManager) ensure(ctx context.Context) error {
 		if err := m.ensureTarget(ctx, target, state); err != nil {
 			m.log.Error("SSL 证书处理失败",
 				"certificate", target.ID(),
-				"dns_provider", target.DNSProvider,
+				"dns_provider", target.DNS.Type,
 				"deploy_driver", target.Deploy.Driver,
 				"err", err,
 			)
@@ -262,9 +262,9 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 		return nil
 	}
 
-	dns, err := m.dnsResolver(target.DNSProvider)
+	dns, err := m.dnsResolver(target)
 	if err != nil {
-		return fmt.Errorf("获取 DNS provider %q: %w", target.DNSProvider, err)
+		return fmt.Errorf("获取 DNS provider %q: %w", target.DNS.Type, err)
 	}
 	issued, err := m.issuer.Issue(ctx, dns, target.DNSZone, target.Domains)
 	if err != nil {
@@ -296,7 +296,7 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 	}
 	m.log.Info("SSL 证书已更新",
 		"certificate", id,
-		"dns_provider", target.DNSProvider,
+		"dns_provider", target.DNS.Type,
 		"deploy_driver", target.Deploy.Driver,
 		"domains", strings.Join(target.Domains, ","),
 		"cert_identifier", certIdentifier,

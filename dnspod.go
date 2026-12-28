@@ -42,13 +42,18 @@ func newDNSPodClient(secretID, secretKey string) *dnspodClient {
 
 type dnspodProvider struct {
 	client *dnspodClient
+	ttl    int64
 }
 
 func newDNSPodProvider(secretID, secretKey string) *dnspodProvider {
-	return &dnspodProvider{client: newDNSPodClient(secretID, secretKey)}
+	return &dnspodProvider{client: newDNSPodClient(secretID, secretKey), ttl: 600}
 }
 
-func (p *dnspodProvider) AddTXTRecord(ctx context.Context, zone, rr, value string, ttl int64) (string, error) {
+func (p *dnspodProvider) AddTXTRecord(ctx context.Context, zone, rr, value string) (string, error) {
+	ttl := p.ttl
+	if ttl == 0 {
+		ttl = 600
+	}
 	return p.client.createRecord(ctx, zone, rr, value, ttl)
 }
 

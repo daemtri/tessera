@@ -23,23 +23,23 @@ const testZone = "guizhouxinfu.com"
 
 func defaultTarget() SSLCertTarget {
 	return SSLCertTarget{
-		SiteID:      "guizhouxinfu",
-		Name:        "website",
-		Domains:     []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
-		DNSZone:     testZone,
-		DNSProvider: "aliyun",
-		Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou", Default: true},
+		SiteID:  "guizhouxinfu",
+		Name:    "website",
+		Domains: []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
+		DNSZone: testZone,
+		DNS:     SSLCertDNS{Type: "aliyun"},
+		Deploy:  SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou", Default: true},
 	}
 }
 
 func apiTarget() SSLCertTarget {
 	return SSLCertTarget{
-		SiteID:      "guizhouxinfu",
-		Name:        "api",
-		Domains:     []string{"api.guizhouxinfu.com"},
-		DNSZone:     testZone,
-		DNSProvider: "aliyun",
-		Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou"},
+		SiteID:  "guizhouxinfu",
+		Name:    "api",
+		Domains: []string{"api.guizhouxinfu.com"},
+		DNSZone: testZone,
+		DNS:     SSLCertDNS{Type: "aliyun"},
+		Deploy:  SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou"},
 	}
 }
 
@@ -263,7 +263,7 @@ func newTestManagerWithDeployer(t *testing.T, issuer certificateIssuer, certs ss
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	deployer := newAliyunALBDeployer(certs, alb, log)
 	m := newSSLManager(cfg, log, issuer,
-		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (dnsProvider, error) { return &fakeDNS{}, nil },
 		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
 	m.now = func() time.Time { return testNow }
 	deployer.now = m.now
@@ -486,7 +486,7 @@ func TestEnsureFirstIssueWithLocalDeployer(t *testing.T) {
 	deployer := newLocalDeployer(dataDir)
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{target}}
 	m := newSSLManager(cfg, log, issuer,
-		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (dnsProvider, error) { return &fakeDNS{}, nil },
 		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
 	m.now = func() time.Time { return testNow }
 
@@ -1063,7 +1063,7 @@ func TestManagerMultipleALBListenersIndependent(t *testing.T) {
 	targetTwo.Deploy.ListenerID = "lsn-two"
 	cfg := SSLConfig{DataDir: t.TempDir(), Certificates: []SSLCertTarget{targetOne, targetTwo}}
 	m := newSSLManager(cfg, log, issuer,
-		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (dnsProvider, error) { return &fakeDNS{}, nil },
 		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
 	m.now = func() time.Time { return testNow }
 
@@ -1099,8 +1099,8 @@ func TestManagerSelectsProviderAndDeployerPerTarget(t *testing.T) {
 	targetLocal := localTestTarget()
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetALB, targetLocal}}
 	m := newSSLManager(cfg, log, issuer,
-		func(name string) (dnsProvider, error) {
-			if name == "aliyun" {
+		func(target SSLCertTarget) (dnsProvider, error) {
+			if target.DNS.Type == "aliyun" {
 				return aliDNSP, nil
 			}
 			return dnspodDNS, nil
@@ -1172,7 +1172,7 @@ func TestManagerLocalMissingFilesReissues(t *testing.T) {
 	deployer := newLocalDeployer(dataDir)
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{target}}
 	m := newSSLManager(cfg, log, issuer,
-		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (dnsProvider, error) { return &fakeDNS{}, nil },
 		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
 	m.now = func() time.Time { return testNow }
 	if err := m.ensure(context.Background()); err != nil {
@@ -1263,20 +1263,20 @@ func TestManagerMissingDNSPodCredsIsolated(t *testing.T) {
 	getenv := func(key string) string { return env[key] }
 	dataDir := t.TempDir()
 	targetDNSPod := SSLCertTarget{
-		SiteID:      "sitea",
-		Name:        "dnspod",
-		Domains:     []string{"dnspod.example.com"},
-		DNSZone:     "example.com",
-		DNSProvider: "dnspod",
-		Deploy:      SSLCertDeploy{Driver: "local"},
+		SiteID:  "sitea",
+		Name:    "dnspod",
+		Domains: []string{"dnspod.example.com"},
+		DNSZone: "example.com",
+		DNS:     SSLCertDNS{Type: "dnspod"},
+		Deploy:  SSLCertDeploy{Driver: "local"},
 	}
 	targetAliyun := SSLCertTarget{
-		SiteID:      "siteb",
-		Name:        "aliyun",
-		Domains:     []string{"aliyun.example.com"},
-		DNSZone:     "example.com",
-		DNSProvider: "aliyun",
-		Deploy:      SSLCertDeploy{Driver: "local"},
+		SiteID:  "siteb",
+		Name:    "aliyun",
+		Domains: []string{"aliyun.example.com"},
+		DNSZone: "example.com",
+		DNS:     SSLCertDNS{Type: "aliyun"},
+		Deploy:  SSLCertDeploy{Driver: "local"},
 	}
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetDNSPod, targetAliyun}}
 	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(getenv), newDeployerResolver(dataDir, getenv, log))
@@ -1302,7 +1302,7 @@ func TestManagerLocalProvisionFailureKeepsOldState(t *testing.T) {
 	deployer := newLocalDeployer(dataDir)
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{target}}
 	m := newSSLManager(cfg, log, issuer,
-		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (dnsProvider, error) { return &fakeDNS{}, nil },
 		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
 	m.now = func() time.Time { return testNow }
 	if err := m.ensure(context.Background()); err != nil {

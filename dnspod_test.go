@@ -186,23 +186,25 @@ func TestDNSPodAPIErrorDoesNotLeakSecret(t *testing.T) {
 func TestDNSProviderResolver(t *testing.T) {
 	env := map[string]string{}
 	resolver := newDNSProviderResolver(func(key string) string { return env[key] })
-	if _, err := resolver("aliyun"); err == nil || !strings.Contains(err.Error(), "ALIBABA_CLOUD_ACCESS_KEY_ID") {
+	aliyunTarget := SSLCertTarget{DNS: mustTestDNS(t, "aliyun")}
+	dnspodTarget := SSLCertTarget{DNS: mustTestDNS(t, "dnspod")}
+	if _, err := resolver(aliyunTarget); err == nil || !strings.Contains(err.Error(), "ALIBABA_CLOUD_ACCESS_KEY_ID") {
 		t.Fatalf("missing aliyun creds error = %v", err)
 	}
-	if _, err := resolver("dnspod"); err == nil || !strings.Contains(err.Error(), "TENCENTCLOUD_SECRET_ID") {
+	if _, err := resolver(dnspodTarget); err == nil || !strings.Contains(err.Error(), "TENCENTCLOUD_SECRET_ID") {
 		t.Fatalf("missing dnspod creds error = %v", err)
 	}
-	if _, err := resolver("unknown"); err == nil {
+	if _, err := resolver(SSLCertTarget{DNS: SSLCertDNS{Type: "unknown"}}); err == nil {
 		t.Fatal("expected unknown provider error")
 	}
 	env["ALIBABA_CLOUD_ACCESS_KEY_ID"] = "id"
 	env["ALIBABA_CLOUD_ACCESS_KEY_SECRET"] = "secret"
-	if _, err := resolver("aliyun"); err != nil {
+	if _, err := resolver(aliyunTarget); err != nil {
 		t.Fatalf("aliyun resolver: %v", err)
 	}
 	env["TENCENTCLOUD_SECRET_ID"] = "id"
 	env["TENCENTCLOUD_SECRET_KEY"] = "secret"
-	if _, err := resolver("dnspod"); err != nil {
+	if _, err := resolver(dnspodTarget); err != nil {
 		t.Fatalf("dnspod resolver: %v", err)
 	}
 }

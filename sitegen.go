@@ -27,11 +27,11 @@ type SiteCertificateDeployMeta struct {
 }
 
 type SiteCertificateMeta struct {
-	Name        string                    `json:"name"`
-	Zone        string                    `json:"zone"`
-	Domains     []string                  `json:"domains"`
-	DNSProvider string                    `json:"dns_provider"`
-	Deploy      SiteCertificateDeployMeta `json:"deploy"`
+	Name    string                    `json:"name"`
+	Zone    string                    `json:"zone"`
+	Domains []string                  `json:"domains"`
+	DNS     SSLCertDNS                `json:"dns"`
+	Deploy  SiteCertificateDeployMeta `json:"deploy"`
 }
 
 type SiteMeta struct {
@@ -83,8 +83,70 @@ type siteCertSource struct {
 	Name         string
 	Zone         string
 	ExtraDomains []string
-	DNSProvider  string
+	DNS          SSLCertDNS
 	Deploy       SiteCertificateDeployMeta
+}
+
+func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
+	table, ok := raw.(map[string]any)
+	if !ok {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 必须是表", tomlPath, certName)
+	}
+	allowed := map[string]bool{
+		"type": true, "access_key_id_env": true, "access_key_secret_env": true,
+		"secret_id_env": true, "secret_key_env": true, "endpoint": true, "ttl": true,
+	}
+	keys := make([]string, 0, len(table))
+	for key := range table {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !allowed[key] {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 包含未知字段 %q", tomlPath, certName, key)
+		}
+	}
+	typRaw, err := rawString(table, "type", true)
+	if err != nil {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+	}
+	dns := SSLCertDNS{Type: typRaw}
+	readEnv := func(key string, dst *string) error {
+		if _, exists := table[key]; !exists {
+			return nil
+		}
+		v, err := rawString(table, key, true)
+		if err != nil {
+			return fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+		}
+		*dst = v
+		return nil
+	}
+	if err := readEnv("access_key_id_env", &dns.AccessKeyIDEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("access_key_secret_env", &dns.AccessKeySecretEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("secret_id_env", &dns.SecretIDEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("secret_key_env", &dns.SecretKeyEnv); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if err := readEnv("endpoint", &dns.Endpoint); err != nil {
+		return SSLCertDNS{}, err
+	}
+	if ttl, ok, err := rawOptionalInt(table, "ttl"); err != nil {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+	} else if ok {
+		dns.TTL = int64(ttl)
+	}
+	normalized, err := normalizeSSLCertDNSConfig(dns)
+	if err != nil {
+		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 无效: %w", tomlPath, certName, err)
+	}
+	return normalized, nil
 }
 
 func parseSiteDeploy(tomlPath, certName string, raw any) (SiteCertificateDeployMeta, error) {
@@ -245,7 +307,10 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 			if key == "alb_default" {
 				return nil, fmt.Errorf("%s [site.certificates.%s].alb_default 已移除；请改用 [site.certificates.%s.deploy] 的 default 字段", tomlPath, name, name)
 			}
-			if key != "zone" && key != "extra_domains" && key != "dns_provider" && key != "deploy" {
+			if key == "dns_provider" {
+				return nil, fmt.Errorf("%s [site.certificates.%s].dns_provider 已移除；请改用 [site.certificates.%s.dns] 配置 type/凭证环境变量/endpoint/ttl", tomlPath, name, name)
+			}
+			if key != "zone" && key != "extra_domains" && key != "dns" && key != "deploy" {
 				return nil, fmt.Errorf("%s [site.certificates.%s] 包含未知字段 %q", tomlPath, name, key)
 			}
 		}
@@ -283,13 +348,13 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 				extras = append(extras, extra)
 			}
 		}
-		providerRaw, err := rawString(table, "dns_provider", true)
-		if err != nil {
-			return nil, fmt.Errorf("%s [site.certificates.%s].%v", tomlPath, name, err)
+		dnsRaw, exists := table["dns"]
+		if !exists || dnsRaw == nil {
+			return nil, fmt.Errorf("%s [site.certificates.%s] 缺少 dns 配置", tomlPath, name)
 		}
-		provider := strings.ToLower(strings.TrimSpace(providerRaw))
-		if provider != "aliyun" && provider != "dnspod" {
-			return nil, fmt.Errorf("%s [site.certificates.%s].dns_provider %q 无效（支持 aliyun、dnspod）", tomlPath, name, providerRaw)
+		dns, err := parseSiteDNSTable(tomlPath, name, dnsRaw)
+		if err != nil {
+			return nil, err
 		}
 		deployRaw, exists := table["deploy"]
 		if !exists || deployRaw == nil {
@@ -299,7 +364,7 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 		if err != nil {
 			return nil, err
 		}
-		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, DNSProvider: provider, Deploy: deploy}
+		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, DNS: dns, Deploy: deploy}
 	}
 	return out, nil
 }
@@ -363,11 +428,11 @@ func buildSiteCertificates(tomlPath string, domains []siteDomainSource, certSour
 			}
 		}
 		out = append(out, SiteCertificateMeta{
-			Name:        src.Name,
-			Zone:        src.Zone,
-			Domains:     sans,
-			DNSProvider: src.DNSProvider,
-			Deploy:      src.Deploy,
+			Name:    src.Name,
+			Zone:    src.Zone,
+			Domains: sans,
+			DNS:     src.DNS,
+			Deploy:  src.Deploy,
 		})
 	}
 	return out, nil

@@ -33,7 +33,7 @@ type fakeDNS struct {
 	addCount  int
 }
 
-func (f *fakeDNS) AddTXTRecord(ctx context.Context, zone, rr, value string, ttl int64) (string, error) {
+func (f *fakeDNS) AddTXTRecord(ctx context.Context, zone, rr, value string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.addCount++
@@ -256,7 +256,7 @@ type spyDNS struct {
 	nextID       int
 }
 
-func (s *spyDNS) AddTXTRecord(ctx context.Context, zone, rr, value string, ttl int64) (string, error) {
+func (s *spyDNS) AddTXTRecord(ctx context.Context, zone, rr, value string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextID++

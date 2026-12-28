@@ -159,7 +159,7 @@ func challengeRecord(zone, identifier string) (rr, fqdn string, err error) {
 func addTXTRecords(ctx context.Context, dns dnsProvider, zone string, records []txtRecord) ([]string, error) {
 	ids := make([]string, 0, len(records))
 	for _, rec := range records {
-		id, err := dns.AddTXTRecord(ctx, zone, rec.rr, rec.value, 600)
+		id, err := dns.AddTXTRecord(ctx, zone, rec.rr, rec.value)
 		if err != nil {
 			cleanupTXTRecords(dns, zone, ids)
 			return nil, fmt.Errorf("添加 TXT 记录 %s: %w", rec.fqdn, err)
