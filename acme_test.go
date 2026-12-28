@@ -29,25 +29,25 @@ type fakeDNS struct {
 	addCount  int
 }
 
-func (f *fakeDNS) AddDomainRecord(ctx context.Context, domain, rr, recordType, value string, ttl int64) (string, error) {
+func (f *fakeDNS) AddTXTRecord(ctx context.Context, zone, rr, value string, ttl int64) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.addCount++
 	if f.failOnAdd > 0 && f.addCount == f.failOnAdd {
 		return "", errors.New("add failed")
 	}
-	f.addCalls = append(f.addCalls, domain+"|"+rr+"|"+recordType+"|"+value)
+	f.addCalls = append(f.addCalls, zone+"|"+rr+"|TXT|"+value)
 	return "rec-" + string(rune('0'+f.addCount)), nil
 }
 
-func (f *fakeDNS) DeleteDomainRecord(ctx context.Context, recordID string) error {
+func (f *fakeDNS) DeleteRecord(ctx context.Context, zone, recordID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, recordID)
 	return nil
 }
 
-func (f *fakeDNS) DescribeDomainInfo(ctx context.Context, domain string) ([]string, error) {
+func (f *fakeDNS) AuthoritativeServers(ctx context.Context, zone string) ([]string, error) {
 	return []string{"ns1.example.com", "ns2.example.com"}, nil
 }
 
@@ -233,11 +233,11 @@ func TestNewACMEIssuerLazyAccountKey(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "acme-account.key"), []byte("bad key"), 0o600); err != nil {
 		t.Fatalf("write bad key: %v", err)
 	}
-	issuer, err := newACMEIssuer(ACMEConfig{DataDir: dir}, &fakeDNS{}, nil)
+	issuer, err := newACMEIssuer(ACMEConfig{DataDir: dir}, nil)
 	if err != nil {
 		t.Fatalf("newACMEIssuer must not fail on unreadable account key: %v", err)
 	}
-	_, err = issuer.Issue(context.Background(), "guizhouxinfu.com", []string{"guizhouxinfu.com", "www.guizhouxinfu.com"})
+	_, err = issuer.Issue(context.Background(), &fakeDNS{}, "guizhouxinfu.com", []string{"guizhouxinfu.com", "www.guizhouxinfu.com"})
 	if err == nil || !strings.Contains(err.Error(), "ACME 账户密钥") {
 		t.Fatalf("Issue error = %v, want ACME 账户密钥 error", err)
 	}
@@ -245,11 +245,11 @@ func TestNewACMEIssuerLazyAccountKey(t *testing.T) {
 
 func TestIssueEmptyZoneRejected(t *testing.T) {
 	dns := &fakeDNS{}
-	issuer, err := newACMEIssuer(ACMEConfig{DataDir: t.TempDir()}, dns, nil)
+	issuer, err := newACMEIssuer(ACMEConfig{DataDir: t.TempDir()}, nil)
 	if err != nil {
 		t.Fatalf("newACMEIssuer: %v", err)
 	}
-	_, err = issuer.Issue(context.Background(), "  ", []string{"guizhouxinfu.com"})
+	_, err = issuer.Issue(context.Background(), dns, "  ", []string{"guizhouxinfu.com"})
 	if err == nil || !strings.Contains(err.Error(), "ACME 需要 DNS Zone") {
 		t.Fatalf("Issue error = %v, want ACME 需要 DNS Zone", err)
 	}
@@ -276,7 +276,7 @@ func TestAddTXTRecordsMultipleValuesSameRR(t *testing.T) {
 		dns.addCalls[1] != "guizhouxinfu.com|_acme-challenge|TXT|wildcard-value" {
 		t.Fatalf("addCalls = %#v", dns.addCalls)
 	}
-	cleanupTXTRecords(dns, ids)
+	cleanupTXTRecords(dns, "guizhouxinfu.com", ids)
 	if len(dns.deleted) != 2 || !slices.Contains(dns.deleted, "rec-1") || !slices.Contains(dns.deleted, "rec-2") {
 		t.Fatalf("deleted = %#v, want rec-1 and rec-2", dns.deleted)
 	}
@@ -350,7 +350,7 @@ func TestIssueStuckOrderRespectsTimeout(t *testing.T) {
 	issuer, err := newACMEIssuer(ACMEConfig{
 		DirectoryURL: srv.URL + "/directory",
 		DataDir:      t.TempDir(),
-	}, &fakeDNS{}, nil)
+	}, nil)
 	if err != nil {
 		t.Fatalf("newACMEIssuer: %v", err)
 	}
@@ -359,7 +359,7 @@ func TestIssueStuckOrderRespectsTimeout(t *testing.T) {
 	start := time.Now()
 	done := make(chan error, 1)
 	go func() {
-		_, err := issuer.Issue(context.Background(), "guizhouxinfu.com", []string{"guizhouxinfu.com", "www.guizhouxinfu.com"})
+		_, err := issuer.Issue(context.Background(), &fakeDNS{}, "guizhouxinfu.com", []string{"guizhouxinfu.com", "www.guizhouxinfu.com"})
 		done <- err
 	}()
 	select {

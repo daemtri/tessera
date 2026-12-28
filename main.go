@@ -115,7 +115,7 @@ func main() {
 				Email:        sslCfg.Email,
 				DataDir:      *dataDir,
 				UserAgent:    "xinfu-site/" + version,
-			}, aliyun, logger)
+			}, logger)
 			if err != nil {
 				logger.Error("初始化自动 SSL 失败，已跳过自动 SSL", "err", err)
 			} else {

@@ -51,7 +51,7 @@ type fakeIssuer struct {
 	errByJoin map[string]error
 }
 
-func (f *fakeIssuer) Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error) {
+func (f *fakeIssuer) Issue(ctx context.Context, dns dnsProvider, zone string, domains []string) (IssuedCertificate, error) {
 	f.calls.Add(1)
 	f.zone = zone
 	f.domains = append([]string(nil), domains...)
@@ -260,6 +260,7 @@ func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, 
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	m := newSSLManager(cfg, log, issuer, certs, alb)
+	m.dnsResolver = func(string) (dnsProvider, error) { return &fakeDNS{}, nil }
 	m.now = func() time.Time { return testNow }
 	return m
 }

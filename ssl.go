@@ -50,6 +50,7 @@ type sslManager struct {
 	cfg             SSLConfig
 	log             *slog.Logger
 	issuer          certificateIssuer
+	dnsResolver     dnsProviderResolver
 	certs           sslCertStore
 	alb             sslALB
 	now             func() time.Time
@@ -67,6 +68,7 @@ func newSSLManager(cfg SSLConfig, log *slog.Logger, issuer certificateIssuer, ce
 		cfg:             cfg,
 		log:             log,
 		issuer:          issuer,
+		dnsResolver:     newDNSProviderResolver(os.Getenv),
 		certs:           certs,
 		alb:             alb,
 		now:             time.Now,
@@ -240,7 +242,11 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 		return nil
 	}
 
-	issued, err := m.issuer.Issue(ctx, target.DNSZone, target.Domains)
+	dns, err := m.dnsResolver(target.DNSProvider)
+	if err != nil {
+		return fmt.Errorf("获取 DNS provider %q: %w", target.DNSProvider, err)
+	}
+	issued, err := m.issuer.Issue(ctx, dns, target.DNSZone, target.Domains)
 	if err != nil {
 		return fmt.Errorf("签发证书: %w", err)
 	}

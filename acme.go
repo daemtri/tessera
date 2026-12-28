@@ -33,13 +33,7 @@ type IssuedCertificate struct {
 }
 
 type certificateIssuer interface {
-	Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error)
-}
-
-type sslDNS interface {
-	AddDomainRecord(ctx context.Context, domain, rr, recordType, value string, ttl int64) (string, error)
-	DeleteDomainRecord(ctx context.Context, recordID string) error
-	DescribeDomainInfo(ctx context.Context, domain string) ([]string, error)
+	Issue(ctx context.Context, dns dnsProvider, zone string, domains []string) (IssuedCertificate, error)
 }
 
 type ACMEConfig struct {
@@ -61,13 +55,12 @@ type txtQueryFunc func(ctx context.Context, fqdn, server string) ([]string, erro
 
 type acmeIssuer struct {
 	cfg          ACMEConfig
-	dns          sslDNS
 	log          *slog.Logger
 	orderTimeout time.Duration
 	queryTXT     txtQueryFunc
 }
 
-func newACMEIssuer(cfg ACMEConfig, dns sslDNS, log *slog.Logger) (*acmeIssuer, error) {
+func newACMEIssuer(cfg ACMEConfig, log *slog.Logger) (*acmeIssuer, error) {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -87,7 +80,6 @@ func newACMEIssuer(cfg ACMEConfig, dns sslDNS, log *slog.Logger) (*acmeIssuer, e
 	}
 	return &acmeIssuer{
 		cfg:          cfg,
-		dns:          dns,
 		log:          log,
 		orderTimeout: 3 * time.Minute,
 		queryTXT:     queryTXTFromServer,
@@ -164,12 +156,12 @@ func challengeRecord(zone, identifier string) (rr, fqdn string, err error) {
 	return strings.TrimSuffix(fqdn, "."+zone), fqdn, nil
 }
 
-func addTXTRecords(ctx context.Context, dns sslDNS, zone string, records []txtRecord) ([]string, error) {
+func addTXTRecords(ctx context.Context, dns dnsProvider, zone string, records []txtRecord) ([]string, error) {
 	ids := make([]string, 0, len(records))
 	for _, rec := range records {
-		id, err := dns.AddDomainRecord(ctx, zone, rec.rr, "TXT", rec.value, 600)
+		id, err := dns.AddTXTRecord(ctx, zone, rec.rr, rec.value, 600)
 		if err != nil {
-			cleanupTXTRecords(dns, ids)
+			cleanupTXTRecords(dns, zone, ids)
 			return nil, fmt.Errorf("添加 TXT 记录 %s: %w", rec.fqdn, err)
 		}
 		ids = append(ids, id)
@@ -179,7 +171,7 @@ func addTXTRecords(ctx context.Context, dns sslDNS, zone string, records []txtRe
 
 // cleanupTXTRecords deletes records with a fresh timeout context and returns
 // the number of deletions that failed.
-func cleanupTXTRecords(dns sslDNS, ids []string) int {
+func cleanupTXTRecords(dns dnsProvider, zone string, ids []string) int {
 	if len(ids) == 0 {
 		return 0
 	}
@@ -187,7 +179,7 @@ func cleanupTXTRecords(dns sslDNS, ids []string) int {
 	defer cancel()
 	failed := 0
 	for _, id := range ids {
-		if err := dns.DeleteDomainRecord(ctx, id); err != nil {
+		if err := dns.DeleteRecord(ctx, zone, id); err != nil {
 			failed++
 		}
 	}
@@ -264,7 +256,10 @@ func lookupTXTFromServers(ctx context.Context, fqdn string, servers []string, qu
 	return intersection, nil
 }
 
-func (i *acmeIssuer) Issue(ctx context.Context, zone string, domains []string) (IssuedCertificate, error) {
+func (i *acmeIssuer) Issue(ctx context.Context, dns dnsProvider, zone string, domains []string) (IssuedCertificate, error) {
+	if dns == nil {
+		return IssuedCertificate{}, errors.New("ACME ?? DNS provider")
+	}
 	if len(domains) == 0 {
 		return IssuedCertificate{}, errors.New("ACME 域名列表为空")
 	}
@@ -340,18 +335,18 @@ func (i *acmeIssuer) Issue(ctx context.Context, zone string, domains []string) (
 	for _, p := range pending {
 		records = append(records, p.rec)
 	}
-	recordIDs, err := addTXTRecords(issueCtx, i.dns, zone, records)
+	recordIDs, err := addTXTRecords(issueCtx, dns, zone, records)
 	if err != nil {
 		return IssuedCertificate{}, err
 	}
 	defer func() {
-		if failed := cleanupTXTRecords(i.dns, recordIDs); failed > 0 {
+		if failed := cleanupTXTRecords(dns, zone, recordIDs); failed > 0 {
 			i.log.Warn("清理 ACME TXT 记录部分失败", "failed", failed)
 		}
 	}()
 
 	if len(records) > 0 {
-		servers, err := i.dns.DescribeDomainInfo(issueCtx, zone)
+		servers, err := dns.AuthoritativeServers(issueCtx, zone)
 		if err != nil {
 			return IssuedCertificate{}, fmt.Errorf("查询权威 DNS: %w", err)
 		}
