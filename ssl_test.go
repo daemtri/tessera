@@ -22,6 +22,7 @@ const testZone = "guizhouxinfu.com"
 
 func defaultTarget() SSLCertTarget {
 	return SSLCertTarget{
+		SiteID:  "guizhouxinfu",
 		Name:    "website",
 		Domains: []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
 		DNSZone: testZone,
@@ -31,6 +32,7 @@ func defaultTarget() SSLCertTarget {
 
 func apiTarget() SSLCertTarget {
 	return SSLCertTarget{
+		SiteID:  "guizhouxinfu",
 		Name:    "api",
 		Domains: []string{"api.guizhouxinfu.com"},
 		DNSZone: testZone,
@@ -324,7 +326,7 @@ func TestSSLStateFileAtomicAndPerm(t *testing.T) {
 	want := sslStateFile{
 		Version: 2,
 		Certificates: map[string]sslCertState{
-			"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+			"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 		},
 	}
 	if err := saveSSLState(path, want); err != nil {
@@ -368,13 +370,47 @@ func TestSSLStateFileAtomicAndPerm(t *testing.T) {
 	}
 }
 
+func TestCertTargetIdentity(t *testing.T) {
+	target := defaultTarget()
+	if got := target.ID(); got != "guizhouxinfu/website" {
+		t.Fatalf("ID() = %q, want guizhouxinfu/website", got)
+	}
+	if got := target.CASPrefix(); got != "guizhouxinfu-website" {
+		t.Fatalf("CASPrefix() = %q, want guizhouxinfu-website", got)
+	}
+}
+
+func TestEnsureIgnoresLegacyBareStateKey(t *testing.T) {
+	newNotAfter := testNow.Add(90 * 24 * time.Hour)
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"555-cn-hangzhou"}}
+	alb := newFakeALB("111-cn-hangzhou")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+	})
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 || alb.updateCalls.Load() != 1 {
+		t.Fatalf("calls issuer=%d upload=%d update=%d, want 1/1/1", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
+	}
+	st := mustLoadState(t, m)
+	if got := st.Certificates["guizhouxinfu/website"]; got.CertIdentifier != "555-cn-hangzhou" {
+		t.Fatalf("new composite state = %#v", st.Certificates)
+	}
+	if got := st.Certificates["website"]; got.CertIdentifier != "111-cn-hangzhou" {
+		t.Fatalf("legacy bare state should not be overwritten: %#v", st.Certificates)
+	}
+}
+
 func TestEnsureNoopWhenValid(t *testing.T) {
 	issuer := &fakeIssuer{}
 	certs := &fakeCertStore{}
 	alb := newFakeALB("111-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -396,7 +432,7 @@ func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 	alb := newFakeALB("111-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -411,14 +447,14 @@ func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 	if !reflect.DeepEqual(issuer.domains, defaultTarget().Domains) {
 		t.Fatalf("issuer domains = %v", issuer.domains)
 	}
-	if len(certs.names) != 1 || certs.names[0] != "website-20261227T090000Z" || certs.certPEM != "CERT-PEM" || certs.keyPEM != "KEY-PEM" {
+	if len(certs.names) != 1 || certs.names[0] != "guizhouxinfu-website-20261227T090000Z" || certs.certPEM != "CERT-PEM" || certs.keyPEM != "KEY-PEM" {
 		t.Fatalf("upload args = %#v pem=%q key=%q", certs.names, certs.certPEM, certs.keyPEM)
 	}
 	if alb.updatedCert != "222-cn-hangzhou" || alb.listenerID != "lsn-test" {
 		t.Fatalf("alb update = %q listener=%q", alb.updatedCert, alb.listenerID)
 	}
 	st := mustLoadState(t, m)
-	got := st.Certificates["website"]
+	got := st.Certificates["guizhouxinfu/website"]
 	if st.Version != 2 || got.CertIdentifier != "222-cn-hangzhou" || !got.NotAfter.Equal(newNotAfter) || !reflect.DeepEqual(got.Domains, defaultTarget().Domains) {
 		t.Fatalf("state = %#v", st)
 	}
@@ -441,7 +477,7 @@ func TestEnsureFirstIssueWithoutListener(t *testing.T) {
 		t.Fatalf("unexpected ALB calls")
 	}
 	st := mustLoadState(t, m)
-	if st.Certificates["website"].CertIdentifier != "333-cn-hangzhou" {
+	if st.Certificates["guizhouxinfu/website"].CertIdentifier != "333-cn-hangzhou" {
 		t.Fatalf("state = %#v", st)
 	}
 }
@@ -463,7 +499,7 @@ func TestEnsureCorruptStateReissues(t *testing.T) {
 		t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
 	}
 	st := mustLoadState(t, m)
-	if st.Certificates["website"].CertIdentifier != "444-cn-hangzhou" {
+	if st.Certificates["guizhouxinfu/website"].CertIdentifier != "444-cn-hangzhou" {
 		t.Fatalf("state = %#v", st)
 	}
 }
@@ -486,7 +522,7 @@ func TestEnsureOldV1StateTreatedAsNoState(t *testing.T) {
 		t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
 	}
 	st := mustLoadState(t, m)
-	if st.Version != 2 || st.Certificates["website"].CertIdentifier != "new-cn-hangzhou" {
+	if st.Version != 2 || st.Certificates["guizhouxinfu/website"].CertIdentifier != "new-cn-hangzhou" {
 		t.Fatalf("state = %#v", st)
 	}
 }
@@ -498,7 +534,7 @@ func TestEnsureDomainMismatchReissues(t *testing.T) {
 	alb := newFakeALB("111-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor([]string{"guizhouxinfu.com"}, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		"guizhouxinfu/website": stateFor([]string{"guizhouxinfu.com"}, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -515,7 +551,7 @@ func TestEnsureSyncsDefaultWhenCertMismatch(t *testing.T) {
 	alb := newFakeALB("old-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -535,7 +571,7 @@ func TestEnsureIssuerFailureKeepsState(t *testing.T) {
 	alb := newFakeALB("111-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 	before, err := os.ReadFile(m.statePath())
 	if err != nil {
@@ -565,7 +601,7 @@ func TestEnsureUploadFailureKeepsState(t *testing.T) {
 	alb := newFakeALB("111-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 	before, err := os.ReadFile(m.statePath())
 	if err != nil {
@@ -601,7 +637,7 @@ func TestEnsurePersistsStateWhenALBUpdateFails(t *testing.T) {
 		t.Fatalf("ensure error = %v, want 更新 ALB 默认证书", err)
 	}
 	st := mustLoadState(t, m)
-	if st.Certificates["website"].CertIdentifier != "222-cn-hangzhou" {
+	if st.Certificates["guizhouxinfu/website"].CertIdentifier != "222-cn-hangzhou" {
 		t.Fatalf("state after failed ALB update = %#v", st)
 	}
 
@@ -639,10 +675,10 @@ func TestEnsureMultipleTargetsIndependent(t *testing.T) {
 		t.Fatalf("calls issuer=%d upload=%d, want 2/1", issuer.calls.Load(), certs.calls.Load())
 	}
 	st := mustLoadState(t, m)
-	if _, ok := st.Certificates["website"]; ok {
+	if _, ok := st.Certificates["guizhouxinfu/website"]; ok {
 		t.Fatalf("website state should not exist: %#v", st)
 	}
-	if st.Certificates["api"].CertIdentifier != "api-new-cn-hangzhou" {
+	if st.Certificates["guizhouxinfu/api"].CertIdentifier != "api-new-cn-hangzhou" {
 		t.Fatalf("api state = %#v", st)
 	}
 	if alb.defaultCert() != "web-old-cn-hangzhou" || !alb.hasCert("api-new-cn-hangzhou") {
@@ -676,7 +712,7 @@ func TestAdditionalCertRenewalAssociatesBeforeDissociates(t *testing.T) {
 	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -687,7 +723,7 @@ func TestAdditionalCertRenewalAssociatesBeforeDissociates(t *testing.T) {
 		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
 	}
 	st := mustLoadState(t, m)
-	got := st.Certificates["api"]
+	got := st.Certificates["guizhouxinfu/api"]
 	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "" {
 		t.Fatalf("api state = %#v", got)
 	}
@@ -704,7 +740,7 @@ func TestAdditionalCertAssociateFailureRetriesCleanup(t *testing.T) {
 	alb.associateErr = errors.New("assoc fail")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	err := m.ensure(context.Background())
@@ -712,7 +748,7 @@ func TestAdditionalCertAssociateFailureRetriesCleanup(t *testing.T) {
 		t.Fatalf("ensure error = %v, want 绑定 ALB 扩展证书", err)
 	}
 	st := mustLoadState(t, m)
-	got := st.Certificates["api"]
+	got := st.Certificates["guizhouxinfu/api"]
 	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "api-old-cn-hangzhou" {
 		t.Fatalf("api state after failed associate = %#v", got)
 	}
@@ -733,8 +769,8 @@ func TestAdditionalCertAssociateFailureRetriesCleanup(t *testing.T) {
 		t.Fatalf("alb calls = %#v, want %#v", alb.calls, wantCalls)
 	}
 	st = mustLoadState(t, m)
-	if st.Certificates["api"].PreviousCertIdentifier != "" {
-		t.Fatalf("previous cert not cleared: %#v", st.Certificates["api"])
+	if st.Certificates["guizhouxinfu/api"].PreviousCertIdentifier != "" {
+		t.Fatalf("previous cert not cleared: %#v", st.Certificates["guizhouxinfu/api"])
 	}
 }
 
@@ -745,7 +781,7 @@ func TestAdditionalCertNeverDissociatesProtected(t *testing.T) {
 	alb := newFakeALB("api-old-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -766,7 +802,7 @@ func TestAdditionalCertAssociateWhenNotBound(t *testing.T) {
 	alb := newFakeALB("web-cn-hangzhou")
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-1-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-1-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -788,7 +824,7 @@ func TestEnsureHandlesEmptyListenerCertificates(t *testing.T) {
 		alb := &fakeALB{}
 		m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 		mustSaveState(t, m, map[string]sslCertState{
-			"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+			"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 		})
 		if err := m.ensure(context.Background()); err != nil {
 			t.Fatalf("ensure: %v", err)
@@ -804,7 +840,7 @@ func TestEnsureHandlesEmptyListenerCertificates(t *testing.T) {
 		alb := &fakeALB{}
 		m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
 		mustSaveState(t, m, map[string]sslCertState{
-			"api": stateFor(apiTarget().Domains, "api-1-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+			"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-1-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 		})
 		if err := m.ensure(context.Background()); err != nil {
 			t.Fatalf("ensure: %v", err)
@@ -827,7 +863,7 @@ func TestAdditionalCertWaitsForAsyncAssociateBeforeDissociate(t *testing.T) {
 	m.albPollInterval = time.Millisecond
 	m.albSyncTimeout = 200 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	if err := m.ensure(context.Background()); err != nil {
@@ -849,8 +885,8 @@ func TestAdditionalCertWaitsForAsyncAssociateBeforeDissociate(t *testing.T) {
 		}
 	}
 	st := mustLoadState(t, m)
-	if st.Certificates["api"].PreviousCertIdentifier != "" {
-		t.Fatalf("previous cert not cleared: %#v", st.Certificates["api"])
+	if st.Certificates["guizhouxinfu/api"].PreviousCertIdentifier != "" {
+		t.Fatalf("previous cert not cleared: %#v", st.Certificates["guizhouxinfu/api"])
 	}
 }
 
@@ -864,7 +900,7 @@ func TestAdditionalCertAssociateWaitTimeoutKeepsPrevious(t *testing.T) {
 	m.albPollInterval = time.Millisecond
 	m.albSyncTimeout = 20 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	err := m.ensure(context.Background())
@@ -875,7 +911,7 @@ func TestAdditionalCertAssociateWaitTimeoutKeepsPrevious(t *testing.T) {
 		t.Fatalf("dissociate calls = %d, want 0", alb.dissociateCalls.Load())
 	}
 	st := mustLoadState(t, m)
-	got := st.Certificates["api"]
+	got := st.Certificates["guizhouxinfu/api"]
 	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "api-old-cn-hangzhou" {
 		t.Fatalf("api state = %#v", got)
 	}
@@ -894,7 +930,7 @@ func TestAdditionalCertDissociateWaitTimeoutRetainsPreviousForRetry(t *testing.T
 	m.albPollInterval = time.Millisecond
 	m.albSyncTimeout = 20 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
-		"api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
+		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
 
 	err := m.ensure(context.Background())
@@ -902,7 +938,7 @@ func TestAdditionalCertDissociateWaitTimeoutRetainsPreviousForRetry(t *testing.T
 		t.Fatalf("ensure error = %v, want 等待 ALB 旧扩展证书解绑", err)
 	}
 	st := mustLoadState(t, m)
-	got := st.Certificates["api"]
+	got := st.Certificates["guizhouxinfu/api"]
 	if got.CertIdentifier != "api-new-cn-hangzhou" || got.PreviousCertIdentifier != "api-old-cn-hangzhou" {
 		t.Fatalf("api state after dissociate timeout = %#v", got)
 	}
@@ -928,8 +964,8 @@ func TestAdditionalCertDissociateWaitTimeoutRetainsPreviousForRetry(t *testing.T
 		t.Fatalf("second alb calls = %#v", alb.calls)
 	}
 	st = mustLoadState(t, m)
-	if st.Certificates["api"].PreviousCertIdentifier != "" {
-		t.Fatalf("previous cert not cleared: %#v", st.Certificates["api"])
+	if st.Certificates["guizhouxinfu/api"].PreviousCertIdentifier != "" {
+		t.Fatalf("previous cert not cleared: %#v", st.Certificates["guizhouxinfu/api"])
 	}
 	if alb.hasCert("api-old-cn-hangzhou") || !alb.hasCert("api-new-cn-hangzhou") {
 		t.Fatalf("alb certs = %#v", alb.certs)
@@ -943,7 +979,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
 	m.checkInterval = 10 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
-		"website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
+		"guizhouxinfu/website": stateFor(defaultTarget().Domains, "111-cn-hangzhou", testNow.Add(60*24*time.Hour)),
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())

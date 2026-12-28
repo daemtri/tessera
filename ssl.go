@@ -14,6 +14,14 @@ import (
 
 const sslStateVersion = 2
 
+func (t SSLCertTarget) ID() string {
+	return t.SiteID + "/" + t.Name
+}
+
+func (t SSLCertTarget) CASPrefix() string {
+	return t.SiteID + "-" + t.Name
+}
+
 type sslCertState struct {
 	Domains                []string  `json:"domains"`
 	CertIdentifier         string    `json:"cert_identifier"`
@@ -208,22 +216,23 @@ func (m *sslManager) ensure(ctx context.Context) error {
 	var errs []error
 	for _, target := range m.orderedTargets() {
 		if err := m.ensureTarget(ctx, target, state); err != nil {
-			m.log.Error("SSL 证书处理失败", "certificate", target.Name, "err", err)
-			errs = append(errs, fmt.Errorf("证书 %s: %w", target.Name, err))
+			m.log.Error("SSL 证书处理失败", "certificate", target.ID(), "err", err)
+			errs = append(errs, fmt.Errorf("证书 %s: %w", target.ID(), err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
 func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, state *sslStateFile) error {
-	prev := state.Certificates[target.Name]
+	id := target.ID()
+	prev := state.Certificates[id]
 	if m.stateValid(target, prev) {
 		if err := m.syncTarget(ctx, target, state, prev.CertIdentifier, prev.PreviousCertIdentifier); err != nil {
 			return err
 		}
 		if prev.PreviousCertIdentifier != "" {
 			prev.PreviousCertIdentifier = ""
-			state.Certificates[target.Name] = prev
+			state.Certificates[id] = prev
 			if err := saveSSLState(m.statePath(), *state); err != nil {
 				return fmt.Errorf("保存 SSL 状态: %w", err)
 			}
@@ -235,7 +244,7 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 	if err != nil {
 		return fmt.Errorf("签发证书: %w", err)
 	}
-	name := target.Name + "-" + m.now().UTC().Format("20060102T150405Z")
+	name := target.CASPrefix() + "-" + m.now().UTC().Format("20060102T150405Z")
 	certIdentifier, err := m.certs.UploadUserCertificate(ctx, name, issued.CertPEM, issued.KeyPEM)
 	if err != nil {
 		return fmt.Errorf("上传证书到 CAS: %w", err)
@@ -250,12 +259,12 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 	if !target.Default && previousID != "" && previousID != certIdentifier {
 		newState.PreviousCertIdentifier = previousID
 	}
-	state.Certificates[target.Name] = newState
+	state.Certificates[id] = newState
 	if err := saveSSLState(m.statePath(), *state); err != nil {
 		return fmt.Errorf("保存 SSL 状态: %w", err)
 	}
 	m.log.Info("SSL 证书已更新",
-		"certificate", target.Name,
+		"certificate", id,
 		"domains", strings.Join(target.Domains, ","),
 		"cert_identifier", certIdentifier,
 		"not_after", issued.NotAfter.UTC().Format(time.RFC3339),
@@ -265,7 +274,7 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 	}
 	if newState.PreviousCertIdentifier != "" {
 		newState.PreviousCertIdentifier = ""
-		state.Certificates[target.Name] = newState
+		state.Certificates[id] = newState
 		if err := saveSSLState(m.statePath(), *state); err != nil {
 			return fmt.Errorf("保存 SSL 状态: %w", err)
 		}
@@ -366,10 +375,10 @@ func (m *sslManager) syncTarget(ctx context.Context, target SSLCertTarget, state
 			return nil
 		}
 		if err := m.alb.UpdateListenerAttribute(ctx, m.cfg.ALBListenerID, certID); err != nil {
-			return fmt.Errorf("更新 ALB 默认证书 %s: %w", target.Name, err)
+			return fmt.Errorf("更新 ALB 默认证书 %s: %w", target.ID(), err)
 		}
 		m.log.Info("ALB 监听默认证书已同步",
-			"certificate", target.Name,
+			"certificate", target.ID(),
 			"listener", m.cfg.ALBListenerID,
 			"cert_identifier", certID,
 		)
@@ -384,10 +393,10 @@ func (m *sslManager) syncTarget(ctx context.Context, target SSLCertTarget, state
 		}
 	} else {
 		if err := m.alb.AssociateAdditionalCertificatesWithListener(ctx, m.cfg.ALBListenerID, []string{certID}); err != nil {
-			return fmt.Errorf("绑定 ALB 扩展证书 %s: %w", target.Name, err)
+			return fmt.Errorf("绑定 ALB 扩展证书 %s: %w", target.ID(), err)
 		}
 		m.log.Info("ALB 监听扩展证书已绑定",
-			"certificate", target.Name,
+			"certificate", target.ID(),
 			"listener", m.cfg.ALBListenerID,
 			"cert_identifier", certID,
 		)
@@ -396,7 +405,7 @@ func (m *sslManager) syncTarget(ctx context.Context, target SSLCertTarget, state
 		}
 	}
 
-	if previousID == "" || previousID == certID || previousID == defaultID || m.certUsedByOtherTarget(state, target.Name, previousID) {
+	if previousID == "" || previousID == certID || previousID == defaultID || m.certUsedByOtherTarget(state, target.ID(), previousID) {
 		return nil
 	}
 	prevCert, ok := entries[previousID]
@@ -405,10 +414,10 @@ func (m *sslManager) syncTarget(ctx context.Context, target SSLCertTarget, state
 	}
 	if isActiveCertStatus(prevCert.Status) {
 		if err := m.alb.DissociateAdditionalCertificatesFromListener(ctx, m.cfg.ALBListenerID, []string{previousID}); err != nil {
-			return fmt.Errorf("解绑 ALB 旧扩展证书 %s: %w", target.Name, err)
+			return fmt.Errorf("解绑 ALB 旧扩展证书 %s: %w", target.ID(), err)
 		}
 		m.log.Info("ALB 监听旧扩展证书已解绑",
-			"certificate", target.Name,
+			"certificate", target.ID(),
 			"listener", m.cfg.ALBListenerID,
 			"cert_identifier", previousID,
 		)
