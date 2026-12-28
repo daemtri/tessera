@@ -173,26 +173,75 @@ app.get("/api/b-count", async function () { return { n: await app.db.b.table("it
 		t.Fatalf("b count = %#v", got)
 	}
 
-	// Single named connection without default flag auto-becomes the default.
+	// Single named connection marked default works via app.db shorthand.
 	t.Setenv("A_DSN", sqliteFileDSN(dir, "single.db"))
 	singleDir := writeRuntimeSite(t, map[string]string{
 		"index.js": `
 app.get("/api/init", async function () {
   await app.db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
   await app.db.table("items").create({ id: 1, name: "only" });
-  return { same: app.db === app.db("only"), name: (await app.db.table("items").first()).name };
+  return { sameProp: app.db("only") === app.db.only, name: (await app.db.table("items").first()).name };
 });`,
 	})
 	rtSingle := loadTestRuntime(t, singleDir, func(c *runtimeConfig) {
-		c.Databases = map[string]*SiteDatabaseConfig{"only": testDBConfig("A_DSN", nil, false)}
+		c.Databases = map[string]*SiteDatabaseConfig{"only": testDBConfig("A_DSN", nil, true)}
 	})
 	rec := runtimeRequest(rtSingle, http.MethodGet, "/api/init", "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("single default => %d %q", rec.Code, rec.Body.String())
 	}
 	got = decodeRuntimeJSON(t, rec)
-	if got["same"] != false || got["name"] != "only" {
+	if got["sameProp"] != true || got["name"] != "only" {
 		t.Fatalf("single default = %#v", got)
+	}
+}
+
+func TestDBExplicitDefaultFalseThroughGenerator(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	t.Setenv("ONLY_DSN", dsn)
+	root := t.TempDir()
+	siteDir := filepath.Join(root, "site-src")
+	files := map[string]string{"site.toml": validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndsn_env = \"ONLY_DSN\"\ndefault = false\n"}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	files["index.js"] = `
+app.get("/api/init", async function () {
+  var out = { explicit: typeof app.db("only") };
+  try { app.db(); out.call = "unexpected"; } catch (e) { out.call = String(e.message); }
+  try { app.db.table("items"); out.table = "unexpected"; } catch (e) { out.table = String(e.message); }
+  await app.db("only").exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+  await app.db.only.table("items").create({ id: 1, name: "explicit-named" });
+  out.name = (await app.db.only.table("items").first()).name;
+  return out;
+});`
+	writeFiles(t, siteDir, files)
+	outDir := filepath.Join(root, "testsite")
+	if err := generateSite(siteDir, outDir); err != nil {
+		t.Fatalf("generateSite explicit false: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
+		t.Fatal(err)
+	}
+	cfg := meta.Databases["only"]
+	if cfg == nil || cfg.Default {
+		t.Fatalf("generated site.json must keep explicit default=false: %#v", meta.Databases)
+	}
+	h := newTestServer(t, root).Handler()
+	rec := doRequest(h, http.MethodGet, "test.example.com", "/api/init", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("explicit default=false /api/init => %d %q", rec.Code, rec.Body.String())
+	}
+	got := decodeRuntimeJSON(t, rec)
+	if got["explicit"] != "object" || got["name"] != "explicit-named" {
+		t.Fatalf("explicit named access = %#v", got)
+	}
+	for _, key := range []string{"call", "table"} {
+		msg, _ := got[key].(string)
+		if !strings.Contains(msg, "未配置默认数据库连接") {
+			t.Fatalf("explicit default=false %s should throw missing-default error: %#v", key, got)
+		}
 	}
 }
 
@@ -392,6 +441,45 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 		got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/read", "", ""))
 		if got["name"] != "good-read" {
 			t.Fatalf("one bad replica should fall through to good replica: %#v", got)
+		}
+	})
+
+	t.Run("replica-query-error-tries-next-replica-and-all-query-errors-fallback", func(t *testing.T) {
+		badQueryDSN := sqliteFileDSN(dir, "bad_query.db")
+		t.Setenv("BAD_QUERY_DSN", badQueryDSN)
+		execSQLiteStatements(t, badQueryDSN, "CREATE TABLE other (id INTEGER PRIMARY KEY)")
+		rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{
+			"index.js": `app.get("/api/read", async function () { return { name: (await app.db.table("items").first()).name }; });`,
+		}), func(c *runtimeConfig) {
+			c.Databases = map[string]*SiteDatabaseConfig{
+				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_QUERY_DSN", "GOOD_READ_DSN"}, true),
+			}
+		})
+		got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/read", "", ""))
+		if got["name"] != "good-read" {
+			t.Fatalf("query-error replica should fall through to next replica: %#v", got)
+		}
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		rt2 := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{
+			"index.js": `app.get("/api/read", async function () { return { name: (await app.db.table("items").first()).name }; });`,
+		}), func(c *runtimeConfig) {
+			c.Logger = logger
+			c.Databases = map[string]*SiteDatabaseConfig{
+				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_QUERY_DSN", "BAD_QUERY_DSN"}, true),
+			}
+		})
+		got = decodeRuntimeJSON(t, runtimeRequest(rt2, http.MethodGet, "/api/read", "", ""))
+		if got["name"] != "primary" {
+			t.Fatalf("all query-error replicas should fallback primary: %#v", got)
+		}
+		out := logBuf.String()
+		if !strings.Contains(out, "只读数据库连接失败，回退主库") || !strings.Contains(out, "err=read_failed") {
+			t.Fatalf("fallback query-error log missing sanitized summary:\n%s", out)
+		}
+		if strings.Contains(out, "no such table") || strings.Contains(out, "items") {
+			t.Fatalf("fallback log should not include raw SQL error detail:\n%s", out)
 		}
 	})
 

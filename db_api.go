@@ -68,7 +68,7 @@ func (inst *runtimeInstance) newCallableDBApp(defaultConn *goja.Object, connsObj
     return defaultConn;
   }
   function db(name) {
-    if (arguments.length === 0 || name === undefined || name === null) {
+    if (arguments.length === 0) {
       return requireDefault();
     }
     var key = String(name);

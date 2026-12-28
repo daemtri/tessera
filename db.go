@@ -105,6 +105,12 @@ func newRuntimeDatabases(cfgs map[string]*SiteDatabaseConfig, siteID string, log
 		namesList: names,
 	}
 	for _, name := range names {
+		if !databaseNameRe.MatchString(name) || reservedDatabaseNames[name] {
+			if log != nil {
+				log.Error("数据库连接名无效，已忽略", "site", siteID, "name", name)
+			}
+			continue
+		}
 		cfg := normalizeSiteDatabaseConfig(cfgs[name])
 		conn := &dbConnection{
 			name:      name,
@@ -117,14 +123,37 @@ func newRuntimeDatabases(cfgs map[string]*SiteDatabaseConfig, siteID string, log
 			conn.readPools = append(conn.readPools, &dbPool{envName: env})
 		}
 		m.conns[name] = conn
-		if cfg.Default && m.defaultName == "" {
-			m.defaultName = name
+		if cfg.Default {
+			if m.defaultName != "" {
+				if log != nil {
+					log.Error("站点存在多个默认数据库连接，仅使用先到配置", "site", siteID, "first", m.defaultName, "second", name)
+				}
+			} else {
+				m.defaultName = name
+			}
 		}
 	}
-	if m.defaultName == "" && len(names) == 1 {
-		m.defaultName = names[0]
+	if len(m.conns) == 0 {
+		return nil
 	}
 	return m
+}
+
+func dbErrorSummary(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "DSN 环境变量") || strings.Contains(msg, "未设置"):
+		return "dsn_env_missing"
+	case strings.Contains(msg, "打开数据库失败") || strings.Contains(msg, "不支持的数据库驱动") || strings.Contains(msg, "获取数据库连接池失败"):
+		return "open_failed"
+	case strings.Contains(msg, "数据库已关闭"):
+		return "closed"
+	default:
+		return "read_failed"
+	}
 }
 
 func (m *runtimeDatabases) names() []string {
@@ -301,7 +330,7 @@ func (c *dbConnection) runRead(ctx context.Context, fn func(*gorm.DB) (any, erro
 		lastErr = errors.New("只读连接均不可用")
 	}
 	if c.log != nil {
-		c.log.Warn("只读数据库连接失败，回退主库", "site", c.siteID, "connection", c.name, "err", lastErr)
+		c.log.Warn("只读数据库连接失败，回退主库", "site", c.siteID, "connection", c.name, "err", dbErrorSummary(lastErr))
 	}
 	return c.runWrite(ctx, fn)
 }

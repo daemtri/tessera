@@ -448,7 +448,7 @@ type runtimeInstance struct {
 }
 
 func normalizeRuntimeDatabases(cfg runtimeConfig) map[string]*SiteDatabaseConfig {
-	if len(cfg.Databases) > 0 {
+	if cfg.Databases != nil {
 		return cfg.Databases
 	}
 	if cfg.Database != nil {

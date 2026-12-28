@@ -452,9 +452,6 @@ dsn_env = "ANALYTICS_DSN"
 		t.Fatalf("analytics config = %#v", analytics)
 	}
 	raw := readFile(t, filepath.Join(outDir, "site.json"))
-	if strings.Contains(raw, `"dsn"`) || strings.Contains(raw, "MAIN_DSN\"") == false {
-		// dsn_env name must be present; value must not appear as dsn
-	}
 	if strings.Contains(raw, `"dsn"`) {
 		t.Fatalf("site.json must not contain dsn value: %s", raw)
 	}
