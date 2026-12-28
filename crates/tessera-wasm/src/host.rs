@@ -480,14 +480,7 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
             inner: Arc::new(Inner { site_id, shutdown }),
             tx,
         })),
-        Ok(Err(err)) => {
-            tracing::error!(
-                site = %site_id,
-                error = %err,
-                "failed to load wasm runtime"
-            );
-            Err(err)
-        }
+        Ok(Err(err)) => Err(err),
         Err(_) => Err(WasmError::Runtime(
             "wasm worker exited during initialization".to_string(),
         )),

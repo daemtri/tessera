@@ -11,7 +11,6 @@ use tokio::sync::oneshot;
 use crate::JsConfig;
 use crate::JsError;
 use crate::context::JsEngine;
-use crate::response::truncate_chars;
 
 enum JsCommand {
     Request {
@@ -101,14 +100,7 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
             let inner = Arc::new(Inner { site_id, shutdown });
             Ok(Arc::new(JsHandle { inner, tx }))
         }
-        Ok(Err(err)) => {
-            tracing::error!(
-                site = %site_id,
-                error = %truncate_chars(&err.to_string(), 300),
-                "failed to load js runtime"
-            );
-            Err(err)
-        }
+        Ok(Err(err)) => Err(err),
         Err(_) => Err(JsError::Runtime(
             "js worker exited during initialization".to_string(),
         )),
