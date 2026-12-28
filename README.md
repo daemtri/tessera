@@ -871,7 +871,12 @@ server {
   - `/`、`/about`、`/contact`、`/privacy` 200 且包含公司名称/ICP 备案号（来自 `lib/site-data.js`）；`/nope` 404 自定义模板；`/api/healthz` 返回 `version:1.7.0`；
   - `dist/sites/guizhouxinfu/lib/` 含 `contact.js`、`pages.js`、`site-data.js`；`site.json` 无 `data` 字段。
 
-2026-12-28 线上部署验证（v1.7.0）：待执行（部署后在本节记录二进制/站点包 SHA256、页面/404/静态安全/文案、`site-data.js` 静态 404 与线上表单 SQLite 写入验证结果）。
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.7.0** 并验证：
+
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `C9CD3E00FD89BBDEC5F78DD9ACE7229907470351A5A52D0CD248733F286A501E`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `B989604362571BAC0EDFE988A7558F0D82CB8A295730B60246B47CAC2D1543B2`）；`site.json` 仅含 `id/hosts/default/base_url/asset_version/databases`（无 `data` 字段），`lib/site-data.js` 已随站点部署；`config.toml`、`aliyun.env`、`data/` 中 SSL 与 `contact.db` 保持不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.7.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.7.0`；`journalctl` 警告级别无记录。
+- 页面与解耦验证：`https://guizhouxinfu.com/api/healthz` 200 `{"ok":true,"service":"xinfu-site","version":"1.7.0",...}`；`/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 均 200 且均包含公司名称与 ICP 备案号（来自 `lib/site-data.js` 经 `lib/pages.js` 渲染）；`/nope` 404 自定义模板；`/lib/site-data.js` 与 `/site.json` 均 404。
+- 线上数据与证书：`/mnt/app/website/data/contact.db` 的 `contact_messages` 既有 4 条记录完整保留；ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）。
 
 2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.6.0** 并验证：
 
