@@ -5,11 +5,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 )
+
+const maxProxyDurationMs = int64(math.MaxInt64 / 1_000_000)
 
 var proxyStandardMethods = map[string]bool{
 	http.MethodGet: true, http.MethodHead: true, http.MethodPost: true, http.MethodPut: true,
@@ -513,6 +516,9 @@ func parseProxyConfig(pattern string, raw map[string]any) (*proxyConfig, error) 
 				if n < min {
 					return fmt.Errorf("healthCheck.%s 必须 >= %d", key, min)
 				}
+				if (key == "intervalMs" || key == "timeoutMs") && int64(n) > maxProxyDurationMs {
+					return fmt.Errorf("healthCheck.%s 过大", key)
+				}
 				switch key {
 				case "intervalMs":
 					cfg.HealthCheck.IntervalMs = n
@@ -654,6 +660,9 @@ func parseProxyConfig(pattern string, raw map[string]any) (*proxyConfig, error) 
 				if err != nil || n <= 0 {
 					return nil, fmt.Errorf("timeouts.%s 必须是正整数", key)
 				}
+				if int64(n) > maxProxyDurationMs {
+					return nil, fmt.Errorf("timeouts.%s 过大", key)
+				}
 				*dst = n
 			}
 		}
@@ -706,6 +715,9 @@ func parseProxyConfig(pattern string, raw map[string]any) (*proxyConfig, error) 
 			if err != nil || n < 0 {
 				return nil, errors.New("retry.backoffMs 必须是非负整数")
 			}
+			if int64(n) > maxProxyDurationMs/10 {
+				return nil, errors.New("retry.backoffMs 过大")
+			}
 			cfg.Retry.BackoffMs = n
 		}
 	}
@@ -753,6 +765,9 @@ func parseProxyConfig(pattern string, raw map[string]any) (*proxyConfig, error) 
 			n, err := proxyInt(v, "streaming.flushIntervalMs")
 			if err != nil || n < -1 {
 				return nil, errors.New("streaming.flushIntervalMs 必须 >= -1")
+			}
+			if n > 0 && int64(n) > maxProxyDurationMs {
+				return nil, errors.New("streaming.flushIntervalMs 过大")
 			}
 			cfg.Streaming.FlushIntervalMs = n
 		}

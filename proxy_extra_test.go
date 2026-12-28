@@ -866,10 +866,10 @@ func TestProxyRuntimeStopCancelsInflightRequest(t *testing.T) {
 		"site.json": string(metaRaw),
 	})
 	rt := loadTestRuntime(t, dir)
-	reqDone := make(chan struct{})
+	reqDone := make(chan int, 1)
 	go func() {
-		_ = runtimeRequest(rt, "GET", "/api/slow", "", "")
-		close(reqDone)
+		rec := runtimeRequest(rt, "GET", "/api/slow", "", "")
+		reqDone <- rec.Code
 	}()
 	select {
 	case <-started:
@@ -893,9 +893,113 @@ func TestProxyRuntimeStopCancelsInflightRequest(t *testing.T) {
 		t.Fatal("in-flight upstream request was not canceled on runtime stop")
 	}
 	select {
-	case <-reqDone:
+	case code := <-reqDone:
+		if code != http.StatusBadGateway {
+			t.Fatalf("cancelled proxy request status = %d, want 502", code)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("old proxy handler did not return")
+	}
+}
+
+func TestProxyUpgradeErrorReleasesUpstream(t *testing.T) {
+	upstreamClosed := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: other\r\nConnection: Upgrade\r\n\r\n")
+		_ = rw.Flush()
+		buf := make([]byte, 1)
+		_, _ = rw.Read(buf)
+		close(upstreamClosed)
+	}))
+	t.Cleanup(up.Close)
+	rt := loadProxyScript(t, "/ws", map[string]any{"upstreams": []any{up.URL}}, "")
+	req := httptest.NewRequest("GET", "http://test.local/ws/x", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	rec := httptest.NewRecorder()
+	rt.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("mismatched upgrade status = %d, body=%q", rec.Code, rec.Body.String())
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream connection was not closed after 101 upgrade error")
+	}
+	rt.mu.RLock()
+	inst := rt.active
+	rt.mu.RUnlock()
+	if inst == nil || len(inst.proxies) != 1 {
+		t.Fatal("missing proxy runtime")
+	}
+	if got := inst.proxies[0].upstreams[0].inflight.Load(); got != 0 {
+		t.Fatalf("upstream inflight = %d, want 0", got)
+	}
+}
+
+func TestProxyGzipStreamingFlushThroughSiteServer(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, "chunk-1")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "chunk-2")
+	}))
+	t.Cleanup(up.Close)
+	root := t.TempDir()
+	writeSite(t, root, "gzstream", SiteRuntimeMeta{Hosts: []string{"gzstream.local"}}, map[string]string{
+		"index.js": fmt.Sprintf(`app.proxy("/stream", { upstreams: [%q], streaming: { flushIntervalMs: 20 } });`, up.URL),
+	})
+	srv := newTestServer(t, root)
+	live := httptest.NewServer(srv.Handler())
+	t.Cleanup(live.Close)
+	defer close(release)
+	req, _ := http.NewRequest("GET", live.URL+"/stream/x", nil)
+	req.Host = "gzstream.local"
+	req.Header.Set("Accept-Encoding", "gzip")
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q", got)
+	}
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	buf := make([]byte, len("chunk-1"))
+	readCh := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(gz, buf)
+		readCh <- err
+	}()
+	select {
+	case err := <-readCh:
+		if err != nil || string(buf) != "chunk-1" {
+			t.Fatalf("gzip streaming first chunk = %q err=%v", string(buf), err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("gzip streaming response was buffered")
 	}
 }
 

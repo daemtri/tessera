@@ -498,7 +498,8 @@ func (inst *runtimeInstance) newCryptoModule() (goja.Value, error) {
 			s = new(big.Int).SetBytes(sig[size:])
 		case "der":
 			var parsed struct{ R, S *big.Int }
-			if _, err := asn1.Unmarshal(sig, &parsed); err != nil {
+			rest, err := asn1.Unmarshal(sig, &parsed)
+			if err != nil || len(rest) != 0 {
 				return inst.vm.ToValue(false)
 			}
 			r, s = parsed.R, parsed.S

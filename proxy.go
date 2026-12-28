@@ -201,18 +201,25 @@ func (r *proxyRoute) probeUpstream(ctx context.Context, up *proxyUpstream) {
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
 	ok := false
 	if err == nil {
-		client := &http.Client{Transport: r.transport}
+		client := &http.Client{
+			Transport: r.transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		resp, err := client.Do(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			if len(hc.ExpectedStatus) == 0 {
-				ok = resp.StatusCode >= 200 && resp.StatusCode < 300
-			} else {
-				for _, code := range hc.ExpectedStatus {
-					if resp.StatusCode == code {
-						ok = true
-						break
+			if readErr == nil {
+				if len(hc.ExpectedStatus) == 0 {
+					ok = resp.StatusCode >= 200 && resp.StatusCode < 300
+				} else {
+					for _, code := range hc.ExpectedStatus {
+						if resp.StatusCode == code {
+							ok = true
+							break
+						}
 					}
 				}
 			}
@@ -361,6 +368,7 @@ func (r *proxyRoute) rewriteRequest(pr *httputil.ProxyRequest) {
 	}
 	out.Header.Set("X-Forwarded-Proto", proto)
 	out.Header.Set("X-Forwarded-Host", in.Host)
+	removeProxyPrefixHeaders(out.Header)
 
 	applyProxyHeaderRules(out.Header, r.cfg.RequestHeaders)
 	if r.cfg.PreserveHost {
@@ -392,7 +400,16 @@ func applyProxyHeaderRules(h http.Header, rules proxyHeaderRules) {
 	}
 }
 
+func removeProxyPrefixHeaders(h http.Header) {
+	for key := range h {
+		if strings.HasPrefix(strings.ToLower(key), "proxy-") {
+			delete(h, key)
+		}
+	}
+}
+
 func (r *proxyRoute) modifyResponse(resp *http.Response) error {
+	removeProxyPrefixHeaders(resp.Header)
 	applyProxyHeaderRules(resp.Header, r.cfg.ResponseHeader)
 	return nil
 }
@@ -402,7 +419,7 @@ func (r *proxyRoute) handleProxyError(w http.ResponseWriter, req *http.Request, 
 		writeRuntimeJSONError(w, http.StatusRequestEntityTooLarge, "请求内容过大")
 		return
 	}
-	if req.Context().Err() != nil {
+	if req.Context().Err() != nil && r.ctx.Err() == nil {
 		return
 	}
 	upstream := ""
@@ -479,11 +496,50 @@ func (b *proxyTrackingBody) Close() error {
 	return err
 }
 
+type proxyRequestState struct {
+	mu      sync.Mutex
+	closers []func()
+	closed  bool
+}
+
+func (s *proxyRequestState) addCloser(fn func()) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		fn()
+		return
+	}
+	s.closers = append(s.closers, fn)
+	s.mu.Unlock()
+}
+
+func (s *proxyRequestState) closeAll() {
+	s.mu.Lock()
+	fns := s.closers
+	s.closers = nil
+	s.closed = true
+	s.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+type proxyRequestStateKey struct{}
+
 func (r *proxyRoute) wrapResponseBody(resp *http.Response, release func()) {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
-			resp.Body = &proxyTrackingUpgradeRW{ReadWriteCloser: rwc, release: release}
+			wrapped := &proxyTrackingUpgradeRW{ReadWriteCloser: rwc, release: release}
+			resp.Body = wrapped
+			if resp.Request != nil {
+				if state, ok := resp.Request.Context().Value(proxyRequestStateKey{}).(*proxyRequestState); ok && state != nil {
+					state.addCloser(func() { _ = wrapped.Close() })
+				}
+			}
 			return
+		}
+		if resp.Body != nil {
+			_ = resp.Body.Close()
 		}
 		release()
 		return
@@ -690,11 +746,13 @@ func (r *proxyRoute) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	stop := context.AfterFunc(r.ctx, cancel)
+	state := &proxyRequestState{}
 	defer func() {
+		state.closeAll()
 		stop()
 		cancel()
 	}()
-	req = req.WithContext(ctx)
+	req = req.WithContext(context.WithValue(ctx, proxyRequestStateKey{}, state))
 
 	if req.ContentLength > r.cfg.MaxBodyBytes {
 		writeRuntimeJSONError(w, http.StatusRequestEntityTooLarge, "请求内容过大")
@@ -738,12 +796,24 @@ func (r *proxyRoute) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func validateProxyConfigValue(v any, path string) error {
+	nodes := 0
+	return validateProxyConfigValueDepth(v, path, 0, &nodes)
+}
+
+func validateProxyConfigValueDepth(v any, path string, depth int, nodes *int) error {
+	if depth > 64 {
+		return fmt.Errorf("%s 嵌套过深或包含循环引用", path)
+	}
+	(*nodes)++
+	if *nodes > 10000 {
+		return fmt.Errorf("%s 配置项过多", path)
+	}
 	switch x := v.(type) {
 	case nil, bool, string, int, int32, int64, float64:
 		return nil
 	case []any:
 		for i, item := range x {
-			if err := validateProxyConfigValue(item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := validateProxyConfigValueDepth(item, fmt.Sprintf("%s[%d]", path, i), depth+1, nodes); err != nil {
 				return err
 			}
 		}
@@ -752,7 +822,7 @@ func validateProxyConfigValue(v any, path string) error {
 		return nil
 	case map[string]any:
 		for key, item := range x {
-			if err := validateProxyConfigValue(item, path+"."+key); err != nil {
+			if err := validateProxyConfigValueDepth(item, path+"."+key, depth+1, nodes); err != nil {
 				return err
 			}
 		}
@@ -760,6 +830,18 @@ func validateProxyConfigValue(v any, path string) error {
 	default:
 		return fmt.Errorf("%s 包含不支持的值类型 %T（仅支持纯配置值，不支持函数等）", path, v)
 	}
+}
+
+func proxyPathIsSafe(path string) bool {
+	if strings.ContainsAny(path, "\\\x00") {
+		return false
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (inst *runtimeInstance) registerProxy(pattern string, raw map[string]any) error {
@@ -785,6 +867,9 @@ func (inst *runtimeInstance) matchProxy(req *http.Request) *proxyRoute {
 	path := req.URL.Path
 	if path == "" {
 		path = "/"
+	}
+	if !proxyPathIsSafe(path) {
+		return nil
 	}
 	var bestPrefix *proxyRoute
 	var firstRegex *proxyRoute

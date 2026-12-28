@@ -496,6 +496,60 @@ app.get("/confusion", function () { return { verify: attempt(), sign: signPem() 
 	}
 }
 
+func TestHTTPEmptyGzipResponse(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/empty-gzip", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	script := `
+var http = require("http");
+var base = app.settings.baseUrl;
+app.get("/empty", async function () {
+  var r = await http.get(base + "/empty-gzip");
+  var h = await http.head(base + "/empty-gzip");
+  return { status: r.status, body: r.body, bytes: r.bytes, headStatus: h.status };
+});`
+	rt := loadRuntimeWithSettings(t, script, map[string]any{"baseUrl": srv.URL})
+	rec := runtimeRequest(rt, http.MethodGet, "/empty", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty gzip status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeRuntimeJSON(t, rec)
+	if got["status"] != float64(200) || got["body"] != "" || got["bytes"] != float64(0) || got["headStatus"] != float64(200) {
+		t.Fatalf("empty gzip response = %#v", got)
+	}
+}
+
+func TestJWTMalformedClaimsAndDecodeValidation(t *testing.T) {
+	script := `
+var jwt = require("jwt");
+function rejects(fn) { try { fn(); return false; } catch (e) { return true; } }
+app.get("/jwt-check", function () {
+  return {
+    expString: rejects(function () { jwt.verify(jwt.sign({ sub: "u", exp: "0" }, "secret"), "secret"); }),
+    expNull: rejects(function () { jwt.verify(jwt.sign({ sub: "u", exp: null }, "secret"), "secret"); }),
+    nbfString: rejects(function () { jwt.verify(jwt.sign({ sub: "u", nbf: "future" }, "secret"), "secret"); }),
+    expNow: rejects(function () { jwt.verify(jwt.sign({ sub: "u" }, "secret", { expiresIn: 0 }), "secret"); }),
+    badSigDecode: rejects(function () { jwt.decode("e30.e30.!!!"); }),
+    goodDecode: jwt.decode("e30.e30.").sub === undefined
+  };
+});`
+	rt := loadRuntimeWithSettings(t, script, nil)
+	rec := runtimeRequest(rt, http.MethodGet, "/jwt-check", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("jwt check status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeRuntimeJSON(t, rec)
+	for _, key := range []string{"expString", "expNull", "nbfString", "expNow", "badSigDecode", "goodDecode"} {
+		if got[key] != true {
+			t.Fatalf("jwt check %s = %#v (all=%#v)", key, got[key], got)
+		}
+	}
+}
+
 func writeKeyFiles(t *testing.T, dir string, files map[string][]byte) {
 	t.Helper()
 	for name, data := range files {

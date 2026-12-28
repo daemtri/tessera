@@ -331,13 +331,23 @@ func (inst *runtimeInstance) newJWTModule() (goja.Value, error) {
 			tolerance = t
 		}
 		ignoreExp, _ := opts["ignoreExpiration"].(bool)
-		if !ignoreExp {
-			if exp, ok := jwtNumericClaim(payload["exp"]); ok && now-tolerance > exp {
+		if rawExp, exists := payload["exp"]; exists {
+			exp, ok := jwtNumericClaim(rawExp)
+			if !ok {
+				throw(errors.New("JWT exp 必须是数字"))
+			}
+			if !ignoreExp && now >= exp && (tolerance == 0 || now > exp+tolerance) {
 				throw(errors.New("JWT 已过期"))
 			}
 		}
-		if nbf, ok := jwtNumericClaim(payload["nbf"]); ok && now+tolerance < nbf {
-			throw(errors.New("JWT 尚未生效"))
+		if rawNbf, exists := payload["nbf"]; exists {
+			nbf, ok := jwtNumericClaim(rawNbf)
+			if !ok {
+				throw(errors.New("JWT nbf 必须是数字"))
+			}
+			if now+tolerance < nbf {
+				throw(errors.New("JWT 尚未生效"))
+			}
 		}
 		if v, ok := opts["issuer"]; ok && v != nil {
 			want, ok := v.(string)
@@ -373,13 +383,13 @@ func (inst *runtimeInstance) newJWTModule() (goja.Value, error) {
 		if err != nil {
 			throw(err)
 		}
-		complete, _ := opts["complete"].(bool)
-		if !complete {
-			return inst.vm.ToValue(payload)
-		}
 		sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 		if err != nil {
 			throw(errors.New("JWT 签名编码无效"))
+		}
+		complete, _ := opts["complete"].(bool)
+		if !complete {
+			return inst.vm.ToValue(payload)
 		}
 		res := inst.vm.NewObject()
 		_ = res.Set("header", header)

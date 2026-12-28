@@ -106,6 +106,18 @@ func TestProxyConfigValidationAndLoadErrors(t *testing.T) {
 		{name: "health interval", pattern: "/api", mutate: func(c map[string]any) {
 			c["healthCheck"] = map[string]any{"enabled": true, "intervalMs": 10}
 		}, want: "intervalMs"},
+		{name: "health interval overflow", pattern: "/api", mutate: func(c map[string]any) {
+			c["healthCheck"] = map[string]any{"enabled": true, "intervalMs": 999999999999999}
+		}, want: "过大"},
+		{name: "timeout overflow", pattern: "/api", mutate: func(c map[string]any) {
+			c["timeouts"] = map[string]any{"responseMs": 999999999999999}
+		}, want: "过大"},
+		{name: "stream flush overflow", pattern: "/api", mutate: func(c map[string]any) {
+			c["streaming"] = map[string]any{"flushIntervalMs": 999999999999999}
+		}, want: "过大"},
+		{name: "backoff overflow", pattern: "/api", mutate: func(c map[string]any) {
+			c["retry"] = map[string]any{"backoffMs": 999999999999999}
+		}, want: "过大"},
 		{name: "rewrite unknown field", pattern: "/api", mutate: func(c map[string]any) {
 			c["rewrite"] = map[string]any{"x": 1}
 		}, want: "未知字段"},
@@ -170,6 +182,13 @@ func TestProxyConfigValidationAndLoadErrors(t *testing.T) {
 		err := proxyLoadError(t, `app.proxy("/api", { upstreams: [function () {}] });`)
 		if err == nil || !strings.Contains(err.Error(), "不支持") {
 			t.Fatalf("function config error = %v", err)
+		}
+	})
+	t.Run("cyclic config rejected without crash", func(t *testing.T) {
+		cfgRaw, _ := json.Marshal(minimalProxyCfg(validUp))
+		err := proxyLoadError(t, fmt.Sprintf(`var c = %s; c.self = c; app.proxy("/api", c);`, cfgRaw))
+		if err == nil || (!strings.Contains(err.Error(), "循环引用") && !strings.Contains(err.Error(), "嵌套过深")) {
+			t.Fatalf("cyclic config error = %v", err)
 		}
 	})
 	t.Run("duplicate pattern", func(t *testing.T) {

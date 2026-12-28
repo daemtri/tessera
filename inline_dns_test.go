@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -83,6 +84,9 @@ driver = "local"
 		"bad-endpoint":      base + "[site.certificates.website.dns]\ntype = \"aliyun\"\nendpoint = \"ftp://alidns.example.com\"\n" + deploy,
 		"bad-ttl-small":     base + "[site.certificates.website.dns]\ntype = \"aliyun\"\nttl = 59\n" + deploy,
 		"bad-ttl-large":     base + "[site.certificates.website.dns]\ntype = \"aliyun\"\nttl = 86401\n" + deploy,
+		"zero-ttl":          base + "[site.certificates.website.dns]\ntype = \"aliyun\"\nttl = 0\n" + deploy,
+		"empty-env":         base + "[site.certificates.website.dns]\ntype = \"aliyun\"\naccess_key_id_env = \"\"\n" + deploy,
+		"empty-endpoint":    base + "[site.certificates.website.dns]\ntype = \"aliyun\"\nendpoint = \"\"\n" + deploy,
 		"unknown-dns-field": base + "[site.certificates.website.dns]\ntype = \"aliyun\"\nfoo = \"bar\"\n" + deploy,
 	}
 	for name, siteTOML := range cases {
@@ -128,6 +132,31 @@ func TestLoadSiteCertTargetsInlineDNSDefaults(t *testing.T) {
 	}
 	if !reflect.DeepEqual(targets[0].DNS, want) {
 		t.Fatalf("dns = %#v, want %#v", targets[0].DNS, want)
+	}
+}
+
+func TestLoadSiteCertTargetsRejectsExplicitZeroTTL(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "sitea")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{
+  "id": "sitea",
+  "hosts": ["example.com"],
+  "certificates": [{
+    "name": "website",
+    "zone": "example.com",
+    "domains": ["example.com"],
+    "dns": {"type": "aliyun", "ttl": 0},
+    "deploy": {"driver": "local"}
+  }]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "site.json"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSiteCertTargets(root); err == nil {
+		t.Fatal("expected explicit ttl=0 in site.json to be rejected")
 	}
 }
 

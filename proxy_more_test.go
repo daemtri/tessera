@@ -130,6 +130,7 @@ func TestProxyRewriteHeadersHostAndForwarding(t *testing.T) {
 				"X-Forwarded-Proto": r.Header.Values("X-Forwarded-Proto"),
 				"X-Forwarded-Host":  r.Header.Values("X-Forwarded-Host"),
 				"X-Hop":             r.Header.Values("X-Hop"),
+				"Proxy-Custom":      r.Header.Values("Proxy-Custom"),
 				"Connection":        r.Header.Values("Connection"),
 			},
 			Body: string(body),
@@ -140,6 +141,7 @@ func TestProxyRewriteHeadersHostAndForwarding(t *testing.T) {
 		w.Header().Set("X-Remove-Me", "gone")
 		w.Header().Set("X-Set-Me", "old")
 		w.Header().Set("X-Add-Me", "base")
+		w.Header().Set("Proxy-Custom-Resp", "leak")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, "upstream-body")
 	}))
@@ -182,12 +184,13 @@ func TestProxyRewriteHeadersHostAndForwarding(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 	req.Header.Set("Connection", "X-Hop")
 	req.Header.Set("X-Hop", "secret-hop")
+	req.Header.Set("Proxy-Custom", "leak")
 	rec := httptest.NewRecorder()
 	rt.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated || rec.Body.String() != "upstream-body" {
 		t.Fatalf("response => %d %q", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("X-Remove-Me") != "" || rec.Header().Get("X-Set-Me") != "new" {
+	if rec.Header().Get("X-Remove-Me") != "" || rec.Header().Get("X-Set-Me") != "new" || rec.Header().Get("Proxy-Custom-Resp") != "" {
 		t.Fatalf("response headers = %#v", rec.Header())
 	}
 	if got := rec.Header().Values("X-Add-Me"); len(got) != 2 || got[0] != "base" || got[1] != "extra" {
@@ -212,7 +215,7 @@ func TestProxyRewriteHeadersHostAndForwarding(t *testing.T) {
 	if fmt.Sprint(got.Query) != fmt.Sprint(wantQuery) {
 		t.Fatalf("upstream query = %#v, want %#v", got.Query, wantQuery)
 	}
-	if len(got.Headers["Authorization"]) != 0 || len(got.Headers["Cookie"]) != 0 || len(got.Headers["X-Hop"]) != 0 || len(got.Headers["Connection"]) != 0 {
+	if len(got.Headers["Authorization"]) != 0 || len(got.Headers["Cookie"]) != 0 || len(got.Headers["X-Hop"]) != 0 || len(got.Headers["Connection"]) != 0 || len(got.Headers["Proxy-Custom"]) != 0 {
 		t.Fatalf("sensitive/hop headers leaked: %#v", got.Headers)
 	}
 	if fmt.Sprint(got.Headers["X-Custom"]) != "[set1 set2]" {
@@ -227,6 +230,30 @@ func TestProxyRewriteHeadersHostAndForwarding(t *testing.T) {
 	}
 	if fmt.Sprint(got.Headers["X-Forwarded-Proto"]) != "[http]" || fmt.Sprint(got.Headers["X-Forwarded-Host"]) != "[Test.Example.com:8080]" {
 		t.Fatalf("forwarded proto/host = %#v / %#v", got.Headers["X-Forwarded-Proto"], got.Headers["X-Forwarded-Host"])
+	}
+}
+
+func TestProxyRejectsUnsafePaths(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "bad")
+	}))
+	t.Cleanup(up.Close)
+	rt := loadProxyScript(t, "/api", map[string]any{
+		"upstreams": []any{up.URL},
+		"rewrite":   map[string]any{"stripPrefix": "/api"},
+	}, "")
+	for _, target := range []string{"/api/../admin", "/api/%2e%2e/admin", "/api/a/../b", "/api/..%5cadmin", "/api/%2e%2e%2fadmin"} {
+		req := httptest.NewRequest("GET", "http://test.local"+target, nil)
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+		if hits.Load() != 0 {
+			t.Fatalf("unsafe path %q was forwarded to upstream", target)
+		}
+		if rec.Code == http.StatusOK && rec.Body.String() == "bad" {
+			t.Fatalf("unsafe path %q returned upstream response", target)
+		}
 	}
 }
 

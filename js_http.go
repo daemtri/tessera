@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -392,6 +393,7 @@ func doHTTPRequest(ctx context.Context, rawURL string, opts jsHTTPOptions) (map[
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsCfg
 	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -434,13 +436,23 @@ func doHTTPRequest(ctx context.Context, rawURL string, opts jsHTTPOptions) (map[
 	defer resp.Body.Close()
 
 	var reader io.Reader = resp.Body
-	if opts.Decompress && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-		gz, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			return nil, errors.New("HTTP gzip 响应解压失败")
+	if opts.Decompress && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") &&
+		req.Method != http.MethodHead && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified &&
+		resp.ContentLength != 0 {
+		br := bufio.NewReader(resp.Body)
+		if _, err := br.Peek(1); err != nil {
+			if !errors.Is(err, io.EOF) {
+				return nil, sanitizeHTTPError(err)
+			}
+			reader = bytes.NewReader(nil)
+		} else {
+			gz, err := gzip.NewReader(br)
+			if err != nil {
+				return nil, errors.New("HTTP gzip 响应解压失败")
+			}
+			defer gz.Close()
+			reader = gz
 		}
-		defer gz.Close()
-		reader = gz
 	}
 	limited := io.LimitReader(reader, opts.MaxResponseBytes+1)
 	data, err := io.ReadAll(limited)

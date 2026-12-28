@@ -123,6 +123,9 @@ func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
 		if err != nil {
 			return fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
 		}
+		if !databaseDSNEnvRe.MatchString(v) {
+			return fmt.Errorf("%s [site.certificates.%s].dns.%s 环境变量名 %q 无效", tomlPath, certName, key, v)
+		}
 		*dst = v
 		return nil
 	}
@@ -138,12 +141,22 @@ func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
 	if err := readEnv("secret_key_env", &dns.SecretKeyEnv); err != nil {
 		return SSLCertDNS{}, err
 	}
-	if err := readEnv("endpoint", &dns.Endpoint); err != nil {
-		return SSLCertDNS{}, err
+	if _, exists := table["endpoint"]; exists {
+		v, err := rawString(table, "endpoint", true)
+		if err != nil {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
+		}
+		if strings.TrimSpace(v) == "" {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.endpoint 不能为空", tomlPath, certName)
+		}
+		dns.Endpoint = v
 	}
 	if ttl, ok, err := rawOptionalInt(table, "ttl"); err != nil {
 		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
 	} else if ok {
+		if ttl < 60 || ttl > 86400 {
+			return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.ttl %d 必须在 60–86400 之间", tomlPath, certName, ttl)
+		}
 		dns.TTL = int64(ttl)
 	}
 	normalized, err := normalizeSSLCertDNSConfig(dns)

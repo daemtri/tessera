@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -106,6 +107,55 @@ app.get("/hang", function () { while (true) {} });
 	}
 }
 
+func TestServerRegistryKeepsOldRuntimeOnReloadFailure(t *testing.T) {
+	root := t.TempDir()
+	goodScript := `app.get("/api/settings", function () { return { v: app.settings.v }; });`
+	meta := SiteRuntimeMeta{
+		ID:       "site-a",
+		Hosts:    []string{"a.com"},
+		Settings: map[string]any{"v": "one"},
+	}
+	writeSite(t, root, "site-a", meta, map[string]string{"index.js": goodScript})
+	srv := newTestServer(t, root)
+	h := srv.Handler()
+	rec := doRequest(h, http.MethodGet, "a.com", "/api/settings", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"one"`) {
+		t.Fatalf("initial settings => %d %q", rec.Code, rec.Body.String())
+	}
+	oldRT := srv.registry.sites["site-a"].rt
+	triggerRescan := func() {
+		srv.registry.mu.Lock()
+		srv.registry.lastScan = time.Time{}
+		srv.registry.mu.Unlock()
+		_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil)
+	}
+	// Config change triggers rebuild, but invalid proxy config fails; keep old runtime/settings.
+	meta.Settings = map[string]any{"v": "two"}
+	writeSite(t, root, "site-a", meta, map[string]string{
+		"index.js": `app.proxy("/api", { upstreams: [function () {}] });`,
+	})
+	triggerRescan()
+	if got := srv.registry.sites["site-a"].rt; got != oldRT {
+		t.Fatal("failed rebuild replaced old runtime")
+	}
+	rec = doRequest(h, http.MethodGet, "a.com", "/api/settings", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"one"`) {
+		t.Fatalf("failed rebuild lost old settings => %d %q", rec.Code, rec.Body.String())
+	}
+	// Transient malformed site.json should preserve old runtime instead of dropping site.
+	if err := os.WriteFile(filepath.Join(root, "site-a", "site.json"), []byte("{broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	triggerRescan()
+	if got := srv.registry.sites["site-a"].rt; got != oldRT {
+		t.Fatal("malformed site.json dropped old runtime")
+	}
+	rec = doRequest(h, http.MethodGet, "a.com", "/api/settings", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"one"`) {
+		t.Fatalf("malformed site.json lost old service => %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestGenerateSiteRuntimeTimeoutInvalid(t *testing.T) {
 	for _, value := range []string{"5ms", "11m", "abc", "-1s", "0s"} {
 		siteTOML := "[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\nruntime_timeout = \"" + value + "\"\n\n[[site.domains]]\nhost = \"test.example.com\"\n"
@@ -140,10 +190,16 @@ app.get("/settings", function () {
   try { app.settings.apiBase = "changed"; } catch (e) {}
   try { app.settings.nested.n = 99; } catch (e) {}
   try { app.settings.list[0] = "z"; } catch (e) {}
+  try { app.settings = { apiBase: "replaced" }; } catch (e) {}
+  var strictAssign = false;
+  try { (function () { "use strict"; app.settings = {}; })(); } catch (e) { strictAssign = true; }
+  var desc = Object.getOwnPropertyDescriptor(app, "settings");
   return {
     before: before,
     after: app.settings.apiBase + "|" + app.settings.nested.n + "|" + app.settings.list.join(","),
-    frozen: Object.isFrozen(app.settings) && Object.isFrozen(app.settings.nested) && Object.isFrozen(app.settings.list)
+    frozen: Object.isFrozen(app.settings) && Object.isFrozen(app.settings.nested) && Object.isFrozen(app.settings.list),
+    settingsWritable: desc ? desc.writable : true,
+    strictAssign: strictAssign
   };
 });
 app.get("/hang", function () { while (true) {} });
@@ -157,7 +213,7 @@ app.get("/hang", function () { while (true) {} });
 		t.Fatalf("settings => %d %q", rec.Code, rec.Body.String())
 	}
 	got := decodeRuntimeJSON(t, rec)
-	if got["before"] != "https://api.example.com|1|a,b" || got["after"] != got["before"] || got["frozen"] != true {
+	if got["before"] != "https://api.example.com|1|a,b" || got["after"] != got["before"] || got["frozen"] != true || got["settingsWritable"] != false || got["strictAssign"] != true {
 		t.Fatalf("settings response = %#v", got)
 	}
 	start := time.Now()

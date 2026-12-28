@@ -62,6 +62,7 @@ type siteRuntime struct {
 	loadMu      sync.Mutex
 	mu          sync.RWMutex
 	active      *runtimeInstance
+	loadingInst *runtimeInstance
 	stopped     bool
 
 	watchMu   sync.Mutex
@@ -160,7 +161,23 @@ func (rt *siteRuntime) Load() error {
 	if err != nil {
 		return failWith(err)
 	}
+	rt.mu.Lock()
+	if rt.stopped {
+		rt.mu.Unlock()
+		inst.stop()
+		return errors.New("runtime stopped")
+	}
+	rt.loadingInst = inst
+	rt.mu.Unlock()
+	clearLoading := func() {
+		rt.mu.Lock()
+		if rt.loadingInst == inst {
+			rt.loadingInst = nil
+		}
+		rt.mu.Unlock()
+	}
 	if err := inst.loadScript(); err != nil {
+		clearLoading()
 		inst.stop()
 		files := append(baseWatchFiles, inst.loader.watchFiles()...)
 		failSnaps := make(map[string]string, len(baseSnaps)+len(inst.loader.snapshots))
@@ -177,6 +194,9 @@ func (rt *siteRuntime) Load() error {
 	attemptFiles := append(append(inst.loader.watchFiles(), templateFiles...), metaPath)
 
 	rt.mu.Lock()
+	if rt.loadingInst == inst {
+		rt.loadingInst = nil
+	}
 	if rt.stopped {
 		rt.mu.Unlock()
 		inst.stop()
@@ -286,11 +306,8 @@ func (rt *siteRuntime) StartWatcher() {
 	if interval <= 0 {
 		interval = time.Second
 	}
-	initial := rt.loadedFP
 	rt.watchMu.Unlock()
-	if initial == "" {
-		initial = rt.watchFingerprint()
-	}
+	initial := rt.watchFingerprint()
 	go rt.watchLoop(interval, initial, stopCh, doneCh)
 }
 
@@ -315,17 +332,10 @@ func (rt *siteRuntime) watchLoop(interval time.Duration, last string, stopCh, do
 				if !stopped {
 					rt.log.Error("站点 JS 热重载失败", "site", rt.cfg.SiteID, "err", err)
 				}
-				if fp := rt.loadedFingerprint(); fp != "" {
-					last = fp
-				} else {
-					last = rt.watchFingerprint()
-				}
+				last = rt.watchFingerprint()
 				continue
 			}
-			last = rt.loadedFingerprint()
-			if last == "" {
-				last = rt.watchFingerprint()
-			}
+			last = rt.watchFingerprint()
 		}
 	}
 }
@@ -372,8 +382,13 @@ func (rt *siteRuntime) Stop() {
 	}
 	rt.stopped = true
 	active := rt.active
+	loading := rt.loadingInst
 	rt.active = nil
+	rt.loadingInst = nil
 	rt.mu.Unlock()
+	if loading != nil {
+		loading.stop()
+	}
 	rt.stopWatcher()
 	if active != nil {
 		active.stop()
@@ -756,7 +771,7 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 	if err != nil {
 		return err
 	}
-	if err := set("settings", settingsVal); err != nil {
+	if err := appObj.DefineDataProperty("settings", settingsVal, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE); err != nil {
 		return err
 	}
 	if err := set("static", func(call goja.FunctionCall) goja.Value {

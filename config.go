@@ -26,7 +26,30 @@ type SSLCertDNS struct {
 	SecretIDEnv        string `json:"secret_id_env,omitempty"`
 	SecretKeyEnv       string `json:"secret_key_env,omitempty"`
 	Endpoint           string `json:"endpoint,omitempty"`
-	TTL                int64  `json:"ttl"`
+	TTL                int64  `json:"ttl,omitempty"`
+}
+
+func (d *SSLCertDNS) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if ttlRaw, ok := raw["ttl"]; ok {
+		var ttl int64
+		if err := json.Unmarshal(ttlRaw, &ttl); err != nil {
+			return fmt.Errorf("dns.ttl 必须是整数")
+		}
+		if ttl < 60 || ttl > 86400 {
+			return fmt.Errorf("dns.ttl %d 必须在 60–86400 之间", ttl)
+		}
+	}
+	type plain SSLCertDNS
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*d = SSLCertDNS(p)
+	return nil
 }
 
 type SSLCertDeploy struct {
