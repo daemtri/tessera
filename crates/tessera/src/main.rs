@@ -192,6 +192,18 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
     let listen = app.server.listen;
     let sites_root = app.sites.root.clone();
     let data_dir = app.server.data_dir.clone();
+    let ssl_targets = match tessera_ssl::collect_targets(&app) {
+        Ok(targets) => targets,
+        Err(err) => {
+            tracing::error!(error = %err, "auto ssl disabled: invalid certificate targets");
+            Vec::new()
+        }
+    };
+    let ssl_config = tessera_ssl::SslManagerConfig::new(
+        data_dir.clone(),
+        app.acme.email.clone(),
+        app.acme.directory.clone(),
+    );
     let config = HostConfig {
         listen,
         base_url: app.server.base_url,
@@ -209,9 +221,33 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
         data_dir = %data_dir.display(),
         "starting tessera"
     );
-    host.serve(shutdown_signal())
-        .await
-        .map_err(|err| err.to_string())
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let shutdown_cancel = cancel.clone();
+    let ssl_handle = if ssl_targets.is_empty() {
+        None
+    } else {
+        let manager = tessera_ssl::SslManager::new(ssl_config, ssl_targets);
+        let task_cancel = cancel.clone();
+        Some(tokio::spawn(async move { manager.run(task_cancel).await }))
+    };
+    let serve_result = host
+        .serve(async move {
+            shutdown_signal().await;
+            shutdown_cancel.cancel();
+        })
+        .await;
+    cancel.cancel();
+    if let Some(mut handle) = ssl_handle {
+        match tokio::time::timeout(Duration::from_secs(15), &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "ssl task failed"),
+            Err(_) => {
+                handle.abort();
+                tracing::warn!("ssl task did not stop within shutdown grace period");
+            }
+        }
+    }
+    serve_result.map_err(|err| err.to_string())
 }
 
 async fn shutdown_signal() {
@@ -261,7 +297,7 @@ fn check_command(args: CheckArgs) -> Result<(), String> {
         .take()
         .ok_or_else(|| "missing configuration context".to_string())?;
     apply_sites_dir(&mut app, args.sites_dir.as_deref())?;
-    let sites_root = app.sites.root;
+    let sites_root = app.sites.root.clone();
 
     let entries = std::fs::read_dir(&sites_root).map_err(|err| {
         format!(
@@ -291,6 +327,12 @@ fn check_command(args: CheckArgs) -> Result<(), String> {
         if let Err(err) = check_site_dir(&dir) {
             failures.push(format!("site {name}: {err}"));
         }
+    }
+    if args.site.is_none()
+        && failures.is_empty()
+        && let Err(err) = tessera_ssl::collect_targets(&app)
+    {
+        failures.push(format!("certificates: {err}"));
     }
     if !failures.is_empty() {
         return Err(failures.join("\n"));

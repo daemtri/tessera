@@ -1,5 +1,8 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_tessera"))
@@ -17,6 +20,76 @@ fn write_site(sites_root: &Path, id: &str, index_js: &str) -> PathBuf {
     .unwrap();
     std::fs::write(site.join("index.js"), index_js).unwrap();
     site
+}
+
+fn write_ssl_site(
+    sites_root: &Path,
+    id: &str,
+    host: &str,
+    listener: &str,
+    default: bool,
+) -> PathBuf {
+    let site = sites_root.join(id);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.js"),
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    )
+    .unwrap();
+    write_ssl_site_config(&site, id, host, listener, default);
+    site
+}
+
+fn write_ssl_site_config(site: &Path, id: &str, host: &str, listener: &str, default: bool) {
+    std::fs::write(
+        site.join("site.toml"),
+        format!(
+            r#"id = "{id}"
+base_url = "https://{host}"
+
+[[domains]]
+host = "{host}"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+
+[certificates.web.dns]
+type = "aliyun"
+
+[certificates.web.deploy]
+driver = "aliyun-alb"
+listener_id = "{listener}"
+region = "cn-hangzhou"
+default = {default}
+"#
+        ),
+    )
+    .unwrap();
+}
+
+fn ephemeral_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn http_healthz_ok(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let request =
+        format!("GET /api/healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    response
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(" 200 "))
 }
 
 fn assert_failed_cleanly(out: &Output) {
@@ -411,4 +484,120 @@ fn serve_rejects_invalid_cli_overrides_without_leaking_userinfo() {
         .output()
         .unwrap();
     assert_failed_cleanly(&out);
+}
+
+#[test]
+fn check_validates_global_alb_listener_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let cfg = root.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[server]\nlisten = \"127.0.0.1:0\"\n[sites]\nroot = \"sites\"\n",
+    )
+    .unwrap();
+    let alpha = write_ssl_site(&sites, "alpha", "alpha.example.com", "lsn-test", false);
+
+    // No default certificate on lsn-test => global check fails.
+    let out = bin()
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lsn-test"), "stderr={err}");
+    assert!(err.contains("default"), "stderr={err}");
+
+    // `check --site` checks only the site and is unaffected by global rules.
+    let out = bin()
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .args(["--site"])
+        .arg(&alpha)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Setting default = true satisfies the global rule.
+    write_ssl_site_config(&alpha, "alpha", "alpha.example.com", "lsn-test", true);
+    let out = bin()
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "check ok: 1 site(s)"
+    );
+
+    // A second site with its own default on the same listener fails.
+    write_ssl_site(&sites, "beta", "beta.example.com", "lsn-test", true);
+    let out = bin()
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lsn-test"), "stderr={err}");
+    assert!(err.contains("default"), "stderr={err}");
+}
+
+#[test]
+fn serve_disables_ssl_on_invalid_targets_but_serves_http() {
+    let root = tempfile::tempdir().unwrap();
+    let port = ephemeral_port();
+    let cfg = root.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{port}\"\nbase_url = \"http://127.0.0.1:{port}\"\n[acme]\nemail = \"ops@example.com\"\n[sites]\nroot = \"sites\"\n"
+        ),
+    )
+    .unwrap();
+    write_ssl_site(
+        &root.path().join("sites"),
+        "alpha",
+        "alpha.example.com",
+        "lsn-test",
+        false,
+    );
+
+    let mut child = bin()
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if http_healthz_ok(port) {
+            healthy = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let killed = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(healthy, "serve never became healthy; stderr={err}");
+    assert!(killed.is_ok(), "failed to kill serve child: {killed:?}");
+    assert!(err.contains("auto ssl disabled"), "stderr={err}");
 }

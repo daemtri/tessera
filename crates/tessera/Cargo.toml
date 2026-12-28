@@ -13,9 +13,11 @@ clap.workspace = true
 tessera-config = { path = "../tessera-config" }
 tessera-host = { path = "../tessera-host" }
 tessera-js = { path = "../tessera-js" }
+tessera-ssl = { path = "../tessera-ssl" }
 tessera-template = { path = "../tessera-template" }
 tessera-wasm = { path = "../tessera-wasm" }
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
