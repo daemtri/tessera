@@ -46,13 +46,14 @@ Cargo.toml                         # workspace
 crates/
   tessera-config/                  # config.toml / site.toml 解析、校验、默认值
   tessera-template/                # MiniJinja 加载、渲染上下文、自动转义
+  tessera-runtime/                 # 共享 RuntimeRequest/RuntimeResponse/SiteRuntime trait、静态文件服务
   tessera-js/                      # Boa 运行时、站点事件循环、CommonJS 加载、app/ctx
-  tessera-wasm/                    # Wasmtime 引擎/模块缓存、ABI、WASI、能力隔离、资源限制
-  tessera-host/                    # 站点 registry、Host 路由、静态文件、热重载、HTTP 中间件、CLI 校验
+  tessera-wasm/                    # Wasmtime 引擎/模块缓存、WASI Preview 2、能力隔离、资源限制
+  tessera-host/                    # 站点 registry、Host 路由、热重载、HTTP 中间件、CLI 校验辅助
   tessera/                         # 唯一 binary：参数解析、启动、信号与组件装配
 ```
 
-依赖方向：`tessera` → `tessera-host` → `tessera-js` / `tessera-wasm` / `tessera-template` / `tessera-config`；各运行时 crate 不实现 HTTP 路由或站点发现。
+依赖方向：`tessera` → `tessera-host` → `tessera-js` / `tessera-wasm` / `tessera-template` / `tessera-config`；`tessera-host` / `tessera-js` / `tessera-wasm` 共享 `tessera-runtime`；各运行时 crate 不实现站点发现或外层 HTTP 监听。
 
 ## 4. 应用配置与 CLI
 
