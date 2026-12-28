@@ -20,13 +20,13 @@ const (
 )
 
 type SSLCertDNS struct {
-	Type               string `json:"type"`
-	AccessKeyIDEnv     string `json:"access_key_id_env,omitempty"`
-	AccessKeySecretEnv string `json:"access_key_secret_env,omitempty"`
-	SecretIDEnv        string `json:"secret_id_env,omitempty"`
-	SecretKeyEnv       string `json:"secret_key_env,omitempty"`
-	Endpoint           string `json:"endpoint,omitempty"`
-	TTL                int64  `json:"ttl,omitempty"`
+	Type            string `json:"type"`
+	AccessKeyID     string `json:"access_key_id,omitempty"`
+	AccessKeySecret string `json:"access_key_secret,omitempty"`
+	SecretID        string `json:"secret_id,omitempty"`
+	SecretKey       string `json:"secret_key,omitempty"`
+	Endpoint        string `json:"endpoint,omitempty"`
+	TTL             int64  `json:"ttl,omitempty"`
 }
 
 func (d *SSLCertDNS) UnmarshalJSON(data []byte) error {
@@ -53,10 +53,12 @@ func (d *SSLCertDNS) UnmarshalJSON(data []byte) error {
 }
 
 type SSLCertDeploy struct {
-	Driver     string
-	ListenerID string
-	Region     string
-	Default    bool
+	Driver          string
+	ListenerID      string
+	Region          string
+	Default         bool
+	AccessKeyID     string
+	AccessKeySecret string
 }
 
 type SSLCertTarget struct {
@@ -95,18 +97,16 @@ func normalizeEndpoint(raw, fallback string) (string, error) {
 	return ep, nil
 }
 
+func validateSecretText(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if strings.ContainsAny(v, "\r\n\x00") {
+		return "", errors.New("密钥/凭据包含非法控制字符")
+	}
+	return v, nil
+}
+
 func normalizeSSLCertDNSConfig(d SSLCertDNS) (SSLCertDNS, error) {
 	typ := strings.ToLower(strings.TrimSpace(d.Type))
-	validateEnv := func(label, raw, fallback string) (string, error) {
-		env := strings.TrimSpace(raw)
-		if env == "" {
-			env = fallback
-		}
-		if !databaseDSNEnvRe.MatchString(env) {
-			return "", fmt.Errorf("%s %q 无效", label, raw)
-		}
-		return env, nil
-	}
 	ttl := d.TTL
 	if ttl == 0 {
 		ttl = 600
@@ -114,41 +114,47 @@ func normalizeSSLCertDNSConfig(d SSLCertDNS) (SSLCertDNS, error) {
 	if ttl < 60 || ttl > 86400 {
 		return SSLCertDNS{}, fmt.Errorf("ttl %d 必须在 60–86400 之间", ttl)
 	}
+	accessKeyID, err := validateSecretText(d.AccessKeyID)
+	if err != nil {
+		return SSLCertDNS{}, err
+	}
+	accessKeySecret, err := validateSecretText(d.AccessKeySecret)
+	if err != nil {
+		return SSLCertDNS{}, err
+	}
+	secretID, err := validateSecretText(d.SecretID)
+	if err != nil {
+		return SSLCertDNS{}, err
+	}
+	secretKey, err := validateSecretText(d.SecretKey)
+	if err != nil {
+		return SSLCertDNS{}, err
+	}
 	switch typ {
 	case "aliyun":
-		if strings.TrimSpace(d.SecretIDEnv) != "" || strings.TrimSpace(d.SecretKeyEnv) != "" {
-			return SSLCertDNS{}, errors.New("aliyun DNS provider 不支持 dnspod 字段 secret_id_env/secret_key_env")
-		}
-		idEnv, err := validateEnv("access_key_id_env", d.AccessKeyIDEnv, "ALIBABA_CLOUD_ACCESS_KEY_ID")
-		if err != nil {
-			return SSLCertDNS{}, err
-		}
-		secretEnv, err := validateEnv("access_key_secret_env", d.AccessKeySecretEnv, "ALIBABA_CLOUD_ACCESS_KEY_SECRET")
-		if err != nil {
-			return SSLCertDNS{}, err
+		if secretID != "" || secretKey != "" {
+			return SSLCertDNS{}, errors.New("aliyun DNS provider 不支持 dnspod 字段 secret_id/secret_key")
 		}
 		endpoint, err := normalizeEndpoint(d.Endpoint, alidnsEndpoint)
 		if err != nil {
 			return SSLCertDNS{}, err
 		}
-		return SSLCertDNS{Type: "aliyun", AccessKeyIDEnv: idEnv, AccessKeySecretEnv: secretEnv, Endpoint: endpoint, TTL: ttl}, nil
+		return SSLCertDNS{
+			Type: "aliyun", AccessKeyID: accessKeyID, AccessKeySecret: accessKeySecret,
+			Endpoint: endpoint, TTL: ttl,
+		}, nil
 	case "dnspod":
-		if strings.TrimSpace(d.AccessKeyIDEnv) != "" || strings.TrimSpace(d.AccessKeySecretEnv) != "" {
-			return SSLCertDNS{}, errors.New("dnspod DNS provider 不支持 aliyun 字段 access_key_id_env/access_key_secret_env")
-		}
-		idEnv, err := validateEnv("secret_id_env", d.SecretIDEnv, "TENCENTCLOUD_SECRET_ID")
-		if err != nil {
-			return SSLCertDNS{}, err
-		}
-		secretEnv, err := validateEnv("secret_key_env", d.SecretKeyEnv, "TENCENTCLOUD_SECRET_KEY")
-		if err != nil {
-			return SSLCertDNS{}, err
+		if accessKeyID != "" || accessKeySecret != "" {
+			return SSLCertDNS{}, errors.New("dnspod DNS provider 不支持 aliyun 字段 access_key_id/access_key_secret")
 		}
 		endpoint, err := normalizeEndpoint(d.Endpoint, dnspodEndpoint)
 		if err != nil {
 			return SSLCertDNS{}, err
 		}
-		return SSLCertDNS{Type: "dnspod", SecretIDEnv: idEnv, SecretKeyEnv: secretEnv, Endpoint: endpoint, TTL: ttl}, nil
+		return SSLCertDNS{
+			Type: "dnspod", SecretID: secretID, SecretKey: secretKey,
+			Endpoint: endpoint, TTL: ttl,
+		}, nil
 	default:
 		return SSLCertDNS{}, fmt.Errorf("dns.type %q 无效（支持 aliyun、dnspod）", d.Type)
 	}
@@ -431,11 +437,21 @@ func loadSiteCertTargets(sitesRoot string) ([]SSLCertTarget, error) {
 			if err != nil {
 				return nil, fmt.Errorf("站点 %s 的证书 %s dns 配置无效: %w", meta.ID, name, err)
 			}
+			deployAccessKeyID, err := validateSecretText(cert.Deploy.AccessKeyID)
+			if err != nil {
+				return nil, fmt.Errorf("站点 %s 的证书 %s deploy 凭据无效: %w", meta.ID, name, err)
+			}
+			deployAccessKeySecret, err := validateSecretText(cert.Deploy.AccessKeySecret)
+			if err != nil {
+				return nil, fmt.Errorf("站点 %s 的证书 %s deploy 凭据无效: %w", meta.ID, name, err)
+			}
 			deploy := SSLCertDeploy{
-				Driver:     strings.ToLower(strings.TrimSpace(cert.Deploy.Driver)),
-				ListenerID: strings.TrimSpace(cert.Deploy.ListenerID),
-				Region:     strings.TrimSpace(cert.Deploy.Region),
-				Default:    cert.Deploy.Default,
+				Driver:          strings.ToLower(strings.TrimSpace(cert.Deploy.Driver)),
+				ListenerID:      strings.TrimSpace(cert.Deploy.ListenerID),
+				Region:          strings.TrimSpace(cert.Deploy.Region),
+				Default:         cert.Deploy.Default,
+				AccessKeyID:     deployAccessKeyID,
+				AccessKeySecret: deployAccessKeySecret,
 			}
 			if deploy.Driver == "aliyun-alb" && deploy.Region == "" {
 				deploy.Region = defaultSSLRegion

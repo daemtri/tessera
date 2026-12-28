@@ -20,10 +20,12 @@ import (
 )
 
 type SiteCertificateDeployMeta struct {
-	Driver     string `json:"driver"`
-	ListenerID string `json:"listener_id,omitempty"`
-	Region     string `json:"region,omitempty"`
-	Default    bool   `json:"default,omitempty"`
+	Driver          string `json:"driver"`
+	ListenerID      string `json:"listener_id,omitempty"`
+	Region          string `json:"region,omitempty"`
+	Default         bool   `json:"default,omitempty"`
+	AccessKeyID     string `json:"access_key_id,omitempty"`
+	AccessKeySecret string `json:"access_key_secret,omitempty"`
 }
 
 type SiteCertificateMeta struct {
@@ -46,8 +48,8 @@ type SiteMeta struct {
 
 type SiteDatabaseConfig struct {
 	Driver          string   `json:"driver" toml:"driver"`
-	DSNEnv          string   `json:"dsn_env" toml:"dsn_env"`
-	ReadDSNEnvs     []string `json:"read_dsn_envs,omitempty" toml:"read_dsn_envs"`
+	DSN             string   `json:"dsn,omitempty" toml:"dsn"`
+	ReadDSNs        []string `json:"read_dsns,omitempty" toml:"read_dsns"`
 	Default         bool     `json:"default,omitempty" toml:"default"`
 	MaxOpenConns    int      `json:"max_open_conns" toml:"max_open_conns"`
 	MaxIdleConns    int      `json:"max_idle_conns" toml:"max_idle_conns"`
@@ -123,8 +125,8 @@ func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
 		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns 必须是表", tomlPath, certName)
 	}
 	allowed := map[string]bool{
-		"type": true, "access_key_id_env": true, "access_key_secret_env": true,
-		"secret_id_env": true, "secret_key_env": true, "endpoint": true, "ttl": true,
+		"type": true, "access_key_id": true, "access_key_secret": true,
+		"secret_id": true, "secret_key": true, "endpoint": true, "ttl": true,
 	}
 	keys := make([]string, 0, len(table))
 	for key := range table {
@@ -141,7 +143,7 @@ func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
 		return SSLCertDNS{}, fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
 	}
 	dns := SSLCertDNS{Type: typRaw}
-	readEnv := func(key string, dst *string) error {
+	readSecret := func(key string, dst *string) error {
 		if _, exists := table[key]; !exists {
 			return nil
 		}
@@ -149,22 +151,23 @@ func parseSiteDNSTable(tomlPath, certName string, raw any) (SSLCertDNS, error) {
 		if err != nil {
 			return fmt.Errorf("%s [site.certificates.%s].dns.%v", tomlPath, certName, err)
 		}
-		if !databaseDSNEnvRe.MatchString(v) {
-			return fmt.Errorf("%s [site.certificates.%s].dns.%s 环境变量名 %q 无效", tomlPath, certName, key, v)
+		v, err = validateSecretText(v)
+		if err != nil {
+			return fmt.Errorf("%s [site.certificates.%s].dns.%s 无效", tomlPath, certName, key)
 		}
 		*dst = v
 		return nil
 	}
-	if err := readEnv("access_key_id_env", &dns.AccessKeyIDEnv); err != nil {
+	if err := readSecret("access_key_id", &dns.AccessKeyID); err != nil {
 		return SSLCertDNS{}, err
 	}
-	if err := readEnv("access_key_secret_env", &dns.AccessKeySecretEnv); err != nil {
+	if err := readSecret("access_key_secret", &dns.AccessKeySecret); err != nil {
 		return SSLCertDNS{}, err
 	}
-	if err := readEnv("secret_id_env", &dns.SecretIDEnv); err != nil {
+	if err := readSecret("secret_id", &dns.SecretID); err != nil {
 		return SSLCertDNS{}, err
 	}
-	if err := readEnv("secret_key_env", &dns.SecretKeyEnv); err != nil {
+	if err := readSecret("secret_key", &dns.SecretKey); err != nil {
 		return SSLCertDNS{}, err
 	}
 	if _, exists := table["endpoint"]; exists {
@@ -208,6 +211,8 @@ func parseSiteDeploy(tomlPath, certName string, raw any) (SiteCertificateDeployM
 		allowed["listener_id"] = true
 		allowed["region"] = true
 		allowed["default"] = true
+		allowed["access_key_id"] = true
+		allowed["access_key_secret"] = true
 	case "local":
 	default:
 		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.driver %q 无效（支持 aliyun-alb、local）", tomlPath, certName, driverRaw)
@@ -241,7 +246,23 @@ func parseSiteDeploy(tomlPath, certName string, raw any) (SiteCertificateDeployM
 	if err != nil {
 		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
 	}
-	return SiteCertificateDeployMeta{Driver: driver, ListenerID: listenerID, Region: region, Default: def}, nil
+	accessKeyID, err := rawString(table, "access_key_id", false)
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
+	}
+	accessKeyID, err = validateSecretText(accessKeyID)
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.access_key_id 无效", tomlPath, certName)
+	}
+	accessKeySecret, err := rawString(table, "access_key_secret", false)
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
+	}
+	accessKeySecret, err = validateSecretText(accessKeySecret)
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.access_key_secret 无效", tomlPath, certName)
+	}
+	return SiteCertificateDeployMeta{Driver: driver, ListenerID: listenerID, Region: region, Default: def, AccessKeyID: accessKeyID, AccessKeySecret: accessKeySecret}, nil
 }
 
 func rawTableArray(m map[string]any, key string) ([]map[string]any, error) {
@@ -598,7 +619,6 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 }
 
 var (
-	databaseDSNEnvRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	databaseNameRe        = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 	reservedDatabaseNames = map[string]bool{
 		"table": true, "raw": true, "exec": true, "transaction": true, "read": true,
@@ -671,8 +691,8 @@ func parseSiteConnectionConfig(tomlPath, label string, raw any, allowDefault boo
 		return nil, fmt.Errorf("%s %s 必须是表", tomlPath, label)
 	}
 	allowed := map[string]bool{
-		"driver": true, "dsn_env": true, "read_dsn_envs": true, "max_open_conns": true,
-		"max_idle_conns": true, "conn_max_lifetime": true, "conn_max_idle_time": true,
+		"driver": true, "dsn": true, "read_dsns": true,
+		"max_open_conns": true, "max_idle_conns": true, "conn_max_lifetime": true, "conn_max_idle_time": true,
 	}
 	if allowDefault {
 		allowed["default"] = true
@@ -699,18 +719,18 @@ func parseSiteConnectionConfig(tomlPath, label string, raw any, allowDefault boo
 		return nil, fmt.Errorf("%s %s.driver %q 无效（支持 mysql、postgres、sqlite）", tomlPath, label, driver)
 	}
 
-	dsnEnv, err := rawString(dbMap, "dsn_env", false)
+	dsn, err := rawString(dbMap, "dsn", false)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
-	if dsnEnv == "" {
-		dsnEnv = "XINFU_DB_DSN"
+	dsn, err = validateSecretText(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s.dsn 无效", tomlPath, label)
 	}
-	if !databaseDSNEnvRe.MatchString(dsnEnv) {
-		return nil, fmt.Errorf("%s %s.dsn_env %q 无效", tomlPath, label, dsnEnv)
+	if _, exists := dbMap["dsn"]; exists && dsn == "" {
+		return nil, fmt.Errorf("%s %s.dsn 不能为空", tomlPath, label)
 	}
-
-	readEnvs, err := rawOptionalEnvList(dbMap, "read_dsn_envs")
+	readDSNs, err := rawOptionalDSNList(dbMap, "read_dsns")
 	if err != nil {
 		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
@@ -753,8 +773,8 @@ func parseSiteConnectionConfig(tomlPath, label string, raw any, allowDefault boo
 	}
 	return &SiteDatabaseConfig{
 		Driver:          driver,
-		DSNEnv:          dsnEnv,
-		ReadDSNEnvs:     readEnvs,
+		DSN:             dsn,
+		ReadDSNs:        readDSNs,
 		Default:         def,
 		MaxOpenConns:    maxOpen,
 		MaxIdleConns:    maxIdle,
@@ -763,7 +783,7 @@ func parseSiteConnectionConfig(tomlPath, label string, raw any, allowDefault boo
 	}, nil
 }
 
-func rawOptionalEnvList(m map[string]any, key string) ([]string, error) {
+func rawOptionalDSNList(m map[string]any, key string) ([]string, error) {
 	v, ok := m[key]
 	if !ok || v == nil {
 		return nil, nil
@@ -777,16 +797,16 @@ func rawOptionalEnvList(m map[string]any, key string) ([]string, error) {
 	}
 	out := make([]string, 0, len(list))
 	seen := make(map[string]bool, len(list))
-	for _, rawEnv := range list {
-		env := strings.TrimSpace(rawEnv)
-		if !databaseDSNEnvRe.MatchString(env) {
-			return nil, fmt.Errorf("%s 中的环境变量名 %q 无效", key, rawEnv)
+	for _, rawDSN := range list {
+		dsn, err := validateSecretText(rawDSN)
+		if err != nil || dsn == "" {
+			return nil, fmt.Errorf("%s 包含无效 DSN", key)
 		}
-		if seen[env] {
-			return nil, fmt.Errorf("%s 中的环境变量名 %q 重复", key, env)
+		if seen[dsn] {
+			return nil, fmt.Errorf("%s 包含重复 DSN", key)
 		}
-		seen[env] = true
-		out = append(out, env)
+		seen[dsn] = true
+		out = append(out, dsn)
 	}
 	return out, nil
 }

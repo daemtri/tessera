@@ -184,20 +184,20 @@ func TestLocalDeployerRejectsEmptyPrivkey(t *testing.T) {
 }
 
 func TestDeployerResolver(t *testing.T) {
-	env := map[string]string{}
-	resolver := newDeployerResolver(t.TempDir(), func(key string) string { return env[key] }, nil)
+	resolver := newDeployerResolver(t.TempDir(), nil)
 	if _, err := resolver(localTestTarget()); err != nil {
 		t.Fatalf("local resolver: %v", err)
 	}
-	if _, err := resolver(defaultTarget()); err == nil || !strings.Contains(err.Error(), "ALIBABA_CLOUD_ACCESS_KEY_ID") {
+	if _, err := resolver(defaultTarget()); err == nil || !strings.Contains(err.Error(), "access_key_id") || !strings.Contains(err.Error(), "access_key_secret") {
 		t.Fatalf("missing aliyun creds error = %v", err)
 	}
 	if _, err := resolver(SSLCertTarget{Deploy: SSLCertDeploy{Driver: "nginx"}}); err == nil {
 		t.Fatal("expected unknown driver error")
 	}
-	env["ALIBABA_CLOUD_ACCESS_KEY_ID"] = "id"
-	env["ALIBABA_CLOUD_ACCESS_KEY_SECRET"] = "secret"
-	d, err := resolver(defaultTarget())
+	direct := defaultTarget()
+	direct.Deploy.AccessKeyID = "id"
+	direct.Deploy.AccessKeySecret = "secret"
+	d, err := resolver(direct)
 	if err != nil {
 		t.Fatalf("aliyun resolver: %v", err)
 	}

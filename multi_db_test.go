@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,9 +30,9 @@ func execSQLiteStatements(t *testing.T, dsn string, stmts ...string) {
 	}
 }
 
-func testDBConfig(env string, readEnvs []string, def bool) *SiteDatabaseConfig {
-	cfg := *sqliteDBConfig(env)
-	cfg.ReadDSNEnvs = readEnvs
+func testDBConfig(dsn string, readDSNs []string, def bool) *SiteDatabaseConfig {
+	cfg := *sqliteDBConfig(dsn)
+	cfg.ReadDSNs = readDSNs
 	cfg.Default = def
 	return &cfg
 }
@@ -40,8 +41,6 @@ func TestDBMultipleNamedConnections(t *testing.T) {
 	dir := t.TempDir()
 	mainDSN := sqliteFileDSN(dir, "main.db")
 	analyticsDSN := sqliteFileDSN(dir, "analytics.db")
-	t.Setenv("MAIN_DSN", mainDSN)
-	t.Setenv("ANALYTICS_DSN", analyticsDSN)
 	dirSite := writeRuntimeSite(t, map[string]string{
 		"index.js": `
 app.get("/api/init", async function () {
@@ -70,8 +69,8 @@ app.get("/api/counts", async function () {
 	})
 	rt := loadTestRuntime(t, dirSite, func(c *runtimeConfig) {
 		c.Databases = map[string]*SiteDatabaseConfig{
-			"main":      testDBConfig("MAIN_DSN", nil, true),
-			"analytics": testDBConfig("ANALYTICS_DSN", nil, false),
+			"main":      testDBConfig(mainDSN, nil, true),
+			"analytics": testDBConfig(analyticsDSN, nil, false),
 		}
 	})
 	mustOK := func(target string) map[string]any {
@@ -115,8 +114,6 @@ func TestDBCallableNoDefaultAndSingleAutoDefault(t *testing.T) {
 	dir := t.TempDir()
 	aDSN := sqliteFileDSN(dir, "a.db")
 	bDSN := sqliteFileDSN(dir, "b.db")
-	t.Setenv("A_DSN", aDSN)
-	t.Setenv("B_DSN", bDSN)
 	script := `
 app.get("/api/init", async function () {
   await app.db("a").exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
@@ -141,8 +138,8 @@ app.get("/api/a-count", async function () { return { n: await app.db("a").table(
 app.get("/api/b-count", async function () { return { n: await app.db.b.table("items").count() }; });`
 	rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{"index.js": script}), func(c *runtimeConfig) {
 		c.Databases = map[string]*SiteDatabaseConfig{
-			"a": testDBConfig("A_DSN", nil, false),
-			"b": testDBConfig("B_DSN", nil, false),
+			"a": testDBConfig(aDSN, nil, false),
+			"b": testDBConfig(bDSN, nil, false),
 		}
 	})
 	mustOK := func(target string) map[string]any {
@@ -174,7 +171,7 @@ app.get("/api/b-count", async function () { return { n: await app.db.b.table("it
 	}
 
 	// Single named connection marked default works via app.db shorthand.
-	t.Setenv("A_DSN", sqliteFileDSN(dir, "single.db"))
+	singleDSN := sqliteFileDSN(dir, "single.db")
 	singleDir := writeRuntimeSite(t, map[string]string{
 		"index.js": `
 app.get("/api/init", async function () {
@@ -184,7 +181,7 @@ app.get("/api/init", async function () {
 });`,
 	})
 	rtSingle := loadTestRuntime(t, singleDir, func(c *runtimeConfig) {
-		c.Databases = map[string]*SiteDatabaseConfig{"only": testDBConfig("A_DSN", nil, true)}
+		c.Databases = map[string]*SiteDatabaseConfig{"only": testDBConfig(singleDSN, nil, true)}
 	})
 	rec := runtimeRequest(rtSingle, http.MethodGet, "/api/init", "", "")
 	if rec.Code != http.StatusOK {
@@ -198,10 +195,9 @@ app.get("/api/init", async function () {
 
 func TestDBExplicitDefaultFalseThroughGenerator(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("ONLY_DSN", dsn)
 	root := t.TempDir()
 	siteDir := filepath.Join(root, "site-src")
-	files := map[string]string{"site.toml": validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndsn_env = \"ONLY_DSN\"\ndefault = false\n"}
+	files := map[string]string{"site.toml": validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndsn = " + strconv.Quote(dsn) + "\ndefault = false\n"}
 	for k, v := range validTestSiteFiles {
 		files[k] = v
 	}
@@ -247,9 +243,6 @@ func TestDBReadWriteSplitting(t *testing.T) {
 	primaryDSN := sqliteFileDSN(dir, "primary.db")
 	read1DSN := sqliteFileDSN(dir, "read1.db")
 	read2DSN := sqliteFileDSN(dir, "read2.db")
-	t.Setenv("PRIMARY_DSN", primaryDSN)
-	t.Setenv("READ1_DSN", read1DSN)
-	t.Setenv("READ2_DSN", read2DSN)
 	schema := "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"
 	execSQLiteStatements(t, primaryDSN, schema, "INSERT INTO items (id, name) VALUES (1, 'primary')")
 	execSQLiteStatements(t, read1DSN, schema, "INSERT INTO items (id, name) VALUES (1, 'read1')")
@@ -321,7 +314,7 @@ app.get("/api/replica", async function () {
 });`
 	rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{"index.js": script}), func(c *runtimeConfig) {
 		c.Databases = map[string]*SiteDatabaseConfig{
-			"main": testDBConfig("PRIMARY_DSN", []string{"READ1_DSN", "READ2_DSN"}, true),
+			"main": testDBConfig(primaryDSN, []string{read1DSN, read2DSN}, true),
 		}
 	})
 	mustOK := func(target string) map[string]any {
@@ -419,10 +412,8 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 	dir := t.TempDir()
 	primaryDSN := sqliteFileDSN(dir, "primary.db")
 	goodReadDSN := sqliteFileDSN(dir, "good_read.db")
-	t.Setenv("PRIMARY_DSN", primaryDSN)
-	t.Setenv("GOOD_READ_DSN", goodReadDSN)
-	t.Setenv("BAD_READ_A_DSN", "")
-	t.Setenv("BAD_READ_B_DSN", "file:"+filepath.ToSlash(filepath.Join(dir, "no-such-dir", "missing.db"))+"?_pragma=busy_timeout(5000)")
+	badReadDSN := "file:" + filepath.ToSlash(filepath.Join(dir, "no-such-dir", "missing.db")) + "?_pragma=busy_timeout(5000)"
+	badReadDSN2 := "file:" + filepath.ToSlash(filepath.Join(dir, "no-such-dir-2", "missing.db")) + "?_pragma=busy_timeout(5000)"
 	schema := "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"
 	execSQLiteStatements(t, primaryDSN, schema, "INSERT INTO items (id, name) VALUES (1, 'primary')")
 	execSQLiteStatements(t, goodReadDSN, schema, "INSERT INTO items (id, name) VALUES (1, 'good-read')")
@@ -432,7 +423,7 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 			"index.js": `app.get("/api/read", async function () { return { name: (await app.db.table("items").first()).name }; });`,
 		}), func(c *runtimeConfig) {
 			c.Databases = map[string]*SiteDatabaseConfig{
-				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_READ_A_DSN", "GOOD_READ_DSN"}, true),
+				"main": testDBConfig(primaryDSN, []string{badReadDSN, goodReadDSN}, true),
 			}
 		})
 		got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/read", "", ""))
@@ -443,14 +434,14 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 
 	t.Run("replica-query-error-tries-next-replica-and-all-query-errors-fallback", func(t *testing.T) {
 		badQueryDSN := sqliteFileDSN(dir, "bad_query.db")
-		t.Setenv("BAD_QUERY_DSN", badQueryDSN)
-		t.Setenv("BAD_QUERY_DSN_2", badQueryDSN)
+		badQueryDSN2 := sqliteFileDSN(dir, "bad_query2.db")
 		execSQLiteStatements(t, badQueryDSN, "CREATE TABLE other (id INTEGER PRIMARY KEY)")
+		execSQLiteStatements(t, badQueryDSN2, "CREATE TABLE other (id INTEGER PRIMARY KEY)")
 		rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{
 			"index.js": `app.get("/api/read", async function () { return { name: (await app.db.table("items").first()).name }; });`,
 		}), func(c *runtimeConfig) {
 			c.Databases = map[string]*SiteDatabaseConfig{
-				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_QUERY_DSN", "GOOD_READ_DSN"}, true),
+				"main": testDBConfig(primaryDSN, []string{badQueryDSN, goodReadDSN}, true),
 			}
 		})
 		got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/read", "", ""))
@@ -465,7 +456,7 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 		}), func(c *runtimeConfig) {
 			c.Logger = logger
 			c.Databases = map[string]*SiteDatabaseConfig{
-				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_QUERY_DSN", "BAD_QUERY_DSN_2"}, true),
+				"main": testDBConfig(primaryDSN, []string{badQueryDSN, badQueryDSN2}, true),
 			}
 		})
 		got = decodeRuntimeJSON(t, runtimeRequest(rt2, http.MethodGet, "/api/read", "", ""))
@@ -493,7 +484,7 @@ app.get("/api/read", async function () {
 		}), func(c *runtimeConfig) {
 			c.Logger = logger
 			c.Databases = map[string]*SiteDatabaseConfig{
-				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_READ_A_DSN", "BAD_READ_B_DSN"}, true),
+				"main": testDBConfig(primaryDSN, []string{badReadDSN, badReadDSN2}, true),
 			}
 		})
 		rec := runtimeRequest(rt, http.MethodGet, "/api/read", "", "")
@@ -514,7 +505,6 @@ app.get("/api/read", async function () {
 	})
 
 	t.Run("primary-failure-error", func(t *testing.T) {
-		t.Setenv("PRIMARY_DSN", "")
 		rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{
 			"index.js": `
 app.get("/api/read", async function () {
@@ -527,26 +517,25 @@ app.get("/api/read", async function () {
 });`,
 		}), func(c *runtimeConfig) {
 			c.Databases = map[string]*SiteDatabaseConfig{
-				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_READ_A_DSN"}, true),
+				"main": testDBConfig("", []string{badReadDSN}, true),
 			}
 		})
 		got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/read", "", ""))
-		if got["ok"] != false || !strings.Contains(got["msg"].(string), "PRIMARY_DSN") {
+		if got["ok"] != false || !strings.Contains(got["msg"].(string), "DSN 未配置") {
 			t.Fatalf("primary failure = %#v", got)
 		}
 	})
 }
 
-func TestDBLegacySiteJSONDatabase(t *testing.T) {
+func TestDBLegacyTOMLDatabase(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	root := t.TempDir()
 	writeSite(t, root, "site-a", SiteRuntimeMeta{
 		ID:    "site-a",
 		Hosts: []string{"a.com"},
 		Database: &SiteDatabaseConfig{
 			Driver:          "sqlite",
-			DSNEnv:          "XINFU_DB_DSN",
+			DSN:             dsn,
 			MaxOpenConns:    10,
 			MaxIdleConns:    5,
 			ConnMaxLifetime: "30m",
@@ -578,12 +567,11 @@ func TestDBReadTimeoutCancelsRetries(t *testing.T) {
 	dir := t.TempDir()
 	primaryDSN := sqliteFileDSN(dir, "primary.db")
 	readDSN := sqliteFileDSN(dir, "slow_read.db")
-	t.Setenv("PRIMARY_DSN", primaryDSN)
-	t.Setenv("SLOW_READ_1_DSN", readDSN)
-	t.Setenv("SLOW_READ_2_DSN", readDSN)
+	readDSN2 := sqliteFileDSN(dir, "slow_read2.db")
 	execSQLiteStatements(t, primaryDSN, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", "INSERT INTO items (id, name) VALUES (1, 'primary')")
 	slowSQL := "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000) SELECT sum(x) AS total FROM cnt"
 	execSQLiteStatements(t, readDSN, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", "INSERT INTO items (id, name) VALUES (1, 'slow-read')")
+	execSQLiteStatements(t, readDSN2, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", "INSERT INTO items (id, name) VALUES (1, 'slow-read')")
 	rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{
 		"index.js": `
 app.get("/api/slow-read", async function () { return await app.db.raw("` + slowSQL + `"); });
@@ -591,7 +579,7 @@ app.get("/api/ok", function () { return { ok: true }; });`,
 	}), func(c *runtimeConfig) {
 		c.Timeout = 80 * time.Millisecond
 		c.Databases = map[string]*SiteDatabaseConfig{
-			"main": testDBConfig("PRIMARY_DSN", []string{"SLOW_READ_1_DSN", "SLOW_READ_2_DSN"}, true),
+			"main": testDBConfig(primaryDSN, []string{readDSN, readDSN2}, true),
 		}
 	})
 	rec := runtimeRequest(rt, http.MethodGet, "/api/slow-read", "", "")

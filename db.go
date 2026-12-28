@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -30,9 +29,9 @@ type runtimeDatabases struct {
 }
 
 type dbPool struct {
-	envName string
-	mu      sync.Mutex
-	db      *gorm.DB
+	dsn string
+	mu  sync.Mutex
+	db  *gorm.DB
 }
 
 type dbConnection struct {
@@ -49,19 +48,15 @@ type dbConnection struct {
 func normalizeSiteDatabaseConfig(cfg *SiteDatabaseConfig) SiteDatabaseConfig {
 	c := *cfg
 	c.Driver = strings.ToLower(strings.TrimSpace(c.Driver))
-	if strings.TrimSpace(c.DSNEnv) == "" {
-		c.DSNEnv = "XINFU_DB_DSN"
-	}
-	c.DSNEnv = strings.TrimSpace(c.DSNEnv)
-	if len(c.ReadDSNEnvs) > 0 {
-		envs := make([]string, 0, len(c.ReadDSNEnvs))
-		for _, env := range c.ReadDSNEnvs {
-			env = strings.TrimSpace(env)
-			if env != "" {
-				envs = append(envs, env)
+	c.DSN = strings.TrimSpace(c.DSN)
+	if len(c.ReadDSNs) > 0 {
+		dsns := make([]string, 0, len(c.ReadDSNs))
+		for _, dsn := range c.ReadDSNs {
+			if dsn = strings.TrimSpace(dsn); dsn != "" {
+				dsns = append(dsns, dsn)
 			}
 		}
-		c.ReadDSNEnvs = envs
+		c.ReadDSNs = dsns
 	}
 	if c.MaxOpenConns <= 0 {
 		c.MaxOpenConns = 10
@@ -117,10 +112,10 @@ func newRuntimeDatabases(cfgs map[string]*SiteDatabaseConfig, siteID string, log
 			cfg:       cfg,
 			siteID:    siteID,
 			log:       log,
-			writePool: &dbPool{envName: cfg.DSNEnv},
+			writePool: &dbPool{dsn: cfg.DSN},
 		}
-		for _, env := range cfg.ReadDSNEnvs {
-			conn.readPools = append(conn.readPools, &dbPool{envName: env})
+		for _, dsn := range cfg.ReadDSNs {
+			conn.readPools = append(conn.readPools, &dbPool{dsn: dsn})
 		}
 		m.conns[name] = conn
 		if cfg.Default {
@@ -145,8 +140,8 @@ func dbErrorSummary(err error) string {
 	}
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "DSN 环境变量") || strings.Contains(msg, "未设置"):
-		return "dsn_env_missing"
+	case strings.Contains(msg, "DSN 未配置"):
+		return "dsn_missing"
 	case strings.Contains(msg, "打开数据库失败") || strings.Contains(msg, "不支持的数据库驱动") || strings.Contains(msg, "获取数据库连接池失败"):
 		return "open_failed"
 	case strings.Contains(msg, "数据库已关闭"):
@@ -214,9 +209,9 @@ func (c *dbConnection) openPool(p *dbPool) (*gorm.DB, error) {
 	if p.db != nil {
 		return p.db, nil
 	}
-	dsn := strings.TrimSpace(os.Getenv(p.envName))
+	dsn := strings.TrimSpace(p.dsn)
 	if dsn == "" {
-		return nil, fmt.Errorf("数据库 DSN 环境变量 %s 未设置", p.envName)
+		return nil, errors.New("数据库 DSN 未配置")
 	}
 	dialector, err := newDBDialector(c.cfg.Driver, dsn)
 	if err != nil {

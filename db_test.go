@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,10 +20,10 @@ func sqliteTestDSN(t *testing.T) string {
 	return "file:" + p + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 }
 
-func sqliteDBConfig(env string) *SiteDatabaseConfig {
+func sqliteDBConfig(dsn string) *SiteDatabaseConfig {
 	return &SiteDatabaseConfig{
 		Driver:          "sqlite",
-		DSNEnv:          env,
+		DSN:             dsn,
 		MaxOpenConns:    10,
 		MaxIdleConns:    5,
 		ConnMaxLifetime: "30m",
@@ -30,9 +31,27 @@ func sqliteDBConfig(env string) *SiteDatabaseConfig {
 	}
 }
 
+func TestDBDirectDSNFromSiteTOML(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	siteTOML := "[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n\n[[site.domains]]\nhost = \"test.example.com\"\n\n[databases.main]\ndriver = \"sqlite\"\ndsn = " + strconv.Quote(dsn) + "\ndefault = true\n"
+	dir := writeRuntimeSite(t, map[string]string{
+		"site.toml": siteTOML,
+		"index.js": `
+app.get("/api/direct", async function () {
+  await app.db.exec("CREATE TABLE IF NOT EXISTS direct_items (id INTEGER PRIMARY KEY, name TEXT)");
+  await app.db.table("direct_items").create({ id: 1, name: "from-toml" });
+  return { name: (await app.db.table("direct_items").where({ id: 1 }).first()).name };
+});`,
+	})
+	rt := loadTestRuntime(t, dir)
+	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/direct", "", ""))
+	if got["name"] != "from-toml" {
+		t.Fatalf("direct dsn db result = %#v", got)
+	}
+}
+
 func TestDBChainQueriesAndWrites(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	script := `
 var schemaReady = null;
 function ensureSchema() {
@@ -104,7 +123,7 @@ app.get("/api/all", async function () {
   return await app.db.table("items").order("id asc").find();
 });`
 	dir := writeRuntimeSite(t, map[string]string{"index.js": script})
-	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig(dsn) })
 
 	mustOK := func(target string) map[string]any {
 		t.Helper()
@@ -187,7 +206,7 @@ app.get("/api/all", async function () {
 
 	// A fresh runtime with the same DSN reads persisted data.
 	dir2 := writeRuntimeSite(t, map[string]string{"index.js": `app.get("/api/count", async function () { return { n: await app.db.table("items").count() }; });`})
-	rt2 := loadTestRuntime(t, dir2, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	rt2 := loadTestRuntime(t, dir2, func(c *runtimeConfig) { c.Database = sqliteDBConfig(dsn) })
 	if got := decodeRuntimeJSON(t, runtimeRequest(rt2, http.MethodGet, "/api/count", "", "")); got["n"] != float64(3) {
 		t.Fatalf("persisted count = %#v", got)
 	}
@@ -204,7 +223,6 @@ func decodeRuntimeJSONArray(t *testing.T, rec *httptest.ResponseRecorder) []any 
 
 func TestDBWhereParameterizationAndSafety(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	script := `
 var schemaReady = null;
 function ensureSchema() {
@@ -254,7 +272,7 @@ app.get("/api/all", async function () {
   return await app.db.table("items").order("id asc").find();
 });`
 	dir := writeRuntimeSite(t, map[string]string{"index.js": script})
-	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig(dsn) })
 	mustOK := func(target string) map[string]any {
 		t.Helper()
 		rec := runtimeRequest(rt, http.MethodGet, target, "", "")
@@ -293,10 +311,9 @@ app.get("/api/all", async function () {
 	}
 }
 
-func TestDBMissingEnvAndUnavailable(t *testing.T) {
-	t.Run("missing-env", func(t *testing.T) {
+func TestDBMissingConfigAndUnavailable(t *testing.T) {
+	t.Run("missing-dsn", func(t *testing.T) {
 		dsn := sqliteTestDSN(t)
-		t.Setenv("XINFU_DB_DSN", "")
 		dir := writeRuntimeSite(t, map[string]string{
 			"index.js": `
 app.get("/api/plain", function () { return { ok: true }; });
@@ -310,25 +327,24 @@ app.get("/api/db", async function () {
 });
 app.get("/api/unhandled", async function () { await app.db.raw("SELECT 1"); });`,
 		})
-		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("") })
 		if rec := runtimeRequest(rt, http.MethodGet, "/api/plain", "", ""); rec.Code != http.StatusOK {
-			t.Fatalf("plain route with missing env => %d", rec.Code)
+			t.Fatalf("plain route with missing dsn => %d", rec.Code)
 		}
 		got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/db", "", ""))
-		if got["ok"] != false || !strings.Contains(got["msg"].(string), "XINFU_DB_DSN") {
-			t.Fatalf("missing env caught = %#v", got)
+		if got["ok"] != false || !strings.Contains(got["msg"].(string), "DSN 未配置") {
+			t.Fatalf("missing dsn caught = %#v", got)
 		}
 		if rec := runtimeRequest(rt, http.MethodGet, "/api/unhandled", "", ""); rec.Code != http.StatusInternalServerError {
 			t.Fatalf("unhandled db error => %d %q", rec.Code, rec.Body.String())
 		}
 		if _, err := os.Stat(strings.TrimPrefix(strings.Split(dsn, "?")[0], "file:")); !os.IsNotExist(err) {
-			t.Fatalf("db file created without env, err=%v", err)
+			t.Fatalf("db file created without dsn, err=%v", err)
 		}
 	})
 
 	t.Run("unwritable-dsn", func(t *testing.T) {
 		bad := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "test.db")) + "?_pragma=busy_timeout(5000)"
-		t.Setenv("XINFU_DB_DSN", bad)
 		dir := writeRuntimeSite(t, map[string]string{
 			"index.js": `
 app.get("/api/plain", function () { return { ok: true }; });
@@ -341,7 +357,7 @@ app.get("/api/db", async function () {
   }
 });`,
 		})
-		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig(bad) })
 		if rec := runtimeRequest(rt, http.MethodGet, "/api/plain", "", ""); rec.Code != http.StatusOK {
 			t.Fatalf("plain route with bad dsn => %d", rec.Code)
 		}
@@ -363,7 +379,6 @@ func TestDBDisabledAndLoadPhaseRestriction(t *testing.T) {
 	}
 
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	loadDir := writeRuntimeSite(t, map[string]string{
 		"index.js": `app.db.exec("CREATE TABLE forbidden (id INTEGER)");`,
 	})
@@ -371,7 +386,7 @@ func TestDBDisabledAndLoadPhaseRestriction(t *testing.T) {
 		SiteID:   "testsite",
 		SiteDir:  loadDir,
 		Logger:   slog.Default(),
-		Database: sqliteDBConfig("XINFU_DB_DSN"),
+		Database: sqliteDBConfig(dsn),
 	}
 	badRT := newSiteRuntime(loadCfg)
 	t.Cleanup(badRT.Stop)
@@ -382,10 +397,8 @@ func TestDBDisabledAndLoadPhaseRestriction(t *testing.T) {
 
 func TestDBWatcherRefreshesDatabaseConfig(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	dir := writeRuntimeSite(t, map[string]string{
-		"site.json": `{"id":"testsite","hosts":["test.example.com"]}`,
-		"index.js":  `app.get("/api/has", function () { return { has: typeof app.db !== "undefined" }; });`,
+		"index.js": `app.get("/api/has", function () { return { has: typeof app.db !== "undefined" }; });`,
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.WatchInterval = 20 * time.Millisecond })
 	rt.StartWatcher()
@@ -395,7 +408,7 @@ func TestDBWatcherRefreshesDatabaseConfig(t *testing.T) {
 	meta := SiteRuntimeMeta{
 		ID:       "testsite",
 		Hosts:    []string{"test.example.com"},
-		Database: sqliteDBConfig("XINFU_DB_DSN"),
+		Database: sqliteDBConfig(dsn),
 	}
 	writeRuntimeFileChanged(t, dir, "site.toml", siteMetaTOML(meta), 1)
 	waitFor(t, 3*time.Second, func() bool {
@@ -406,7 +419,6 @@ func TestDBWatcherRefreshesDatabaseConfig(t *testing.T) {
 
 func TestDBTransactions(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	script := `
 var schemaReady = null;
 function ensureSchema() {
@@ -478,7 +490,7 @@ app.get("/api/all", async function () {
   return await app.db.table("items").order("id asc").find();
 });`
 	dir := writeRuntimeSite(t, map[string]string{"index.js": script})
-	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig(dsn) })
 	mustOK := func(target string) map[string]any {
 		t.Helper()
 		rec := runtimeRequest(rt, http.MethodGet, target, "", "")
@@ -526,7 +538,6 @@ app.get("/api/all", async function () {
 
 func TestDBConcurrentRequests(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	dir := writeRuntimeSite(t, map[string]string{
 		"index.js": `
 var schemaReady = null;
@@ -545,7 +556,7 @@ app.get("/api/add", async function (ctx) {
 app.get("/api/count", async function () { return { n: await app.db.table("items").count() }; });
 app.get("/api/plain", function () { return { ok: true }; });`,
 	})
-	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig(dsn) })
 	if rec := runtimeRequest(rt, http.MethodGet, "/api/init", "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("/api/init => %d %q", rec.Code, rec.Body.String())
 	}
@@ -583,7 +594,6 @@ app.get("/api/plain", function () { return { ok: true }; });`,
 
 func TestDBTimeoutAndStopCancelInFlight(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	prep := openContactTestDB(t, dsn)
 	if _, err := prep.Exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
 		t.Fatalf("create items table: %v", err)
@@ -602,7 +612,7 @@ app.get("/api/count", async function () { return { n: await app.db.table("items"
 	var logBuf syncBuffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
-		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Database = sqliteDBConfig(dsn)
 		c.Timeout = 500 * time.Millisecond
 		c.Logger = logger
 	})
@@ -622,7 +632,7 @@ app.get("/api/count", async function () { return { n: await app.db.table("items"
 	var stopLog syncBuffer
 	stopLogger := slog.New(slog.NewTextHandler(&stopLog, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	rt2 := loadTestRuntime(t, dir, func(c *runtimeConfig) {
-		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Database = sqliteDBConfig(dsn)
 		c.Timeout = 2 * time.Second
 		c.Logger = stopLogger
 	})
@@ -660,7 +670,6 @@ app.get("/api/count", async function () { return { n: await app.db.table("items"
 
 func TestDBStaleContinuationRejected(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	dir := writeRuntimeSite(t, map[string]string{
 		"index.js": `
 var release = null;
@@ -680,7 +689,7 @@ app.get("/api/release", function () { if (release) release(); return { ok: true 
 app.get("/api/after", function () { return { after: after }; });`,
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
-		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Database = sqliteDBConfig(dsn)
 		c.Timeout = 80 * time.Millisecond
 	})
 	hangDone := make(chan int, 1)
@@ -711,7 +720,6 @@ app.get("/api/after", function () { return { after: after }; });`,
 
 func TestDBLateQueryAfterTimeout(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	var logBuf syncBuffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	dir := writeRuntimeSite(t, map[string]string{
@@ -727,7 +735,7 @@ app.get("/api/state", function () { return { continued: continued }; });
 app.get("/api/ok", function () { return { ok: true }; });`,
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
-		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Database = sqliteDBConfig(dsn)
 		c.Timeout = 80 * time.Millisecond
 		c.Logger = logger
 	})
@@ -753,12 +761,11 @@ app.get("/api/ok", function () { return { ok: true }; });`,
 
 func TestDBPoolCloseOnReload(t *testing.T) {
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
 	dir := writeRuntimeSite(t, map[string]string{
 		"index.js": `app.get("/api/v", function () { return { v: 1 }; });`,
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
-		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Database = sqliteDBConfig(dsn)
 		c.WatchInterval = 20 * time.Millisecond
 	})
 	oldInst := rt.active
@@ -808,11 +815,10 @@ func TestDBDriversSelection(t *testing.T) {
 			if dial.Name() != tc.name {
 				t.Fatalf("dialector name = %q, want %q", dial.Name(), tc.name)
 			}
-			t.Setenv("TEST_DB_DSN_"+strings.ToUpper(tc.driver), tc.dsn)
 			rd := newRuntimeDatabases(map[string]*SiteDatabaseConfig{
 				"default": {
 					Driver:          tc.driver,
-					DSNEnv:          "TEST_DB_DSN_" + strings.ToUpper(tc.driver),
+					DSN:             tc.dsn,
 					Default:         true,
 					MaxOpenConns:    2,
 					MaxIdleConns:    1,

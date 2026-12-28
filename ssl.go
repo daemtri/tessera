@@ -53,10 +53,10 @@ func newSSLManager(cfg SSLConfig, log *slog.Logger, issuer certificateIssuer, dn
 		log = slog.Default()
 	}
 	if dnsResolver == nil {
-		dnsResolver = newDNSProviderResolver(os.Getenv)
+		dnsResolver = newDNSProviderResolver()
 	}
 	if deployerResolver == nil {
-		deployerResolver = newDeployerResolver(cfg.DataDir, os.Getenv, log)
+		deployerResolver = newDeployerResolver(cfg.DataDir, log)
 	}
 	return &sslManager{
 		cfg:              cfg,

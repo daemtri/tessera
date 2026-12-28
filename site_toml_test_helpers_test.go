@@ -162,17 +162,17 @@ func siteMetaTOML(meta SiteRuntimeMeta) string {
 		b.WriteString("\n")
 		fmt.Fprintf(&b, "[site.certificates.%s.dns]\n", cert.Name)
 		fmt.Fprintf(&b, "type = %s\n", siteTOMLQuote(cert.DNS.Type))
-		if cert.DNS.AccessKeyIDEnv != "" {
-			fmt.Fprintf(&b, "access_key_id_env = %s\n", siteTOMLQuote(cert.DNS.AccessKeyIDEnv))
+		if cert.DNS.AccessKeyID != "" {
+			fmt.Fprintf(&b, "access_key_id = %s\n", siteTOMLQuote(cert.DNS.AccessKeyID))
 		}
-		if cert.DNS.AccessKeySecretEnv != "" {
-			fmt.Fprintf(&b, "access_key_secret_env = %s\n", siteTOMLQuote(cert.DNS.AccessKeySecretEnv))
+		if cert.DNS.AccessKeySecret != "" {
+			fmt.Fprintf(&b, "access_key_secret = %s\n", siteTOMLQuote(cert.DNS.AccessKeySecret))
 		}
-		if cert.DNS.SecretIDEnv != "" {
-			fmt.Fprintf(&b, "secret_id_env = %s\n", siteTOMLQuote(cert.DNS.SecretIDEnv))
+		if cert.DNS.SecretID != "" {
+			fmt.Fprintf(&b, "secret_id = %s\n", siteTOMLQuote(cert.DNS.SecretID))
 		}
-		if cert.DNS.SecretKeyEnv != "" {
-			fmt.Fprintf(&b, "secret_key_env = %s\n", siteTOMLQuote(cert.DNS.SecretKeyEnv))
+		if cert.DNS.SecretKey != "" {
+			fmt.Fprintf(&b, "secret_key = %s\n", siteTOMLQuote(cert.DNS.SecretKey))
 		}
 		if cert.DNS.Endpoint != "" {
 			fmt.Fprintf(&b, "endpoint = %s\n", siteTOMLQuote(cert.DNS.Endpoint))
@@ -192,6 +192,12 @@ func siteMetaTOML(meta SiteRuntimeMeta) string {
 		if cert.Deploy.Default {
 			b.WriteString("default = true\n")
 		}
+		if cert.Deploy.AccessKeyID != "" {
+			fmt.Fprintf(&b, "access_key_id = %s\n", siteTOMLQuote(cert.Deploy.AccessKeyID))
+		}
+		if cert.Deploy.AccessKeySecret != "" {
+			fmt.Fprintf(&b, "access_key_secret = %s\n", siteTOMLQuote(cert.Deploy.AccessKeySecret))
+		}
 	}
 
 	writeDB := func(header string, cfg *SiteDatabaseConfig, allowDefault bool) {
@@ -202,11 +208,11 @@ func siteMetaTOML(meta SiteRuntimeMeta) string {
 		if cfg.Driver != "" {
 			fmt.Fprintf(&b, "driver = %s\n", siteTOMLQuote(cfg.Driver))
 		}
-		if cfg.DSNEnv != "" {
-			fmt.Fprintf(&b, "dsn_env = %s\n", siteTOMLQuote(cfg.DSNEnv))
+		if cfg.DSN != "" {
+			fmt.Fprintf(&b, "dsn = %s\n", siteTOMLQuote(cfg.DSN))
 		}
-		if len(cfg.ReadDSNEnvs) > 0 {
-			fmt.Fprintf(&b, "read_dsn_envs = %s\n", siteTOMLInlineValue(cfg.ReadDSNEnvs))
+		if len(cfg.ReadDSNs) > 0 {
+			fmt.Fprintf(&b, "read_dsns = %s\n", siteTOMLInlineValue(cfg.ReadDSNs))
 		}
 		if allowDefault && cfg.Default {
 			b.WriteString("default = true\n")

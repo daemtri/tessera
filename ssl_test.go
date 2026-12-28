@@ -1139,20 +1139,17 @@ func TestManagerMissingCredsIsolatedPerTarget(t *testing.T) {
 	cert := IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}
 	issuer := &fakeIssuer{cert: cert}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	env := map[string]string{
-		"TENCENTCLOUD_SECRET_ID":  "id",
-		"TENCENTCLOUD_SECRET_KEY": "secret",
-	}
-	getenv := func(key string) string { return env[key] }
 	dataDir := t.TempDir()
 	targetALB := defaultTarget()
 	targetLocal := localTestTarget()
+	targetLocal.DNS.SecretID = "id"
+	targetLocal.DNS.SecretKey = "secret"
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetALB, targetLocal}}
-	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(getenv), newDeployerResolver(dataDir, getenv, log))
+	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(), newDeployerResolver(dataDir, log))
 	m.now = func() time.Time { return testNow }
 
 	err := m.ensure(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "guizhouxinfu/website") || !strings.Contains(err.Error(), "ALIBABA_CLOUD_ACCESS_KEY_ID") {
+	if err == nil || !strings.Contains(err.Error(), "guizhouxinfu/website") || !strings.Contains(err.Error(), "access_key_id") {
 		t.Fatalf("ensure error = %v", err)
 	}
 	st := mustLoadState(t, m)
@@ -1256,11 +1253,6 @@ func TestManagerMissingDNSPodCredsIsolated(t *testing.T) {
 	cert := IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}
 	issuer := &fakeIssuer{cert: cert}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	env := map[string]string{
-		"ALIBABA_CLOUD_ACCESS_KEY_ID":     "id",
-		"ALIBABA_CLOUD_ACCESS_KEY_SECRET": "secret",
-	}
-	getenv := func(key string) string { return env[key] }
 	dataDir := t.TempDir()
 	targetDNSPod := SSLCertTarget{
 		SiteID:  "sitea",
@@ -1275,14 +1267,14 @@ func TestManagerMissingDNSPodCredsIsolated(t *testing.T) {
 		Name:    "aliyun",
 		Domains: []string{"aliyun.example.com"},
 		DNSZone: "example.com",
-		DNS:     SSLCertDNS{Type: "aliyun"},
+		DNS:     SSLCertDNS{Type: "aliyun", AccessKeyID: "id", AccessKeySecret: "secret"},
 		Deploy:  SSLCertDeploy{Driver: "local"},
 	}
 	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetDNSPod, targetAliyun}}
-	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(getenv), newDeployerResolver(dataDir, getenv, log))
+	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(), newDeployerResolver(dataDir, log))
 	m.now = func() time.Time { return testNow }
 	err := m.ensure(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "sitea/dnspod") || !strings.Contains(err.Error(), "TENCENTCLOUD_SECRET_ID") {
+	if err == nil || !strings.Contains(err.Error(), "sitea/dnspod") || !strings.Contains(err.Error(), "secret_id") {
 		t.Fatalf("ensure error = %v", err)
 	}
 	st := mustLoadState(t, m)

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -32,26 +31,15 @@ func (p *aliyunDNSProvider) AuthoritativeServers(ctx context.Context, zone strin
 	return p.client.DescribeDomainInfo(ctx, zone)
 }
 
-func newDNSProviderResolver(getenv func(string) string) dnsProviderResolver {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
+func newDNSProviderResolver() dnsProviderResolver {
 	return func(target SSLCertTarget) (dnsProvider, error) {
 		dns := target.DNS
 		switch strings.ToLower(strings.TrimSpace(dns.Type)) {
 		case "aliyun":
-			idEnv := strings.TrimSpace(dns.AccessKeyIDEnv)
-			if idEnv == "" {
-				idEnv = "ALIBABA_CLOUD_ACCESS_KEY_ID"
-			}
-			secretEnv := strings.TrimSpace(dns.AccessKeySecretEnv)
-			if secretEnv == "" {
-				secretEnv = "ALIBABA_CLOUD_ACCESS_KEY_SECRET"
-			}
-			id := strings.TrimSpace(getenv(idEnv))
-			secret := strings.TrimSpace(getenv(secretEnv))
+			id := strings.TrimSpace(dns.AccessKeyID)
+			secret := strings.TrimSpace(dns.AccessKeySecret)
 			if id == "" || secret == "" {
-				return nil, fmt.Errorf("DNS provider aliyun 需要环境变量 %s 与 %s", idEnv, secretEnv)
+				return nil, fmt.Errorf("DNS provider aliyun 需要在 site.toml 配置 access_key_id 与 access_key_secret")
 			}
 			client := NewAliyunClient(id, secret, defaultSSLRegion)
 			if ep := strings.TrimRight(strings.TrimSpace(dns.Endpoint), "/"); ep != "" {
@@ -63,18 +51,10 @@ func newDNSProviderResolver(getenv func(string) string) dnsProviderResolver {
 			}
 			return &aliyunDNSProvider{client: client, ttl: ttl}, nil
 		case "dnspod":
-			idEnv := strings.TrimSpace(dns.SecretIDEnv)
-			if idEnv == "" {
-				idEnv = "TENCENTCLOUD_SECRET_ID"
-			}
-			secretEnv := strings.TrimSpace(dns.SecretKeyEnv)
-			if secretEnv == "" {
-				secretEnv = "TENCENTCLOUD_SECRET_KEY"
-			}
-			id := strings.TrimSpace(getenv(idEnv))
-			secret := strings.TrimSpace(getenv(secretEnv))
+			id := strings.TrimSpace(dns.SecretID)
+			secret := strings.TrimSpace(dns.SecretKey)
 			if id == "" || secret == "" {
-				return nil, fmt.Errorf("DNS provider dnspod 需要环境变量 %s 与 %s", idEnv, secretEnv)
+				return nil, fmt.Errorf("DNS provider dnspod 需要在 site.toml 配置 secret_id 与 secret_key")
 			}
 			p := newDNSPodProvider(id, secret)
 			if ep := strings.TrimRight(strings.TrimSpace(dns.Endpoint), "/"); ep != "" {

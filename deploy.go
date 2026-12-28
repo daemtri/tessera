@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 )
 
@@ -16,10 +15,7 @@ type certificateDeployer interface {
 
 type deployerResolver func(target SSLCertTarget) (certificateDeployer, error)
 
-func newDeployerResolver(dataDir string, getenv func(string) string, log *slog.Logger) deployerResolver {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
+func newDeployerResolver(dataDir string, log *slog.Logger) deployerResolver {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -29,10 +25,10 @@ func newDeployerResolver(dataDir string, getenv func(string) string, log *slog.L
 		case "local":
 			return newLocalDeployer(dataDir), nil
 		case "aliyun-alb":
-			id := strings.TrimSpace(getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"))
-			secret := strings.TrimSpace(getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
+			id := strings.TrimSpace(target.Deploy.AccessKeyID)
+			secret := strings.TrimSpace(target.Deploy.AccessKeySecret)
 			if id == "" || secret == "" {
-				return nil, fmt.Errorf("部署驱动 aliyun-alb 需要环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID 与 ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+				return nil, fmt.Errorf("部署驱动 aliyun-alb 需要在 site.toml 配置 access_key_id 与 access_key_secret")
 			}
 			region := strings.TrimSpace(target.Deploy.Region)
 			if region == "" {

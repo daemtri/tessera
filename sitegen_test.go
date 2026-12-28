@@ -393,6 +393,8 @@ func TestGenerateSiteDomainAndCertificateInvalid(t *testing.T) {
 		{"local-listener", baseSite(boundOne, website("[site.certificates.website.dns]\ntype = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\nlistener_id = \"lsn-test\"\n"))},
 		{"local-region", baseSite(boundOne, website("[site.certificates.website.dns]\ntype = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\nregion = \"cn-hangzhou\"\n"))},
 		{"local-default", baseSite(boundOne, website("[site.certificates.website.dns]\ntype = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\ndefault = true\n"))},
+		{"local-credentials", baseSite(boundOne, website("[site.certificates.website.dns]\ntype = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\naccess_key_id = \"id\"\naccess_key_secret = \"secret\"\n"))},
+		{"alb-newline-credential", baseSite(boundOne, website("[site.certificates.website.dns]\ntype = \"aliyun\"\n", albDeploy("access_key_id = \"bad\\nvalue\"\n")))},
 		{"old-alb-default", baseSite(boundOne, website("alb_default = true\n"+validALB, ""))},
 		{"unknown-cert-key", baseSite(boundOne, website("foo = true\n"+validALB, ""))},
 		{"duplicate-listener-defaults", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\n[site.certificates.a.dns]\ntype = \"aliyun\"\n[site.certificates.a.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\ndefault = true\n[site.certificates.b]\nzone = \"test.example.com\"\n[site.certificates.b.dns]\ntype = \"aliyun\"\n[site.certificates.b.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\ndefault = true\n")},
@@ -544,7 +546,7 @@ func TestGenerateXinfuSite(t *testing.T) {
 		t.Fatalf("xinfu certificates = %#v, want %#v", meta.Certificates, []SiteCertificateMeta{wantCert})
 	}
 	mainDB := meta.Databases["main"]
-	if mainDB == nil || !mainDB.Default || mainDB.Driver != "sqlite" || mainDB.DSNEnv != "XINFU_DB_DSN" {
+	if mainDB == nil || !mainDB.Default || mainDB.Driver != "sqlite" || mainDB.DSN != "" || len(mainDB.ReadDSNs) != 0 {
 		t.Fatalf("xinfu databases = %#v", meta.Databases)
 	}
 	if meta.Database != nil {
@@ -622,7 +624,6 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	}
 	want := SiteDatabaseConfig{
 		Driver:          "sqlite",
-		DSNEnv:          "XINFU_DB_DSN",
 		Default:         true,
 		MaxOpenConns:    10,
 		MaxIdleConns:    5,
@@ -640,7 +641,7 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	}
 
 	explicitDir := t.TempDir()
-	explicitTOML := validTestSiteTOML + "\n[database]\ndriver = \"Postgres\"\ndsn_env = \"OTHER_DSN\"\nmax_open_conns = 4\nmax_idle_conns = 2\nconn_max_lifetime = \"1h\"\nconn_max_idle_time = \"2m\"\n"
+	explicitTOML := validTestSiteTOML + "\n[database]\ndriver = \"Postgres\"\ndsn = \"host=db user=app dbname=xinfu sslmode=require\"\nmax_open_conns = 4\nmax_idle_conns = 2\nconn_max_lifetime = \"1h\"\nconn_max_idle_time = \"2m\"\n"
 	efiles := map[string]string{"site.toml": explicitTOML}
 	for k, v := range validTestSiteFiles {
 		efiles[k] = v
@@ -653,7 +654,7 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	emeta := mustLoadSiteMeta(t, explicitOut)
 	wantExplicit := SiteDatabaseConfig{
 		Driver:          "postgres",
-		DSNEnv:          "OTHER_DSN",
+		DSN:             "host=db user=app dbname=xinfu sslmode=require",
 		Default:         true,
 		MaxOpenConns:    4,
 		MaxIdleConns:    2,
@@ -664,7 +665,7 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 		t.Fatalf("explicit database = %#v, want %#v", e, wantExplicit)
 	}
 
-	// Sites without [database] stay valid and omit database(s) from site.json.
+	// Sites without [database] stay valid and expose no database metadata.
 	plainDir := makeValidTestSite(t)
 	plainOut := filepath.Join(t.TempDir(), "out")
 	if err := generateSite(plainDir, plainOut); err != nil {
@@ -684,15 +685,15 @@ func TestGenerateSiteMultipleDatabases(t *testing.T) {
 	siteTOML := validTestSiteTOML + `
 [databases.main]
 driver = "sqlite"
-dsn_env = "MAIN_DSN"
-read_dsn_envs = ["READ_1_DSN", "READ_2_DSN"]
+dsn = "file:/tmp/main.db?_pragma=busy_timeout(5000)"
+read_dsns = ["file:/tmp/read1.db", "file:/tmp/read2.db"]
 default = true
 max_open_conns = 6
 max_idle_conns = 3
 
 [databases.analytics]
 driver = "Postgres"
-dsn_env = "ANALYTICS_DSN"
+dsn = "host=db user=app dbname=analytics sslmode=require"
 `
 	siteDir := t.TempDir()
 	files := map[string]string{"site.toml": siteTOML}
@@ -709,25 +710,22 @@ dsn_env = "ANALYTICS_DSN"
 		t.Fatalf("multi databases = %#v legacy=%#v", meta.Databases, meta.Database)
 	}
 	main := meta.Databases["main"]
-	if main == nil || !main.Default || main.Driver != "sqlite" || main.DSNEnv != "MAIN_DSN" ||
-		!reflect.DeepEqual(main.ReadDSNEnvs, []string{"READ_1_DSN", "READ_2_DSN"}) ||
+	if main == nil || !main.Default || main.Driver != "sqlite" || main.DSN != "file:/tmp/main.db?_pragma=busy_timeout(5000)" ||
+		!reflect.DeepEqual(main.ReadDSNs, []string{"file:/tmp/read1.db", "file:/tmp/read2.db"}) ||
 		main.MaxOpenConns != 6 || main.MaxIdleConns != 3 || main.ConnMaxLifetime != "30m" || main.ConnMaxIdleTime != "5m" {
 		t.Fatalf("main config = %#v", main)
 	}
 	analytics := meta.Databases["analytics"]
-	if analytics == nil || analytics.Default || analytics.Driver != "postgres" || analytics.DSNEnv != "ANALYTICS_DSN" {
+	if analytics == nil || analytics.Default || analytics.Driver != "postgres" || analytics.DSN != "host=db user=app dbname=analytics sslmode=require" {
 		t.Fatalf("analytics config = %#v", analytics)
 	}
 	raw := readFile(t, filepath.Join(outDir, "site.toml"))
-	if strings.Contains(raw, "dsn =") {
-		t.Fatalf("site.toml must not contain dsn value: %s", raw)
-	}
-	if strings.Contains(raw, "sqlite file") || strings.Contains(raw, "postgres://") || strings.Contains(raw, "mysql://") {
-		t.Fatal("site.toml must not contain DSN values")
+	if !strings.Contains(raw, "dsn =") || strings.Contains(raw, "dsn_env") {
+		t.Fatalf("site.toml should carry direct DSN config: %s", raw)
 	}
 
 	// Single named connection without default auto-becomes default.
-	singleTOML := validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndsn_env = \"ONLY_DSN\"\n"
+	singleTOML := validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndsn = \"file:/tmp/only.db\"\n"
 	singleDir := t.TempDir()
 	sfiles := map[string]string{"site.toml": singleTOML}
 	for k, v := range validTestSiteFiles {
@@ -761,7 +759,7 @@ dsn_env = "ANALYTICS_DSN"
 	}
 
 	// Multiple named connections without default are allowed (no shorthand default).
-	noDefaultTOML := validTestSiteTOML + "\n[databases.a]\ndriver = \"sqlite\"\ndsn_env = \"A_DSN\"\n[databases.b]\ndriver = \"sqlite\"\ndsn_env = \"B_DSN\"\n"
+	noDefaultTOML := validTestSiteTOML + "\n[databases.a]\ndriver = \"sqlite\"\ndsn = \"file:/tmp/a.db\"\n[databases.b]\ndriver = \"sqlite\"\ndsn = \"file:/tmp/b.db\"\n"
 	ndDir := t.TempDir()
 	ndfiles := map[string]string{"site.toml": noDefaultTOML}
 	for k, v := range validTestSiteFiles {
@@ -778,6 +776,73 @@ dsn_env = "ANALYTICS_DSN"
 	}
 }
 
+func TestGenerateSiteDirectDatabaseDSN(t *testing.T) {
+	siteTOML := validTestSiteTOML + `
+[databases.main]
+driver = "sqlite"
+dsn = "file:/tmp/contact.db?_pragma=busy_timeout(5000)"
+read_dsns = ["file:/tmp/read1.db", "file:/tmp/read2.db"]
+default = true
+`
+	dir := t.TempDir()
+	files := map[string]string{"site.toml": siteTOML}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, dir, files)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(dir, outDir); err != nil {
+		t.Fatalf("generateSite direct dsn: %v", err)
+	}
+	meta := mustLoadSiteMeta(t, outDir)
+	cfg := meta.Databases["main"]
+	if cfg == nil || cfg.DSN != "file:/tmp/contact.db?_pragma=busy_timeout(5000)" ||
+		!reflect.DeepEqual(cfg.ReadDSNs, []string{"file:/tmp/read1.db", "file:/tmp/read2.db"}) {
+		t.Fatalf("direct database config = %#v", cfg)
+	}
+}
+
+func TestGenerateSiteSecretErrorsDoNotLeakValues(t *testing.T) {
+	base := validTestSiteTOML + `
+[[site.domains]]
+host = "cert.example.com"
+certificate = "website"
+
+[site.certificates.website]
+zone = "example.com"
+[site.certificates.website.dns]
+type = "aliyun"
+access_key_id = "AK-LEAK-CHECK\nvalue"
+[site.certificates.website.deploy]
+driver = "local"
+`
+	dir := t.TempDir()
+	files := map[string]string{"site.toml": base}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, dir, files)
+	err := generateSite(dir, filepath.Join(t.TempDir(), "out"))
+	if err == nil {
+		t.Fatal("expected invalid secret error")
+	}
+	if strings.Contains(err.Error(), "AK-LEAK-CHECK") {
+		t.Fatalf("error leaked secret value: %v", err)
+	}
+
+	dsnTOML := validTestSiteTOML + "\n[database]\ndriver = \"sqlite\"\ndsn = \"file:DSN-LEAK-CHECK\\nvalue\"\n"
+	dir2 := t.TempDir()
+	files["site.toml"] = dsnTOML
+	writeFiles(t, dir2, files)
+	err = generateSite(dir2, filepath.Join(t.TempDir(), "out"))
+	if err == nil {
+		t.Fatal("expected invalid DSN error")
+	}
+	if strings.Contains(err.Error(), "DSN-LEAK-CHECK") {
+		t.Fatalf("error leaked DSN value: %v", err)
+	}
+}
+
 func TestGenerateSiteDatabaseInvalid(t *testing.T) {
 	base := validTestSiteTOML
 	cases := []struct {
@@ -785,14 +850,22 @@ func TestGenerateSiteDatabaseInvalid(t *testing.T) {
 		toml string
 	}{
 		{"unknown-driver", base + "\n[database]\ndriver = \"oracle\"\n"},
-		{"missing-driver", base + "\n[database]\ndsn_env = \"XINFU_DB_DSN\"\n"},
-		{"bad-dsn-env", base + "\n[database]\ndriver = \"sqlite\"\ndsn_env = \"1BAD\"\n"},
+		{"missing-driver", base + "\n[database]\ndsn = \"file:a.db\"\n"},
+		{"legacy-dsn-env", base + "\n[database]\ndriver = \"sqlite\"\ndsn_env = \"XINFU_DB_DSN\"\n"},
+		{"legacy-read-dsn-envs", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = [\"READ_DSN\"]\n"},
+		{"empty-dsn", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"\"\n"},
+		{"newline-dsn", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"bad\\nvalue\"\n"},
 		{"zero-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = 0\n"},
 		{"negative-idle", base + "\n[database]\ndriver = \"sqlite\"\nmax_idle_conns = -1\n"},
 		{"idle-gt-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = 2\nmax_idle_conns = 3\n"},
 		{"bad-duration", base + "\n[database]\ndriver = \"sqlite\"\nconn_max_lifetime = \"30\"\n"},
 		{"negative-duration", base + "\n[database]\ndriver = \"sqlite\"\nconn_max_idle_time = \"-1m\"\n"},
-		{"unknown-key", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"file:test.db\"\n"},
+		{"bad-dsn-type", base + "\n[database]\ndriver = \"sqlite\"\ndsn = 123\n"},
+		{"empty-read-dsns", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsns = []\n"},
+		{"empty-read-dsn-item", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsns = [\"\"]\n"},
+		{"newline-read-dsn", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsns = [\"bad\\nvalue\"]\n"},
+		{"duplicate-read-dsns", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsns = [\"file:a.db\", \"file:a.db\"]\n"},
+		{"wrong-type-read-dsns", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsns = \"file:a.db\"\n"},
 		{"non-table", "database = \"x\"\n\n[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n[[site.domains]]\nhost = \"test.example.com\"\n"},
 		{"wrong-type-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = \"10\"\n"},
 		{"legacy-default-field", base + "\n[database]\ndriver = \"sqlite\"\ndefault = true\n"},
@@ -803,10 +876,6 @@ func TestGenerateSiteDatabaseInvalid(t *testing.T) {
 		{"reserved-name", base + "\n[databases.table]\ndriver = \"sqlite\"\n"},
 		{"reserved-name-read", base + "\n[databases.read]\ndriver = \"sqlite\"\n"},
 		{"two-defaults", base + "\n[databases.a]\ndriver = \"sqlite\"\ndefault = true\n[databases.b]\ndriver = \"sqlite\"\ndefault = true\n"},
-		{"bad-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = [\"1BAD\"]\n"},
-		{"duplicate-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = [\"READ_DSN\", \"READ_DSN\"]\n"},
-		{"empty-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = []\n"},
-		{"wrong-type-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = \"READ_DSN\"\n"},
 		{"unknown-db-field", base + "\n[databases.main]\ndriver = \"sqlite\"\nfoo = 1\n"},
 	}
 	for _, tc := range cases {

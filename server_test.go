@@ -680,7 +680,7 @@ func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
 		Databases: map[string]*SiteDatabaseConfig{
 			"main": {
 				Driver:          "sqlite",
-				DSNEnv:          "XINFU_DB_DSN",
+				DSN:             "file:/tmp/initial.db",
 				Default:         true,
 				MaxOpenConns:    10,
 				MaxIdleConns:    5,
@@ -716,8 +716,8 @@ func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
 		Databases: map[string]*SiteDatabaseConfig{
 			"main": {
 				Driver:          "sqlite",
-				DSNEnv:          "OTHER_DB_DSN",
-				ReadDSNEnvs:     []string{"READ_DSN_1", "READ_DSN_2"},
+				DSN:             "file:/tmp/other.db",
+				ReadDSNs:        []string{"file:/tmp/read1.db", "file:/tmp/read2.db"},
 				Default:         true,
 				MaxOpenConns:    3,
 				MaxIdleConns:    1,

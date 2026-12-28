@@ -35,11 +35,27 @@ func contactTestRoot(t *testing.T) string {
 	return root
 }
 
-func contactTestSite(t *testing.T) (string, string) {
+func contactTestRootWithDSN(t *testing.T, dsn string) string {
 	t.Helper()
 	root := contactTestRoot(t)
+	siteDir := filepath.Join(root, "xinfu")
+	meta, err := loadSiteRuntimeMeta(siteDir)
+	if err != nil {
+		t.Fatalf("load generated site.toml: %v", err)
+	}
+	cfg := meta.Databases["main"]
+	if cfg == nil {
+		t.Fatalf("generated site.toml missing databases.main: %#v", meta.Databases)
+	}
+	cfg.DSN = dsn
+	writeSiteTOMLMeta(t, siteDir, meta)
+	return root
+}
+
+func contactTestSite(t *testing.T) (string, string) {
+	t.Helper()
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
+	root := contactTestRootWithDSN(t, dsn)
 	return root, dsn
 }
 
@@ -314,12 +330,11 @@ func TestContactJSHandler(t *testing.T) {
 	}
 }
 
-func TestContactDBFailureAndMissingEnv(t *testing.T) {
+func TestContactDBFailureAndMissingDSN(t *testing.T) {
 	validPayload := `{"name":"张三","phone":"13800138000","interest":"软件定制与系统集成","message":"我们希望开发一个企业官网和配套管理系统。","consent":true,"website":""}`
 
-	t.Run("missing-env", func(t *testing.T) {
+	t.Run("missing-dsn", func(t *testing.T) {
 		root := contactTestRoot(t)
-		t.Setenv("XINFU_DB_DSN", "")
 		h := newTestServer(t, root).Handler()
 		if rec := doRequest(h, http.MethodGet, "xinfu.local", "/", nil); rec.Code != http.StatusOK {
 			t.Fatalf("GET / without DSN => %d", rec.Code)
@@ -343,9 +358,8 @@ func TestContactDBFailureAndMissingEnv(t *testing.T) {
 	})
 
 	t.Run("unwritable-dsn", func(t *testing.T) {
-		root := contactTestRoot(t)
 		badDSN := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "contact.db")) + "?_pragma=busy_timeout(5000)"
-		t.Setenv("XINFU_DB_DSN", badDSN)
+		root := contactTestRootWithDSN(t, badDSN)
 		h := newTestServer(t, root).Handler()
 		if rec := doRequest(h, http.MethodGet, "xinfu.local", "/", nil); rec.Code != http.StatusOK {
 			t.Fatalf("GET / with bad DSN => %d", rec.Code)
@@ -362,9 +376,8 @@ func TestContactDBFailureAndMissingEnv(t *testing.T) {
 }
 
 func TestContactCleanup(t *testing.T) {
-	root := contactTestRoot(t)
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
+	root := contactTestRootWithDSN(t, dsn)
 	indexPath := filepath.Join(root, "xinfu", "index.js")
 	indexJS := `
 var contact = require("./lib/contact");
@@ -414,9 +427,8 @@ app.get("/api/count", async function () {
 }
 
 func TestContactSchemaTimeoutRecovers(t *testing.T) {
-	root := contactTestRoot(t)
 	dsn := sqliteTestDSN(t)
-	t.Setenv("XINFU_DB_DSN", dsn)
+	root := contactTestRootWithDSN(t, dsn)
 	locker := openContactTestDB(t, dsn)
 	ctx := context.Background()
 	lockConn, err := locker.Conn(ctx)
