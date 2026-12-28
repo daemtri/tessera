@@ -11,14 +11,15 @@ import (
 )
 
 type localDeployer struct {
-	dataDir string
+	dataDir    string
+	renameFile func(oldPath, newPath string) error
 }
 
 func newLocalDeployer(dataDir string) *localDeployer {
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	return &localDeployer{dataDir: dataDir}
+	return &localDeployer{dataDir: dataDir, renameFile: os.Rename}
 }
 
 func (d *localDeployer) certDir(target SSLCertTarget) string {
@@ -30,38 +31,73 @@ func localCertFingerprint(certPEM string) string {
 	return "local:" + hex.EncodeToString(sum[:])
 }
 
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".cert-*.tmp")
-	if err != nil {
-		return err
+func (d *localDeployer) rename(oldPath, newPath string) error {
+	if d.renameFile != nil {
+		return d.renameFile(oldPath, newPath)
 	}
-	tmpName := tmp.Name()
+	return os.Rename(oldPath, newPath)
+}
+
+func writeCertTempFile(dir, prefix string, data []byte, mode os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, prefix)
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
 	cleanup := func() {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		_ = os.Remove(name)
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		cleanup()
-		return err
+		return "", err
 	}
 	if _, err := tmp.Write(data); err != nil {
 		cleanup()
-		return err
+		return "", err
 	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+		_ = os.Remove(name)
+		return "", err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	return name, nil
+}
+
+func (d *localDeployer) backupExisting(path string) (string, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
 	}
-	return nil
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".cert-old-*")
+	if err != nil {
+		return "", err
+	}
+	backup := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(backup)
+	if err := d.rename(path, backup); err != nil {
+		return "", err
+	}
+	return backup, nil
+}
+
+func (d *localDeployer) restore(path, backup string) {
+	_ = os.Remove(path)
+	if backup != "" {
+		_ = d.rename(backup, path)
+	}
+}
+
+func removeIfExists(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
 }
 
 func (d *localDeployer) Provision(ctx context.Context, target SSLCertTarget, issued IssuedCertificate) (string, error) {
@@ -72,12 +108,49 @@ func (d *localDeployer) Provision(ctx context.Context, target SSLCertTarget, iss
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("创建本地证书目录 %s: %w", dir, err)
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "fullchain.pem"), []byte(issued.CertPEM), 0o644); err != nil {
-		return "", fmt.Errorf("写入本地证书 fullchain.pem: %w", err)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", fmt.Errorf("设置本地证书目录权限 %s: %w", dir, err)
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "privkey.pem"), []byte(issued.KeyPEM), 0o600); err != nil {
-		return "", fmt.Errorf("写入本地证书 privkey.pem: %w", err)
+	certTmp, err := writeCertTempFile(dir, ".cert-fullchain-*", []byte(issued.CertPEM), 0o644)
+	if err != nil {
+		return "", fmt.Errorf("写入本地证书临时 fullchain.pem: %w", err)
 	}
+	defer removeIfExists(certTmp)
+	keyTmp, err := writeCertTempFile(dir, ".cert-privkey-*", []byte(issued.KeyPEM), 0o600)
+	if err != nil {
+		return "", fmt.Errorf("写入本地证书临时 privkey.pem: %w", err)
+	}
+	defer removeIfExists(keyTmp)
+
+	certPath := filepath.Join(dir, "fullchain.pem")
+	keyPath := filepath.Join(dir, "privkey.pem")
+	backupCert, err := d.backupExisting(certPath)
+	if err != nil {
+		return "", fmt.Errorf("备份本地证书 fullchain.pem: %w", err)
+	}
+	backupKey, err := d.backupExisting(keyPath)
+	if err != nil {
+		if backupCert != "" {
+			_ = d.rename(backupCert, certPath)
+		}
+		return "", fmt.Errorf("备份本地证书 privkey.pem: %w", err)
+	}
+	rollback := func() {
+		d.restore(certPath, backupCert)
+		d.restore(keyPath, backupKey)
+	}
+	if err := d.rename(certTmp, certPath); err != nil {
+		rollback()
+		return "", fmt.Errorf("替换本地证书 fullchain.pem: %w", err)
+	}
+	certTmp = ""
+	if err := d.rename(keyTmp, keyPath); err != nil {
+		rollback()
+		return "", fmt.Errorf("替换本地证书 privkey.pem: %w", err)
+	}
+	keyTmp = ""
+	removeIfExists(backupCert)
+	removeIfExists(backupKey)
 	return localCertFingerprint(issued.CertPEM), nil
 }
 

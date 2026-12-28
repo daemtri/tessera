@@ -1196,6 +1196,142 @@ func TestManagerLocalMissingFilesReissues(t *testing.T) {
 	}
 }
 
+func TestManagerMigratesLocalStateToAliyunALB(t *testing.T) {
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "NEW-CERT", KeyPEM: "NEW-KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"alb-new"}}
+	alb := newFakeALB("alb-old")
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()})
+	mustSaveState(t, m, map[string]sslCertState{
+		"guizhouxinfu/website": {
+			Domains:        defaultTarget().Domains,
+			CertIdentifier: "local:deadbeef",
+			NotAfter:       testNow.Add(60 * 24 * time.Hour),
+			IssuedAt:       testNow.Add(-24 * time.Hour),
+			DeployDriver:   "local",
+		},
+	})
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 || alb.updateCalls.Load() != 1 {
+		t.Fatalf("calls issuer=%d upload=%d update=%d, want 1/1/1", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
+	}
+	st := mustLoadState(t, m)
+	got := st.Certificates["guizhouxinfu/website"]
+	if got.CertIdentifier != "alb-new" || got.DeployDriver != "aliyun-alb" || got.DeployRegion != "cn-hangzhou" {
+		t.Fatalf("state = %#v", got)
+	}
+}
+
+func TestManagerRegionChangeReissues(t *testing.T) {
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "NEW-CERT", KeyPEM: "NEW-KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"beijing-cert"}}
+	alb := newFakeALB("hangzhou-cert")
+	target := defaultTarget()
+	target.Deploy.Region = "cn-beijing"
+	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{target})
+	mustSaveState(t, m, map[string]sslCertState{
+		"guizhouxinfu/website": {
+			Domains:        target.Domains,
+			CertIdentifier: "hangzhou-cert",
+			NotAfter:       testNow.Add(60 * 24 * time.Hour),
+			IssuedAt:       testNow.Add(-24 * time.Hour),
+			DeployDriver:   "aliyun-alb",
+			DeployRegion:   "cn-hangzhou",
+		},
+	})
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 || alb.updateCalls.Load() != 1 {
+		t.Fatalf("calls issuer=%d upload=%d update=%d, want 1/1/1", issuer.calls.Load(), certs.calls.Load(), alb.updateCalls.Load())
+	}
+	st := mustLoadState(t, m)
+	if got := st.Certificates["guizhouxinfu/website"]; got.CertIdentifier != "beijing-cert" || got.DeployRegion != "cn-beijing" {
+		t.Fatalf("state = %#v", got)
+	}
+}
+
+func TestManagerMissingDNSPodCredsIsolated(t *testing.T) {
+	cert := IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}
+	issuer := &fakeIssuer{cert: cert}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	env := map[string]string{
+		"ALIBABA_CLOUD_ACCESS_KEY_ID":     "id",
+		"ALIBABA_CLOUD_ACCESS_KEY_SECRET": "secret",
+	}
+	getenv := func(key string) string { return env[key] }
+	dataDir := t.TempDir()
+	targetDNSPod := SSLCertTarget{
+		SiteID:      "sitea",
+		Name:        "dnspod",
+		Domains:     []string{"dnspod.example.com"},
+		DNSZone:     "example.com",
+		DNSProvider: "dnspod",
+		Deploy:      SSLCertDeploy{Driver: "local"},
+	}
+	targetAliyun := SSLCertTarget{
+		SiteID:      "siteb",
+		Name:        "aliyun",
+		Domains:     []string{"aliyun.example.com"},
+		DNSZone:     "example.com",
+		DNSProvider: "aliyun",
+		Deploy:      SSLCertDeploy{Driver: "local"},
+	}
+	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetDNSPod, targetAliyun}}
+	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(getenv), newDeployerResolver(dataDir, getenv, log))
+	m.now = func() time.Time { return testNow }
+	err := m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "sitea/dnspod") || !strings.Contains(err.Error(), "TENCENTCLOUD_SECRET_ID") {
+		t.Fatalf("ensure error = %v", err)
+	}
+	st := mustLoadState(t, m)
+	if _, ok := st.Certificates["sitea/dnspod"]; ok {
+		t.Fatalf("dnspod target should not have state: %#v", st.Certificates)
+	}
+	if got := st.Certificates["siteb/aliyun"]; got.CertIdentifier != localCertFingerprint("CERT") {
+		t.Fatalf("aliyun target should succeed independently: %#v", st.Certificates)
+	}
+}
+
+func TestManagerLocalProvisionFailureKeepsOldState(t *testing.T) {
+	target := localTestTarget()
+	dataDir := t.TempDir()
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "OLD-CERT", KeyPEM: "OLD-KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	deployer := newLocalDeployer(dataDir)
+	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{target}}
+	m := newSSLManager(cfg, log, issuer,
+		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
+	m.now = func() time.Time { return testNow }
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("seed ensure: %v", err)
+	}
+	oldState := mustLoadState(t, m).Certificates[target.ID()]
+	// Force re-issuance by expiring the old state; old certificate pair remains on disk.
+	expired := oldState
+	expired.NotAfter = testNow.Add(-time.Hour)
+	mustSaveState(t, m, map[string]sslCertState{target.ID(): expired})
+	deployer.renameFile = func(oldPath, newPath string) error {
+		if strings.Contains(filepath.Base(oldPath), ".cert-privkey-") && strings.HasSuffix(newPath, "privkey.pem") {
+			return os.ErrPermission
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	if err := m.ensure(context.Background()); err == nil {
+		t.Fatal("expected provision failure")
+	}
+	st := mustLoadState(t, m)
+	got := st.Certificates[target.ID()]
+	if got.CertIdentifier != oldState.CertIdentifier || !got.NotAfter.Equal(expired.NotAfter) {
+		t.Fatalf("failed provision changed state: %#v", got)
+	}
+	if err := deployer.Validate(context.Background(), target, oldState.CertIdentifier); err != nil {
+		t.Fatalf("old local pair not preserved: %v", err)
+	}
+}
+
 func TestRunStopsOnContextCancel(t *testing.T) {
 	issuer := &fakeIssuer{}
 	certs := &fakeCertStore{}

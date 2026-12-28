@@ -183,6 +183,7 @@ func validateCertTargets(targets []SSLCertTarget) error {
 	ids := make(map[string]bool, len(targets))
 	seenDomains := make(map[string]string)
 	defaultsByListener := map[string]int{}
+	seenListeners := map[string]bool{}
 	for _, target := range targets {
 		if !siteIDRe.MatchString(target.SiteID) {
 			return fmt.Errorf("证书目标的站点 id %q 无效", target.SiteID)
@@ -232,6 +233,7 @@ func validateCertTargets(targets []SSLCertTarget) error {
 			if strings.TrimSpace(target.Deploy.Region) == "" {
 				return fmt.Errorf("证书 %s 使用 aliyun-alb 时必须配置 region", id)
 			}
+			seenListeners[listenerID] = true
 			if target.Deploy.Default {
 				defaultsByListener[listenerID]++
 			}
@@ -241,18 +243,6 @@ func validateCertTargets(targets []SSLCertTarget) error {
 			}
 		default:
 			return fmt.Errorf("证书 %s 的 deploy.driver %q 无效", id, target.Deploy.Driver)
-		}
-	}
-	for listenerID, count := range defaultsByListener {
-		if count != 1 {
-			return fmt.Errorf("ALB 监听 %q 必须有且仅有一个 deploy.default = true 的证书（当前 %d 个）", listenerID, count)
-		}
-	}
-	// Any listener with aliyun-alb targets but no explicit default is caught too.
-	seenListeners := map[string]bool{}
-	for _, target := range targets {
-		if target.Deploy.Driver == "aliyun-alb" {
-			seenListeners[target.Deploy.ListenerID] = true
 		}
 	}
 	for listenerID := range seenListeners {

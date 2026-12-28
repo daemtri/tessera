@@ -28,6 +28,8 @@ type sslCertState struct {
 	PreviousCertIdentifier string    `json:"previous_cert_identifier,omitempty"`
 	NotAfter               time.Time `json:"not_after"`
 	IssuedAt               time.Time `json:"issued_at"`
+	DeployDriver           string    `json:"deploy_driver,omitempty"`
+	DeployRegion           string    `json:"deploy_region,omitempty"`
 }
 
 type sslStateFile struct {
@@ -177,6 +179,17 @@ func (m *sslManager) stateValid(target SSLCertTarget, st sslCertState) bool {
 			return false
 		}
 	}
+	if st.DeployDriver != "" && st.DeployDriver != target.Deploy.Driver {
+		return false
+	}
+	if target.Deploy.Driver == "aliyun-alb" {
+		if strings.HasPrefix(st.CertIdentifier, "local:") {
+			return false
+		}
+		if st.DeployRegion != "" && st.DeployRegion != target.Deploy.Region {
+			return false
+		}
+	}
 	return st.NotAfter.After(m.now().Add(m.renewBefore))
 }
 
@@ -207,7 +220,12 @@ func (m *sslManager) ensure(ctx context.Context) error {
 	var errs []error
 	for _, target := range m.orderedTargets() {
 		if err := m.ensureTarget(ctx, target, state); err != nil {
-			m.log.Error("SSL 证书处理失败", "certificate", target.ID(), "err", err)
+			m.log.Error("SSL 证书处理失败",
+				"certificate", target.ID(),
+				"dns_provider", target.DNSProvider,
+				"deploy_driver", target.Deploy.Driver,
+				"err", err,
+			)
 			errs = append(errs, fmt.Errorf("证书 %s: %w", target.ID(), err))
 		}
 	}
@@ -257,11 +275,17 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 		return fmt.Errorf("部署证书: %w", err)
 	}
 	previousID := prev.CertIdentifier
+	deployRegion := ""
+	if target.Deploy.Driver == "aliyun-alb" {
+		deployRegion = target.Deploy.Region
+	}
 	newState := sslCertState{
 		Domains:        append([]string(nil), target.Domains...),
 		CertIdentifier: certIdentifier,
 		NotAfter:       issued.NotAfter,
 		IssuedAt:       issued.IssuedAt,
+		DeployDriver:   target.Deploy.Driver,
+		DeployRegion:   deployRegion,
 	}
 	if target.Deploy.Driver == "aliyun-alb" && !target.Deploy.Default && previousID != "" && previousID != certIdentifier {
 		newState.PreviousCertIdentifier = previousID

@@ -67,8 +67,6 @@ func hmacSHA256(key, data []byte) []byte {
 }
 
 func dnspodAuthorization(secretID, secretKey, host, action, timestamp string, payload []byte) string {
-	when := time.Unix(0, 0)
-	_ = when
 	ts, err := strconv.ParseInt(timestamp, 10, 64)
 	if err != nil {
 		ts = time.Now().Unix()

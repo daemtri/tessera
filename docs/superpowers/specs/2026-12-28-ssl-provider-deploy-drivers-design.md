@@ -78,8 +78,8 @@ driver = "local"
 - `deploy` 必填表；`driver` 必填，取值只允许 `aliyun-alb` 或 `local`。
 - `aliyun-alb`：`listener_id` 必填非空字符串；`region` 可选（去空白，默认 `cn-hangzhou`）；`default` 可选布尔；未知字段报错。
 - `local`：只允许 `driver` 字段；出现 `listener_id`/`region`/`default` 或其他字段报错。
-- 全局汇总校验按 `listener_id` 分组检查 `aliyun-alb` 目标：同一 listener 下必须有且仅有一个 `default = true`；不同 listener 各自独立。`local` 目标不参与 ALB listener/default 校验。
-- `sitegen.go` 与运行时聚合都执行上述 provider/driver 校验；生成器失败非零退出，运行时不合法元数据导致启动记录 ERROR 并跳过自动 SSL。
+- 默认证书校验分两层：站点生成器校验同站点内每个 `listener_id` 最多一个 `default = true`（同一 listener 可跨站点共享，单站点无法知道其他站点是否提供默认）；运行时聚合校验全局每个存在 `aliyun-alb` 目标的 `listener_id` 必须有且仅有一个 `default = true`，不同 listener 各自独立。`local` 目标不参与 ALB listener/default 校验。
+- `sitegen.go` 校验证书字段、provider/driver、同站点重复默认与 SAN 规则；运行时聚合重新校验全部 provider/driver/deploy 字段与全局每 listener 恰好一个默认。生成器失败非零退出，运行时不合法元数据（包括全局无默认/多个默认）导致启动记录 ERROR 并跳过自动 SSL。
 - `site.json` 中每个证书输出规范化后的最终配置：
 
 ```json
@@ -124,7 +124,7 @@ type SSLCertTarget struct {
 ```
 
 - `ID()` 仍为 `<siteID>/<certName>`；`CASPrefix()` 仍为 `<siteID>-<certName>`。
-- 证书状态文件 `ssl-state.json` 仍为 v2，key 与域名匹配逻辑不变。
+- 证书状态文件 `ssl-state.json` 仍为 v2，key 与域名匹配逻辑不变；新增可选字段 `deploy_driver`/`deploy_region` 记录签发时的部署驱动与 ALB region，用于驱动切换/region 变更时使旧状态失效并重新签发（旧状态缺字段时保持兼容）。
 - 目标排序：`aliyun-alb` 中 `default = true` 的目标优先（可按 listener 维护，不改变单 listener 行为）；随后其他目标。
 
 ### 3.2 DNS Provider 抽象
@@ -165,7 +165,7 @@ type certificateDeployer interface {
   - 阿里云客户端 region 使用 `target.Deploy.Region`（默认 `cn-hangzhou`）；凭证仍为 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`。
 - **`local`**：
   - 固定输出目录 `<data-dir>/certs/<siteID>/<certName>/`；文件 `fullchain.pem`（`issued.CertPEM`，0644）与 `privkey.pem`（`issued.KeyPEM`，0600）；目录 0700。
-  - `Provision` 原子写入（临时文件 + Sync/Chmod + Rename）两文件，返回 `local:<sha256(fullchain PEM)>` 作为 `cert_identifier`。
+  - `Provision` 原子写入两文件（先完整准备两个临时文件并 Sync/Chmod/Close，再备份旧文件并一起替换；任一步失败恢复旧 pair 与权限，清理临时/备份文件），返回 `local:<sha256(fullchain PEM)>` 作为 `cert_identifier`。
   - `Validate` 检查 `fullchain.pem` 哈希与 `cert_identifier` 匹配且 `privkey.pem` 存在非空；缺失/不匹配返回错误，manager 视为状态失效并重新签发（若写文件失败则记录错误并保留旧文件/旧状态）。
   - `Sync` 核对两文件存在且匹配后返回 nil；`previousID` 无清理动作。
 - 失败处理：`Provision` 失败不保存新状态；CAS 上传成功但 `Sync` 失败时先保存新状态（与现行为一致），下周期按状态重试 `Sync` 不重复签发；本地写文件失败保留旧证书与旧状态。

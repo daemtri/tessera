@@ -179,7 +179,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
   - 不生成页面 HTML、`sitemap.xml`、`robots.txt`（由站点 JS 路由或源 `public/` 提供）。
 - `asset_version`：完成复制后对 `public/**` 全部文件按相对路径排序计算 SHA-256 前 10 位十六进制，写入 `site.json`；模板通过 `{{.AssetVersion}}` 使用。
 - 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]`、顶层内容数据（如 `Company`/`Services`/`Interests`）或旧 `[site].hosts` 报错并提示迁移。
-- 校验：非法/重复/通配符路由域名、`base_url` 主机不在 `domains`、未定义/未绑定证书分组、非法证书名/zone/`extra_domains`、重复 SAN、SAN 不在 zone、SAN 超过 100、缺失/非法 `dns_provider` 或 `deploy.driver`、`aliyun-alb` 缺 `listener_id`、`local` 带 `listener_id`/`region`/`default`、旧 `alb_default`、同 listener 重复 `deploy.default`、顶层内容数据、TOML 未知 `[site]`/`[[site.domains]]`/`[site.certificates.<name>]`/`deploy`/`[databases.<name>]` 字段、数据库 driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
+- 校验：非法/重复/通配符路由域名、`base_url` 主机不在 `domains`、未定义/未绑定证书分组、非法证书名/zone/`extra_domains`、重复 SAN、SAN 不在 zone、SAN 超过 100、缺失/非法 `dns_provider` 或 `deploy.driver`、`aliyun-alb` 缺 `listener_id`、`local` 带 `listener_id`/`region`/`default`、旧 `alb_default`、同站点同 listener 多个 `deploy.default`（全局每 listener 恰好一个由启动聚合校验）、顶层内容数据、TOML 未知 `[site]`/`[[site.domains]]`/`[site.certificates.<name>]`/`deploy`/`[databases.<name>]` 字段、数据库 driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
 - 输出使用临时目录替换旧输出，失败保留旧输出；输出根目录权限 `0755`（Unix）。
 - 生成模式不读取 `config.toml`、不读取环境变量/凭证、不连接数据库、不启动 HTTP、不访问网络。
 
@@ -250,7 +250,7 @@ module.exports = {
 - `[site]` 只允许 `id`、`base_url`、`default`、`domains`、`certificates`；未知字段报错；出现 `[[pages]]` 报错；出现任何顶层内容数据键报错（提示放入站点 JS 模块）；出现旧 `hosts` 报错并提示改用 `[[site.domains]]`。
 - `[[site.domains]]` 仅允许 `host`（必填）与 `certificate`（可选）字段；`host` 自动转小写、去末尾 `.`，拒绝通配符、协议、端口、路径、IP 与重复；`base_url` 的 hostname 必须是本站点 `domains` 之一。
 - `[site.certificates.<name>]` 分组名匹配 `^[a-z][a-z0-9_-]{0,31}$`；允许字段 `zone`（必填）、`extra_domains`（可选非空字符串数组）、`dns_provider`（必填：`aliyun`|`dnspod`）、`deploy`（必填表）；证书最终 SAN = 绑定的路由域名（按 `domains` 声明顺序）+ `extra_domains`，去重后 1–100 个且全部位于 `zone` 或其子域；每个分组必须至少绑定一个域名；同一域名不能出现在多个证书；旧 `alb_default` 已移除并报错提示改用 `deploy.default`。
-- `[site.certificates.<name>.deploy]`：`driver` 必填（`aliyun-alb`|`local`）；`aliyun-alb` 必填 `listener_id`，可选 `region`（默认 `cn-hangzhou`）与 `default`（布尔）；`local` 仅允许 `driver` 字段（写入固定路径，不需要额外配置）。全局按 `listener_id` 分组校验：每个存在 `aliyun-alb` 目标的 listener 必须有且仅有一个 `default = true`；不同 listener 各自独立。
+- `[site.certificates.<name>.deploy]`：`driver` 必填（`aliyun-alb`|`local`）；`aliyun-alb` 必填 `listener_id`，可选 `region`（默认 `cn-hangzhou`）与 `default`（布尔）；`local` 仅允许 `driver` 字段（写入固定路径，不需要额外配置）。全局按 `listener_id` 分组校验：每个存在 `aliyun-alb` 目标的 listener 必须有且仅有一个 `default = true`；不同 listener 各自独立。生成器只能检查单站点范围（同站点同 listener 最多一个 true；允许默认证书由共享 listener 的另一站点提供），全局恰好一个在启动聚合时校验；不满足时启动记录 ERROR 并跳过自动 SSL。
 - `[databases.<name>]` 允许字段：`driver`（必填）、`dsn_env`、`read_dsn_envs`、`default`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 与 `read_dsn_envs` 每项需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，`read_dsn_envs` 非空且不重复；连接名需匹配 `^[a-z][a-z0-9_]{0,31}$` 且不能是保留名（`table/raw/exec/transaction/read/write/connection/name/length/prototype/constructor/call/apply/bind/arguments/caller/toString/valueOf/hasOwnProperty/__proto__`）。
 - 默认连接：`[database]` 旧格式等价于名为 `default` 的默认连接（允许 `read_dsn_envs`，不允许 `default` 字段），不能与 `[databases]` 同时出现；`[databases]` 仅一个连接且未写 `default` 时自动成为默认（显式 `default = false` 则不自动）；多个 `default=true` 报错；多个连接均未设置 default 时允许存在但无默认连接。
 - `site.json` 输出 `databases` 脱敏映射与展开后的 `certificates`；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
@@ -717,11 +717,12 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (
 - `aliyun`：使用阿里云 Alidns `AddDomainRecord` / `DeleteDomainRecord` / `DescribeDomainInfo`；凭证为 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`。
 - `dnspod`：使用腾讯云 API 3.0（`dnspod.tencentcloudapi.com`，版本 `2021-03-23`，TC3-HMAC-SHA256）；`CreateRecord` 添加 TXT、`DeleteRecord` 删除（按 zone + RecordId）、`DescribeDomainList` 的 `EffectiveDNS` 查询权威 NS；凭证为 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`。
 - 缺少某 provider 凭证或调用失败只影响使用该 provider 的证书，不影响使用其他 provider 的证书与站点 HTTP。
+- `ssl-state.json` v2 新增可选 `deploy_driver`/`deploy_region` 字段；驱动切换或 ALB region 变更时旧状态失效并重新签发（旧状态缺字段保持兼容）；`aliyun-alb` 的校验会拒绝 `local:` 前缀证书标识。
 
 **部署驱动**
 
 - `aliyun-alb`：新证书上传到阿里云 CAS（名称 `<siteID>-<certName>-<UTC时间>`），再按目标 `listener_id` 同步：默认证书调用 `UpdateListenerAttribute`；扩展（SNI）证书先 `AssociateAdditionalCertificatesWithListener` 关联并轮询确认 `Associated`，续期时再解绑旧证书并轮询确认移除；列表查询自动处理 `NextToken` 分页；失败时下周期重试同步不重复签发，不解绑默认证书或其他目标使用中的证书。
-- `local`：固定写入 `<data>/certs/<siteID>/<certName>/fullchain.pem`（0644）与 `privkey.pem`（0600），目录 0700；临时文件 + 原子重命名替换；状态 `cert_identifier` 为 `local:<fullchain SHA-256>`；文件缺失/内容不匹配时 `Validate` 失败并触发重新签发；不调用 CAS/ALB。
+- `local`：固定写入 `<data>/certs/<siteID>/<certName>/fullchain.pem`（0644）与 `privkey.pem`（0600），目录强制 0700；先完整写入两个临时文件，备份旧文件后成对替换，任一步失败回滚旧文件并清理临时/备份文件；状态 `cert_identifier` 为 `local:<fullchain SHA-256>`；文件缺失/内容不匹配/私钥为空时 `Validate` 失败并触发重新签发；不调用 CAS/ALB。
 
 **证书生命周期与状态**
 
@@ -893,7 +894,7 @@ server {
 
 - 配置/生成器测试：`config.toml` 仅接受 `[sites]`/`[acme]`（`email`/`directory`），拒绝 `[alb]`、`[[certificates]]`、`[acme].region` 并给迁移提示；证书 `dns_provider`（`aliyun`/`dnspod`）与 `deploy`（`aliyun-alb`/`local`）校验、`site.json` 输出、旧 `alb_default` 拒绝、同 listener 默认证书校验、多证书分组输出测试。
 - DNS provider 测试：阿里云 Alidns 适配、DNSPod TC3-HMAC-SHA256 签名/请求头/请求体/响应解析/NS 查询/错误不泄漏凭证、缺失凭证只影响对应 provider。
-- 部署驱动测试：`local` 固定路径/权限/原子替换/指纹校验/文件缺失触发重签、`aliyun-alb` CAS+ALB 默认/扩展证书与失败重试回归、混合 provider/driver 目标选择、缺少凭证隔离、多 listener 独立默认证书同步测试。
+- 部署驱动测试：`local` 固定路径/目录与文件权限/原子成对替换/第二次 rename 失败回滚保留旧 pair/指纹校验/私钥为空拒绝/文件缺失触发重签、`aliyun-alb` CAS+ALB 默认/扩展证书与失败重试回归、驱动切换 `local`→`aliyun-alb` 与 region 变更触发重签、混合 provider/driver 目标选择、缺少阿里云或腾讯云凭证隔离、多 listener 独立默认证书同步测试。
 - 本地构建/冒烟（v1.9.0）：`go test ./... -count=1`（`ok xinfu.site 14.328s`）、`go vet ./...`、`CGO_ENABLED=0 go build ./...`、`build.ps1 -Version 1.9.0` 通过；`dist/sites/guizhouxinfu/site.json` 证书包含 `dns_provider:"aliyun"` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`，无 `data`/DSN；本地临时 SQLite 冒烟（127.0.0.1:18091）`/api/healthz` 返回 `1.9.0`，6 个页面 200 且含公司名称/ICP，`/nope`、`/site.json`、`/lib/site-data.js` 404；`POST /api/contact` 返回 `XF-20261228-29668A` 并写入临时 SQLite 1 行；缺少阿里云凭证时仅记录该证书的部署驱动错误，HTTP 服务正常（已由测试覆盖）。
 
 2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.9.0** 并验证：

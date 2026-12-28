@@ -53,6 +53,12 @@ func (d *aliyunALBDeployer) Provision(ctx context.Context, target SSLCertTarget,
 }
 
 func (d *aliyunALBDeployer) Validate(ctx context.Context, target SSLCertTarget, certID string) error {
+	if target.Deploy.Driver != "aliyun-alb" {
+		return fmt.Errorf("目标部署驱动不是 aliyun-alb: %q", target.Deploy.Driver)
+	}
+	if strings.HasPrefix(certID, "local:") {
+		return errors.New("本地证书标识不能用于 aliyun-alb 部署")
+	}
 	return nil
 }
 

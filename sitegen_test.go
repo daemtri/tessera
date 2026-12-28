@@ -297,6 +297,43 @@ driver = "local"
 	}
 }
 
+func TestGenerateSiteAllowsDefaultOwnedByAnotherSite(t *testing.T) {
+	siteTOML := `
+[site]
+id = "testsite"
+base_url = "https://a.test.example.com"
+
+[[site.domains]]
+host = "a.test.example.com"
+certificate = "website"
+
+[site.certificates.website]
+zone = "test.example.com"
+dns_provider = "aliyun"
+
+[site.certificates.website.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-shared"
+`
+	dir := t.TempDir()
+	files := map[string]string{"site.toml": siteTOML}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, dir, files)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(dir, outDir); err != nil {
+		t.Fatalf("generateSite shared-listener non-default cert: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
+		t.Fatalf("parse site.json: %v", err)
+	}
+	if len(meta.Certificates) != 1 || meta.Certificates[0].Deploy.Default {
+		t.Fatalf("certificates = %#v", meta.Certificates)
+	}
+}
+
 func TestGenerateSiteDomainAndCertificateInvalid(t *testing.T) {
 	baseSite := func(domains, certs string) string {
 		return "[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n" + domains + "\n" + certs

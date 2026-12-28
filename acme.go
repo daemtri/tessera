@@ -258,7 +258,7 @@ func lookupTXTFromServers(ctx context.Context, fqdn string, servers []string, qu
 
 func (i *acmeIssuer) Issue(ctx context.Context, dns dnsProvider, zone string, domains []string) (IssuedCertificate, error) {
 	if dns == nil {
-		return IssuedCertificate{}, errors.New("ACME ?? DNS provider")
+		return IssuedCertificate{}, errors.New("ACME 缺少 DNS provider")
 	}
 	if len(domains) == 0 {
 		return IssuedCertificate{}, errors.New("ACME 域名列表为空")

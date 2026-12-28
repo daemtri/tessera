@@ -42,8 +42,6 @@ func verifyDNSPodTC3(t *testing.T, r *http.Request, body []byte, action, secretI
 	if timestamp == "" {
 		t.Fatal("missing X-TC-Timestamp")
 	}
-	date := time.Unix(0, 0)
-	_ = date
 	ts, err := time.ParseDuration(timestamp + "s")
 	if err != nil {
 		t.Fatalf("bad X-TC-Timestamp %q", timestamp)

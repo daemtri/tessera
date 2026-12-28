@@ -115,6 +115,74 @@ func TestLocalDeployerProvisionValidate(t *testing.T) {
 	}
 }
 
+func TestLocalDeployerProvisionFailurePreservesOldPair(t *testing.T) {
+	dataDir := t.TempDir()
+	d := newLocalDeployer(dataDir)
+	target := localTestTarget()
+	ctx := context.Background()
+	oldIssued := IssuedCertificate{CertPEM: "OLD-CERT\n", KeyPEM: "OLD-KEY\n"}
+	oldID, err := d.Provision(ctx, target, oldIssued)
+	if err != nil {
+		t.Fatalf("seed Provision: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		dir := filepath.Join(dataDir, "certs", "guizhouxinfu", "local")
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Fatalf("cert dir mode = %o, want 700", info.Mode().Perm())
+		}
+	}
+
+	d.renameFile = func(oldPath, newPath string) error {
+		if strings.Contains(filepath.Base(oldPath), ".cert-privkey-") && strings.HasSuffix(newPath, "privkey.pem") {
+			return os.ErrPermission
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	if _, err := d.Provision(ctx, target, IssuedCertificate{CertPEM: "NEW-CERT\n", KeyPEM: "NEW-KEY\n"}); err == nil {
+		t.Fatal("expected injected rename failure")
+	}
+	dir := filepath.Join(dataDir, "certs", "guizhouxinfu", "local")
+	if got := readFile(t, filepath.Join(dir, "fullchain.pem")); got != oldIssued.CertPEM {
+		t.Fatalf("fullchain changed after failed Provision: %q", got)
+	}
+	if got := readFile(t, filepath.Join(dir, "privkey.pem")); got != oldIssued.KeyPEM {
+		t.Fatalf("privkey changed after failed Provision: %q", got)
+	}
+	if err := d.Validate(ctx, target, oldID); err != nil {
+		t.Fatalf("old pair invalid after failed Provision: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "fullchain.pem" && entry.Name() != "privkey.pem" {
+			t.Fatalf("leftover temp/backup file: %s", entry.Name())
+		}
+	}
+}
+
+func TestLocalDeployerRejectsEmptyPrivkey(t *testing.T) {
+	dataDir := t.TempDir()
+	d := newLocalDeployer(dataDir)
+	target := localTestTarget()
+	issued := IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY"}
+	id, err := d.Provision(context.Background(), target, issued)
+	if err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "certs", "guizhouxinfu", "local", "privkey.pem"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Validate(context.Background(), target, id); err == nil {
+		t.Fatal("expected error for empty privkey.pem")
+	}
+}
+
 func TestDeployerResolver(t *testing.T) {
 	env := map[string]string{}
 	resolver := newDeployerResolver(t.TempDir(), func(key string) string { return env[key] }, nil)
