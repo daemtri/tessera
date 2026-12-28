@@ -47,18 +47,13 @@ root = "custom"
 
 [acme]
 email = "admin@example.com"
-region = "cn-beijing"
 directory = "https://acme.example/dir"
-
-[alb]
-listener_id = "lsn-test"
 `)
 		cfg, err := loadAppConfig(path)
 		if err != nil {
 			t.Fatalf("loadAppConfig: %v", err)
 		}
-		if cfg.Sites.Root != "custom" || cfg.SSL.Email != "admin@example.com" || cfg.SSL.Region != "cn-beijing" ||
-			cfg.SSL.ACMEDirectory != "https://acme.example/dir" || cfg.SSL.ALBListenerID != "lsn-test" {
+		if cfg.Sites.Root != "custom" || cfg.SSL.Email != "admin@example.com" || cfg.SSL.ACMEDirectory != "https://acme.example/dir" {
 			t.Fatalf("config = %#v", cfg)
 		}
 		sslCfg, err := loadConfigFile(path)
@@ -73,44 +68,38 @@ listener_id = "lsn-test"
 		if err != nil {
 			t.Fatalf("loadAppConfig defaults: %v", err)
 		}
-		if cfg.Sites.Root != "sites" || cfg.SSL.Region != "cn-hangzhou" {
+		if cfg.Sites.Root != "sites" || cfg.SSL.Email != "" || cfg.SSL.ACMEDirectory != "" {
 			t.Fatalf("defaults = %#v", cfg)
 		}
 	})
 
-	t.Run("certificates-rejected", func(t *testing.T) {
-		path := writeTempConfig(t, `
-[acme]
-region = "cn-hangzhou"
-
-[[certificates]]
-name = "website"
-domains = ["guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = true
-`)
-		_, err := loadAppConfig(path)
-		if err == nil {
-			t.Fatal("expected error for config.toml [[certificates]]")
+	t.Run("migrated-or-unknown-fields-rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			want    []string
+		}{
+			{"certificates", "[[certificates]]\nname = \"website\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n", []string{"site.toml", "site.domains", "site.certificates"}},
+			{"alb", "[alb]\nlistener_id = \"lsn-test\"\n", []string{"site.toml", "deploy", "listener_id"}},
+			{"acme-region", "[acme]\nregion = \"cn-hangzhou\"\n", []string{"site.toml", "deploy", "region"}},
+			{"unknown-acme", "[acme]\nemial = \"admin@example.com\"\n", nil},
+			{"unknown-sites", "[sites]\nroot = \"sites\"\nunknown = true\n", nil},
+			{"top-level", "top_level = true\n", nil},
+			{"syntax", "not toml = [", nil},
 		}
-		if !strings.Contains(err.Error(), "site.toml") || !strings.Contains(err.Error(), "site.domains") || !strings.Contains(err.Error(), "site.certificates") {
-			t.Fatalf("migration error = %v", err)
-		}
-	})
-
-	t.Run("unknown-fields", func(t *testing.T) {
-		cases := []string{
-			"[acme]\nemial = \"admin@example.com\"\n",
-			"[alb]\nlistenerId = \"lsn-test\"\n",
-			"[sites]\nroot = \"sites\"\nunknown = true\n",
-			"top_level = true\n",
-			"not toml = [",
-		}
-		for _, content := range cases {
-			path := writeTempConfig(t, content)
-			if _, err := loadAppConfig(path); err == nil {
-				t.Fatalf("expected error for %q", content)
-			}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := writeTempConfig(t, tc.content)
+				_, err := loadAppConfig(path)
+				if err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error %q missing %q", err.Error(), want)
+					}
+				}
+			})
 		}
 	})
 }
@@ -120,203 +109,213 @@ func TestLoadSiteCertTargets(t *testing.T) {
 	writeSiteMetaJSON(t, root, "site-a", SiteRuntimeMeta{
 		ID: "sitea",
 		Certificates: []SiteCertificateMeta{{
-			Name:       "website",
-			Zone:       "example.com",
-			Domains:    []string{"example.com", "www.example.com", "*.example.com"},
-			ALBDefault: true,
+			Name:        "website",
+			Zone:        "example.com",
+			Domains:     []string{"example.com", "www.example.com", "*.example.com"},
+			DNSProvider: "aliyun",
+			Deploy: SiteCertificateDeployMeta{
+				Driver:     "aliyun-alb",
+				ListenerID: "lsn-a",
+				Region:     "cn-hangzhou",
+				Default:    true,
+			},
 		}},
 	})
 	writeSiteMetaJSON(t, root, "site-b", SiteRuntimeMeta{
 		ID: "siteb",
 		Certificates: []SiteCertificateMeta{{
-			Name:    "api",
-			Zone:    "example.com",
-			Domains: []string{"api.example.com"},
+			Name:        "api",
+			Zone:        "example.com",
+			Domains:     []string{"api.example.com"},
+			DNSProvider: "aliyun",
+			Deploy: SiteCertificateDeployMeta{
+				Driver:     "aliyun-alb",
+				ListenerID: "lsn-a",
+				Region:     "cn-beijing",
+			},
+		}},
+	})
+	writeSiteMetaJSON(t, root, "site-c", SiteRuntimeMeta{
+		ID: "sitec",
+		Certificates: []SiteCertificateMeta{{
+			Name:        "local",
+			Zone:        "example.com",
+			Domains:     []string{"local.example.com"},
+			DNSProvider: "dnspod",
+			Deploy:      SiteCertificateDeployMeta{Driver: "local"},
 		}},
 	})
 	writeSiteMetaJSON(t, root, "plain", SiteRuntimeMeta{ID: "plain"})
 
-	targets, err := loadSiteCertTargets(root, "lsn-test")
+	targets, err := loadSiteCertTargets(root)
 	if err != nil {
 		t.Fatalf("loadSiteCertTargets: %v", err)
 	}
 	want := []SSLCertTarget{
 		{
-			SiteID:  "sitea",
-			Name:    "website",
-			Domains: []string{"example.com", "www.example.com", "*.example.com"},
-			DNSZone: "example.com",
-			Default: true,
+			SiteID:      "sitea",
+			Name:        "website",
+			Domains:     []string{"example.com", "www.example.com", "*.example.com"},
+			DNSZone:     "example.com",
+			DNSProvider: "aliyun",
+			Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-hangzhou", Default: true},
 		},
 		{
-			SiteID:  "siteb",
-			Name:    "api",
-			Domains: []string{"api.example.com"},
-			DNSZone: "example.com",
+			SiteID:      "siteb",
+			Name:        "api",
+			Domains:     []string{"api.example.com"},
+			DNSZone:     "example.com",
+			DNSProvider: "aliyun",
+			Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-beijing"},
+		},
+		{
+			SiteID:      "sitec",
+			Name:        "local",
+			Domains:     []string{"local.example.com"},
+			DNSZone:     "example.com",
+			DNSProvider: "dnspod",
+			Deploy:      SSLCertDeploy{Driver: "local"},
 		},
 	}
 	if !reflect.DeepEqual(targets, want) {
 		t.Fatalf("targets = %#v, want %#v", targets, want)
 	}
 
-	// No listener allows no default (or exactly one default).
-	noDefaultRoot := t.TempDir()
-	writeSiteMetaJSON(t, noDefaultRoot, "api", SiteRuntimeMeta{
-		ID: "siteapi",
-		Certificates: []SiteCertificateMeta{{
-			Name:    "api",
-			Zone:    "example.com",
-			Domains: []string{"api.example.com"},
-		}},
+	// Different listeners each have their own default rule; region defaults to cn-hangzhou.
+	multiListenerRoot := t.TempDir()
+	writeSiteMetaJSON(t, multiListenerRoot, "a", SiteRuntimeMeta{
+		ID: "multia",
+		Certificates: []SiteCertificateMeta{
+			{Name: "one", Zone: "example.com", Domains: []string{"one.example.com"}, DNSProvider: "aliyun", Deploy: SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-1", Default: true}},
+		},
 	})
-	targets, err = loadSiteCertTargets(noDefaultRoot, "")
-	if err != nil || len(targets) != 1 || targets[0].SiteID != "siteapi" || targets[0].Name != "api" {
-		t.Fatalf("targets no listener = %#v, %v", targets, err)
+	writeSiteMetaJSON(t, multiListenerRoot, "b", SiteRuntimeMeta{
+		ID: "multib",
+		Certificates: []SiteCertificateMeta{
+			{Name: "two", Zone: "example.com", Domains: []string{"two.example.com"}, DNSProvider: "dnspod", Deploy: SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-2", Default: true}},
+		},
+	})
+	targets, err = loadSiteCertTargets(multiListenerRoot)
+	if err != nil || len(targets) != 2 || targets[0].Deploy.Region != "cn-hangzhou" || targets[1].Deploy.Region != "cn-hangzhou" {
+		t.Fatalf("multi listener targets = %#v, %v", targets, err)
 	}
 
-	// Listener with no certificate targets stays disabled without error.
-	if targets, err := loadSiteCertTargets(t.TempDir(), "lsn-test"); err != nil || len(targets) != 0 {
+	// No certificate targets stays disabled without error.
+	if targets, err := loadSiteCertTargets(t.TempDir()); err != nil || len(targets) != 0 {
 		t.Fatalf("no targets = %#v, %v; want empty, nil", targets, err)
 	}
 }
 
 func TestLoadSiteCertTargetsInvalid(t *testing.T) {
-	oneTarget := func(siteID, certName, zone string, domains []string, albDefault bool) SiteRuntimeMeta {
+	oneTarget := func(siteID, certName, zone string, domains []string, provider string, deploy SiteCertificateDeployMeta) SiteRuntimeMeta {
 		return SiteRuntimeMeta{
 			ID: siteID,
 			Certificates: []SiteCertificateMeta{{
-				Name:       certName,
-				Zone:       zone,
-				Domains:    domains,
-				ALBDefault: albDefault,
+				Name:        certName,
+				Zone:        zone,
+				Domains:     domains,
+				DNSProvider: provider,
+				Deploy:      deploy,
 			}},
 		}
+	}
+	albDefault := func(listener string) SiteCertificateDeployMeta {
+		return SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: listener, Region: "cn-hangzhou", Default: true}
+	}
+	albSecondary := func(listener string) SiteCertificateDeployMeta {
+		return SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: listener, Region: "cn-hangzhou"}
 	}
 	manyDomains := make([]string, 0, 101)
 	for i := 0; i < 101; i++ {
 		manyDomains = append(manyDomains, "d"+strconv.Itoa(i)+".example.com")
 	}
 	cases := []struct {
-		name     string
-		listener string
-		setup    func(t *testing.T, root string)
+		name  string
+		setup func(t *testing.T, root string)
 	}{
-		{
-			name:     "listener-no-default",
-			listener: "lsn-test",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "website", "example.com", []string{"example.com"}, false))
-			},
-		},
-		{
-			name:     "two-defaults-with-listener",
-			listener: "lsn-test",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, true))
-				writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"b.example.com"}, true))
-			},
-		},
-		{
-			name: "two-defaults-without-listener",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, true))
-				writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"b.example.com"}, true))
-			},
-		},
-		{
-			name: "duplicate-domain-across-sites",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"example.com"}, false))
-				writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"example.com"}, false))
-			},
-		},
-		{
-			name: "duplicate-domain-within-cert",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"example.com", "example.com"}, false))
-			},
-		},
-		{
-			name: "duplicate-site-id",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("dup", "a", "example.com", []string{"a.example.com"}, false))
-				writeSiteMetaJSON(t, root, "b", oneTarget("dup", "b", "example.com", []string{"b.example.com"}, false))
-			},
-		},
-		{
-			name: "invalid-site-id",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("Bad ID", "a", "example.com", []string{"a.example.com"}, false))
-			},
-		},
-		{
-			name: "invalid-cert-name",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "Bad", "example.com", []string{"a.example.com"}, false))
-			},
-		},
-		{
-			name: "duplicate-cert-name-within-site",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", SiteRuntimeMeta{
-					ID: "sitea",
-					Certificates: []SiteCertificateMeta{
-						{Name: "api", Zone: "example.com", Domains: []string{"api.example.com"}},
-						{Name: "api", Zone: "example.com", Domains: []string{"admin.example.com"}},
-					},
-				})
-			},
-		},
-		{
-			name: "empty-domains",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", nil, false))
-			},
-		},
-		{
-			name: "too-many-domains",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", manyDomains, false))
-			},
-		},
-		{
-			name: "outside-zone",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"other.com"}, false))
-			},
-		},
-		{
-			name: "wildcard-zone",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "*.example.com", []string{"a.example.com"}, false))
-			},
-		},
-		{
-			name: "invalid-domain",
-			setup: func(t *testing.T, root string) {
-				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"https://example.com"}, false))
-			},
-		},
-		{
-			name: "malformed-site-json",
-			setup: func(t *testing.T, root string) {
-				writeRawSiteJSON(t, root, "a", "{bad")
-			},
-		},
-		{
-			name: "missing-site-json",
-			setup: func(t *testing.T, root string) {
-				if err := os.MkdirAll(filepath.Join(root, "empty"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
+		{"listener-no-default", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "website", "example.com", []string{"example.com"}, "aliyun", albSecondary("lsn-a")))
+		}},
+		{"listener-two-defaults", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "aliyun", albDefault("lsn-a")))
+			writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"b.example.com"}, "aliyun", albDefault("lsn-a")))
+		}},
+		{"local-with-default", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local", Default: true}))
+		}},
+		{"local-with-listener", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local", ListenerID: "lsn-a"}))
+		}},
+		{"local-with-region", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local", Region: "cn-hangzhou"}))
+		}},
+		{"unknown-provider", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "cloudflare", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"missing-provider", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"unknown-driver", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "nginx"}))
+		}},
+		{"alb-missing-listener", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "aliyun-alb"}))
+		}},
+		{"duplicate-domain-across-sites", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+			writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"example.com"}, "dnspod", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"duplicate-domain-within-cert", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"example.com", "example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"duplicate-site-id", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("dup", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+			writeSiteMetaJSON(t, root, "b", oneTarget("dup", "b", "example.com", []string{"b.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"invalid-site-id", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("Bad ID", "a", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"invalid-cert-name", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "Bad", "example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"duplicate-cert-name-within-site", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", SiteRuntimeMeta{
+				ID: "sitea",
+				Certificates: []SiteCertificateMeta{
+					{Name: "api", Zone: "example.com", Domains: []string{"api.example.com"}, DNSProvider: "aliyun", Deploy: SiteCertificateDeployMeta{Driver: "local"}},
+					{Name: "api", Zone: "example.com", Domains: []string{"admin.example.com"}, DNSProvider: "aliyun", Deploy: SiteCertificateDeployMeta{Driver: "local"}},
+				},
+			})
+		}},
+		{"empty-domains", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", nil, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"too-many-domains", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", manyDomains, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"outside-zone", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"other.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"wildcard-zone", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "*.example.com", []string{"a.example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"invalid-domain", func(t *testing.T, root string) {
+			writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"https://example.com"}, "aliyun", SiteCertificateDeployMeta{Driver: "local"}))
+		}},
+		{"malformed-site-json", func(t *testing.T, root string) {
+			writeRawSiteJSON(t, root, "a", "{bad")
+		}},
+		{"missing-site-json", func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "empty"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			tc.setup(t, root)
-			if _, err := loadSiteCertTargets(root, tc.listener); err == nil {
+			if _, err := loadSiteCertTargets(root); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
@@ -331,89 +330,85 @@ root = "sites"
 
 [acme]
 email = "admin@example.com"
-region = "cn-beijing"
-
-[alb]
-listener_id = "lsn-test"
+directory = "https://acme.example/dir"
 `)
 		root := t.TempDir()
 		writeSiteMetaJSON(t, root, "sitea", SiteRuntimeMeta{
 			ID: "sitea",
 			Certificates: []SiteCertificateMeta{{
-				Name:       "website",
-				Zone:       "example.com",
-				Domains:    []string{"example.com", "*.example.com"},
-				ALBDefault: true,
+				Name:        "website",
+				Zone:        "example.com",
+				Domains:     []string{"example.com", "*.example.com"},
+				DNSProvider: "aliyun",
+				Deploy:      SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou", Default: true},
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
 			ExplicitConfigPath: cfgPath,
 			SitesRoot:          root,
 			DataDir:            "/data",
-			Version:            "1.8.0",
+			Version:            "1.9.0",
 		})
 		if err != nil {
 			t.Fatalf("resolveSSLConfig: %v", err)
 		}
-		if cfg.Email != "admin@example.com" || cfg.Region != "cn-beijing" || cfg.ALBListenerID != "lsn-test" ||
-			cfg.DataDir != "/data" || cfg.Version != "1.8.0" || len(cfg.Certificates) != 1 {
+		if cfg.Email != "admin@example.com" || cfg.ACMEDirectory != "https://acme.example/dir" ||
+			cfg.DataDir != "/data" || cfg.Version != "1.9.0" || len(cfg.Certificates) != 1 {
 			t.Fatalf("cfg = %#v", cfg)
 		}
-		if cfg.Certificates[0].SiteID != "sitea" || cfg.Certificates[0].Name != "website" || !cfg.Certificates[0].Default {
+		if cfg.Certificates[0].SiteID != "sitea" || cfg.Certificates[0].Name != "website" || cfg.Certificates[0].DNSProvider != "aliyun" {
 			t.Fatalf("target = %#v", cfg.Certificates[0])
 		}
 	})
 
 	t.Run("auto-discovered-config-relative-sites-root", func(t *testing.T) {
 		exeDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[sites]\nroot = \"custom\"\n[alb]\nlistener_id = \"lsn-test\"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[sites]\nroot = \"custom\"\n[acme]\nemail = \"ops@example.com\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		siteRoot := filepath.Join(exeDir, "custom")
 		writeSiteMetaJSON(t, siteRoot, "sitea", SiteRuntimeMeta{
 			ID: "sitea",
 			Certificates: []SiteCertificateMeta{{
-				Name:       "website",
-				Zone:       "example.com",
-				Domains:    []string{"example.com"},
-				ALBDefault: true,
+				Name:        "website",
+				Zone:        "example.com",
+				Domains:     []string{"example.com"},
+				DNSProvider: "aliyun",
+				Deploy:      SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-test", Default: true},
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
 			ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
 			DataDir:        "/data",
-			Version:        "1.8.0",
+			Version:        "1.9.0",
 		})
-		if err != nil || len(cfg.Certificates) != 1 || cfg.ALBListenerID != "lsn-test" {
+		if err != nil || len(cfg.Certificates) != 1 || cfg.Email != "ops@example.com" || cfg.Certificates[0].Deploy.Region != "cn-hangzhou" {
 			t.Fatalf("cfg = %#v, err = %v", cfg, err)
 		}
 	})
 
-	t.Run("app-level-flags-without-config", func(t *testing.T) {
+	t.Run("no-config-uses-acme-defaults", func(t *testing.T) {
 		root := t.TempDir()
 		writeSiteMetaJSON(t, root, "sitea", SiteRuntimeMeta{
 			ID: "sitea",
 			Certificates: []SiteCertificateMeta{{
-				Name:       "website",
-				Zone:       "example.com",
-				Domains:    []string{"example.com"},
-				ALBDefault: true,
+				Name:        "website",
+				Zone:        "example.com",
+				Domains:     []string{"example.com"},
+				DNSProvider: "dnspod",
+				Deploy:      SiteCertificateDeployMeta{Driver: "local"},
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
 			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
 			SitesRoot:      root,
-			Email:          "ops@example.com",
-			ListenerID:     "lsn-flags",
-			ACMEDirectory:  "https://acme.example/dir",
 			DataDir:        "/data",
-			Version:        "1.8.0",
+			Version:        "1.9.0",
 		})
 		if err != nil {
-			t.Fatalf("resolveSSLConfig flags: %v", err)
+			t.Fatalf("resolveSSLConfig no config: %v", err)
 		}
-		if cfg.Email != "ops@example.com" || cfg.Region != "cn-hangzhou" || cfg.ALBListenerID != "lsn-flags" ||
-			cfg.ACMEDirectory != "https://acme.example/dir" || len(cfg.Certificates) != 1 {
+		if cfg.Email != "" || cfg.ACMEDirectory != "" || len(cfg.Certificates) != 1 {
 			t.Fatalf("cfg = %#v", cfg)
 		}
 	})
@@ -425,7 +420,7 @@ listener_id = "lsn-test"
 			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
 			SitesRoot:      root,
 			DataDir:        "/data",
-			Version:        "1.8.0",
+			Version:        "1.9.0",
 		})
 		if err == nil {
 			t.Fatal("expected error for invalid site metadata")
@@ -438,9 +433,8 @@ listener_id = "lsn-test"
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
 			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
 			SitesRoot:      root,
-			ListenerID:     "lsn-test",
 			DataDir:        "/data",
-			Version:        "1.8.0",
+			Version:        "1.9.0",
 		})
 		if err != nil || !reflect.DeepEqual(cfg, SSLConfig{}) {
 			t.Fatalf("cfg = %#v, err = %v; want zero, nil", cfg, err)

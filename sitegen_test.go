@@ -152,7 +152,12 @@ host = "plain.example.com"
 [site.certificates.website]
 zone = "test.example.com"
 extra_domains = ["*.test.example.com"]
-alb_default = true
+dns_provider = "aliyun"
+
+[site.certificates.website.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-test"
+default = true
 `
 	dir := t.TempDir()
 	files := map[string]string{"site.toml": certTOML}
@@ -173,13 +178,23 @@ alb_default = true
 		t.Fatalf("hosts = %#v, want %#v", meta.Hosts, wantHosts)
 	}
 	wantCerts := []SiteCertificateMeta{{
-		Name:       "website",
-		Zone:       "test.example.com",
-		Domains:    []string{"test.example.com", "www.test.example.com", "*.test.example.com"},
-		ALBDefault: true,
+		Name:        "website",
+		Zone:        "test.example.com",
+		Domains:     []string{"test.example.com", "www.test.example.com", "*.test.example.com"},
+		DNSProvider: "aliyun",
+		Deploy: SiteCertificateDeployMeta{
+			Driver:     "aliyun-alb",
+			ListenerID: "lsn-test",
+			Region:     "cn-hangzhou",
+			Default:    true,
+		},
 	}}
 	if !reflect.DeepEqual(meta.Certificates, wantCerts) {
 		t.Fatalf("certificates = %#v, want %#v", meta.Certificates, wantCerts)
+	}
+	rawMeta := readFile(t, filepath.Join(outDir, "site.json"))
+	if !strings.Contains(rawMeta, `"dns_provider": "aliyun"`) || !strings.Contains(rawMeta, `"deploy": {`) {
+		t.Fatalf("site.json missing provider/deploy metadata: %s", rawMeta)
 	}
 
 	plainDir := makeValidTestSite(t)
@@ -192,10 +207,108 @@ alb_default = true
 	}
 }
 
+func TestGenerateSiteMultipleCertificates(t *testing.T) {
+	siteTOML := `
+[site]
+id = "testsite"
+base_url = "https://a.test.example.com"
+
+[[site.domains]]
+host = "a.test.example.com"
+certificate = "a"
+
+[[site.domains]]
+host = "b.test.example.com"
+certificate = "b"
+
+[[site.domains]]
+host = "c.test.example.com"
+certificate = "local"
+
+[site.certificates.a]
+zone = "test.example.com"
+extra_domains = ["*.a.test.example.com"]
+dns_provider = "aliyun"
+
+[site.certificates.a.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-a"
+default = true
+
+[site.certificates.b]
+zone = "test.example.com"
+dns_provider = "aliyun"
+
+[site.certificates.b.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-a"
+region = "cn-beijing"
+
+[site.certificates.local]
+zone = "test.example.com"
+dns_provider = "dnspod"
+
+[site.certificates.local.deploy]
+driver = "local"
+`
+	dir := t.TempDir()
+	files := map[string]string{"site.toml": siteTOML}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, dir, files)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(dir, outDir); err != nil {
+		t.Fatalf("generateSite multi-cert: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
+		t.Fatalf("parse site.json: %v", err)
+	}
+	wantCerts := []SiteCertificateMeta{
+		{
+			Name:        "a",
+			Zone:        "test.example.com",
+			Domains:     []string{"a.test.example.com", "*.a.test.example.com"},
+			DNSProvider: "aliyun",
+			Deploy:      SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-hangzhou", Default: true},
+		},
+		{
+			Name:        "b",
+			Zone:        "test.example.com",
+			Domains:     []string{"b.test.example.com"},
+			DNSProvider: "aliyun",
+			Deploy:      SiteCertificateDeployMeta{Driver: "aliyun-alb", ListenerID: "lsn-a", Region: "cn-beijing"},
+		},
+		{
+			Name:        "local",
+			Zone:        "test.example.com",
+			Domains:     []string{"c.test.example.com"},
+			DNSProvider: "dnspod",
+			Deploy:      SiteCertificateDeployMeta{Driver: "local"},
+		},
+	}
+	if !reflect.DeepEqual(meta.Certificates, wantCerts) {
+		t.Fatalf("certificates = %#v, want %#v", meta.Certificates, wantCerts)
+	}
+	raw := readFile(t, filepath.Join(outDir, "site.json"))
+	if strings.Contains(raw, `"listener_id": ""`) {
+		t.Fatalf("site.json should omit empty deploy fields: %s", raw)
+	}
+}
+
 func TestGenerateSiteDomainAndCertificateInvalid(t *testing.T) {
 	baseSite := func(domains, certs string) string {
 		return "[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n" + domains + "\n" + certs
 	}
+	website := func(body, deploy string) string {
+		return "[site.certificates.website]\nzone = \"test.example.com\"\n" + body + "\n" + deploy
+	}
+	albDeploy := func(extra string) string {
+		return "[site.certificates.website.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\n" + extra
+	}
+	validALB := "dns_provider = \"aliyun\"\n" + albDeploy("")
+	boundOne := "[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n"
 	manyExtras := make([]string, 0, 100)
 	for i := 0; i < 100; i++ {
 		manyExtras = append(manyExtras, `"d`+strconv.Itoa(i)+`.test.example.com"`)
@@ -207,7 +320,7 @@ func TestGenerateSiteDomainAndCertificateInvalid(t *testing.T) {
 		{"legacy-hosts", "[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
 		{"empty-domains", baseSite("domains = []\n", "")},
 		{"non-array-domains", baseSite("domains = \"test.example.com\"\n", "")},
-		{"missing-host", baseSite("[[site.domains]]\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\n")},
+		{"missing-host", baseSite("[[site.domains]]\ncertificate = \"website\"\n", website(validALB, ""))},
 		{"empty-host", baseSite("[[site.domains]]\nhost = \"\"\n", "")},
 		{"non-string-host", baseSite("[[site.domains]]\nhost = 123\n", "")},
 		{"wildcard-host", baseSite("[[site.domains]]\nhost = \"*.test.example.com\"\n", "")},
@@ -218,19 +331,34 @@ func TestGenerateSiteDomainAndCertificateInvalid(t *testing.T) {
 		{"base-url-host-mismatch", "[site]\nid = \"testsite\"\nbase_url = \"https://other.example.com\"\n[[site.domains]]\nhost = \"test.example.com\"\n"},
 		{"unknown-domain-key", baseSite("[[site.domains]]\nhost = \"test.example.com\"\nfoo = 1\n", "")},
 		{"unknown-cert-ref", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"missing\"\n", "")},
-		{"unused-certificate", baseSite("[[site.domains]]\nhost = \"test.example.com\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\n")},
-		{"invalid-cert-name", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"Bad\"\n", "[site.certificates.Bad]\nzone = \"test.example.com\"\n")},
-		{"missing-zone", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nextra_domains = [\"*.test.example.com\"]\n")},
-		{"wildcard-zone", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"*.test.example.com\"\n")},
-		{"extra-non-array", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = \"*.test.example.com\"\n")},
-		{"extra-empty", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = []\n")},
-		{"extra-duplicates-bound", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = [\"test.example.com\"]\n")},
-		{"extra-outside-zone", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = [\"*.other.example.com\"]\n")},
-		{"extra-duplicate", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = [\"*.test.example.com\", \"*.test.example.com\"]\n")},
-		{"too-many-sans", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = ["+strings.Join(manyExtras, ", ")+"]\n")},
-		{"duplicate-domain-across-certs", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\nextra_domains = [\"b.test.example.com\"]\n[site.certificates.b]\nzone = \"test.example.com\"\n")},
-		{"non-bool-alb-default", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nalb_default = \"yes\"\n")},
-		{"two-alb-defaults", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\nalb_default = true\n[site.certificates.b]\nzone = \"test.example.com\"\nalb_default = true\n")},
+		{"unused-certificate", baseSite("[[site.domains]]\nhost = \"test.example.com\"\n", website(validALB, ""))},
+		{"invalid-cert-name", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"Bad\"\n", "[site.certificates.Bad]\nzone = \"test.example.com\"\ndns_provider = \"aliyun\"\n[site.certificates.Bad.deploy]\ndriver = \"local\"\n")},
+		{"missing-zone", baseSite(boundOne, "[site.certificates.website]\ndns_provider = \"aliyun\"\n"+"[site.certificates.website.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\n")},
+		{"wildcard-zone", baseSite(boundOne, "[site.certificates.website]\nzone = \"*.test.example.com\"\ndns_provider = \"aliyun\"\n[site.certificates.website.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\n")},
+		{"extra-non-array", baseSite(boundOne, website("dns_provider = \"aliyun\"\nextra_domains = \"*.test.example.com\"\n"+albDeploy(""), ""))},
+		{"extra-empty", baseSite(boundOne, website("dns_provider = \"aliyun\"\nextra_domains = []\n"+albDeploy(""), ""))},
+		{"extra-duplicates-bound", baseSite(boundOne, website("dns_provider = \"aliyun\"\nextra_domains = [\"test.example.com\"]\n"+albDeploy(""), ""))},
+		{"extra-outside-zone", baseSite(boundOne, website("dns_provider = \"aliyun\"\nextra_domains = [\"*.other.example.com\"]\n"+albDeploy(""), ""))},
+		{"extra-duplicate", baseSite(boundOne, website("dns_provider = \"aliyun\"\nextra_domains = [\"*.test.example.com\", \"*.test.example.com\"]\n"+albDeploy(""), ""))},
+		{"too-many-sans", baseSite(boundOne, website("dns_provider = \"aliyun\"\nextra_domains = ["+strings.Join(manyExtras, ", ")+"]\n"+albDeploy(""), ""))},
+		{"duplicate-domain-across-certs", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\nextra_domains = [\"b.test.example.com\"]\ndns_provider = \"aliyun\"\n[site.certificates.a.deploy]\ndriver = \"local\"\n[site.certificates.b]\nzone = \"test.example.com\"\ndns_provider = \"aliyun\"\n[site.certificates.b.deploy]\ndriver = \"local\"\n")},
+		{"missing-dns-provider", baseSite(boundOne, website("", albDeploy("")))},
+		{"unknown-dns-provider", baseSite(boundOne, website("dns_provider = \"cloudflare\"\n", albDeploy("")))},
+		{"missing-deploy", baseSite(boundOne, "[site.certificates.website]\nzone = \"test.example.com\"\ndns_provider = \"aliyun\"\n")},
+		{"non-table-deploy", baseSite(boundOne, "[site.certificates.website]\nzone = \"test.example.com\"\ndns_provider = \"aliyun\"\ndeploy = \"aliyun-alb\"\n")},
+		{"missing-deploy-driver", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\nlistener_id = \"lsn-test\"\n"))},
+		{"unknown-deploy-driver", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"nginx\"\n"))},
+		{"alb-missing-listener", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"aliyun-alb\"\n"))},
+		{"alb-empty-listener", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"\"\n"))},
+		{"alb-bad-default", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", albDeploy("default = \"yes\"\n")))},
+		{"alb-bad-region", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", albDeploy("region = 123\n")))},
+		{"alb-unknown-key", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", albDeploy("foo = true\n")))},
+		{"local-listener", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\nlistener_id = \"lsn-test\"\n"))},
+		{"local-region", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\nregion = \"cn-hangzhou\"\n"))},
+		{"local-default", baseSite(boundOne, website("dns_provider = \"aliyun\"\n", "[site.certificates.website.deploy]\ndriver = \"local\"\ndefault = true\n"))},
+		{"old-alb-default", baseSite(boundOne, website("alb_default = true\n"+validALB, ""))},
+		{"unknown-cert-key", baseSite(boundOne, website("foo = true\n"+validALB, ""))},
+		{"duplicate-listener-defaults", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\ndns_provider = \"aliyun\"\n[site.certificates.a.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\ndefault = true\n[site.certificates.b]\nzone = \"test.example.com\"\ndns_provider = \"aliyun\"\n[site.certificates.b.deploy]\ndriver = \"aliyun-alb\"\nlistener_id = \"lsn-test\"\ndefault = true\n")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -377,10 +505,16 @@ func TestGenerateXinfuSite(t *testing.T) {
 		t.Fatalf("xinfu site.json base/asset = %#v", meta)
 	}
 	wantCert := SiteCertificateMeta{
-		Name:       "website",
-		Zone:       "guizhouxinfu.com",
-		Domains:    []string{"guizhouxinfu.com", "www.guizhouxinfu.com", "*.guizhouxinfu.com"},
-		ALBDefault: true,
+		Name:        "website",
+		Zone:        "guizhouxinfu.com",
+		Domains:     []string{"guizhouxinfu.com", "www.guizhouxinfu.com", "*.guizhouxinfu.com"},
+		DNSProvider: "aliyun",
+		Deploy: SiteCertificateDeployMeta{
+			Driver:     "aliyun-alb",
+			ListenerID: "lsn-5rt44j9d9ib4xkqjse",
+			Region:     "cn-hangzhou",
+			Default:    true,
+		},
 	}
 	if !reflect.DeepEqual(meta.Certificates, []SiteCertificateMeta{wantCert}) {
 		t.Fatalf("xinfu certificates = %#v, want %#v", meta.Certificates, []SiteCertificateMeta{wantCert})

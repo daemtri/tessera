@@ -22,20 +22,23 @@ const testZone = "guizhouxinfu.com"
 
 func defaultTarget() SSLCertTarget {
 	return SSLCertTarget{
-		SiteID:  "guizhouxinfu",
-		Name:    "website",
-		Domains: []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
-		DNSZone: testZone,
-		Default: true,
+		SiteID:      "guizhouxinfu",
+		Name:        "website",
+		Domains:     []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
+		DNSZone:     testZone,
+		DNSProvider: "aliyun",
+		Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou", Default: true},
 	}
 }
 
 func apiTarget() SSLCertTarget {
 	return SSLCertTarget{
-		SiteID:  "guizhouxinfu",
-		Name:    "api",
-		Domains: []string{"api.guizhouxinfu.com"},
-		DNSZone: testZone,
+		SiteID:      "guizhouxinfu",
+		Name:        "api",
+		Domains:     []string{"api.guizhouxinfu.com"},
+		DNSZone:     testZone,
+		DNSProvider: "aliyun",
+		Deploy:      SSLCertDeploy{Driver: "aliyun-alb", ListenerID: "lsn-test", Region: "cn-hangzhou"},
 	}
 }
 

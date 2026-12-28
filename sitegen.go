@@ -19,11 +19,19 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+type SiteCertificateDeployMeta struct {
+	Driver     string `json:"driver"`
+	ListenerID string `json:"listener_id,omitempty"`
+	Region     string `json:"region,omitempty"`
+	Default    bool   `json:"default,omitempty"`
+}
+
 type SiteCertificateMeta struct {
-	Name       string   `json:"name"`
-	Zone       string   `json:"zone"`
-	Domains    []string `json:"domains"`
-	ALBDefault bool     `json:"alb_default,omitempty"`
+	Name        string                    `json:"name"`
+	Zone        string                    `json:"zone"`
+	Domains     []string                  `json:"domains"`
+	DNSProvider string                    `json:"dns_provider"`
+	Deploy      SiteCertificateDeployMeta `json:"deploy"`
 }
 
 type SiteMeta struct {
@@ -75,7 +83,60 @@ type siteCertSource struct {
 	Name         string
 	Zone         string
 	ExtraDomains []string
-	ALBDefault   bool
+	DNSProvider  string
+	Deploy       SiteCertificateDeployMeta
+}
+
+func parseSiteDeploy(tomlPath, certName string, raw any) (SiteCertificateDeployMeta, error) {
+	table, ok := raw.(map[string]any)
+	if !ok {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy 必须是表", tomlPath, certName)
+	}
+	driverRaw, err := rawString(table, "driver", true)
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
+	}
+	driver := strings.ToLower(strings.TrimSpace(driverRaw))
+	allowed := map[string]bool{"driver": true}
+	switch driver {
+	case "aliyun-alb":
+		allowed["listener_id"] = true
+		allowed["region"] = true
+		allowed["default"] = true
+	case "local":
+	default:
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.driver %q 无效（支持 aliyun-alb、local）", tomlPath, certName, driverRaw)
+	}
+	keys := make([]string, 0, len(table))
+	for key := range table {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !allowed[key] {
+			return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy 包含未知或不适用于 %s 的字段 %q", tomlPath, certName, driver, key)
+		}
+	}
+	if driver == "local" {
+		return SiteCertificateDeployMeta{Driver: "local"}, nil
+	}
+	listenerID, err := rawString(table, "listener_id", true)
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
+	}
+	region := "cn-hangzhou"
+	if _, exists := table["region"]; exists {
+		regionRaw, err := rawString(table, "region", true)
+		if err != nil {
+			return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
+		}
+		region = regionRaw
+	}
+	def, err := rawBool(table, "default")
+	if err != nil {
+		return SiteCertificateDeployMeta{}, fmt.Errorf("%s [site.certificates.%s].deploy.%v", tomlPath, certName, err)
+	}
+	return SiteCertificateDeployMeta{Driver: driver, ListenerID: listenerID, Region: region, Default: def}, nil
 }
 
 func rawTableArray(m map[string]any, key string) ([]map[string]any, error) {
@@ -181,7 +242,10 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			if key != "zone" && key != "extra_domains" && key != "alb_default" {
+			if key == "alb_default" {
+				return nil, fmt.Errorf("%s [site.certificates.%s].alb_default 已移除；请改用 [site.certificates.%s.deploy] 的 default 字段", tomlPath, name, name)
+			}
+			if key != "zone" && key != "extra_domains" && key != "dns_provider" && key != "deploy" {
 				return nil, fmt.Errorf("%s [site.certificates.%s] 包含未知字段 %q", tomlPath, name, key)
 			}
 		}
@@ -219,11 +283,23 @@ func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]
 				extras = append(extras, extra)
 			}
 		}
-		albDefault, err := rawBool(table, "alb_default")
+		providerRaw, err := rawString(table, "dns_provider", true)
 		if err != nil {
 			return nil, fmt.Errorf("%s [site.certificates.%s].%v", tomlPath, name, err)
 		}
-		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, ALBDefault: albDefault}
+		provider := strings.ToLower(strings.TrimSpace(providerRaw))
+		if provider != "aliyun" && provider != "dnspod" {
+			return nil, fmt.Errorf("%s [site.certificates.%s].dns_provider %q 无效（支持 aliyun、dnspod）", tomlPath, name, providerRaw)
+		}
+		deployRaw, exists := table["deploy"]
+		if !exists || deployRaw == nil {
+			return nil, fmt.Errorf("%s [site.certificates.%s] 缺少 deploy 配置", tomlPath, name)
+		}
+		deploy, err := parseSiteDeploy(tomlPath, name, deployRaw)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, DNSProvider: provider, Deploy: deploy}
 	}
 	return out, nil
 }
@@ -250,7 +326,7 @@ func buildSiteCertificates(tomlPath string, domains []siteDomainSource, certSour
 	}
 	sort.Strings(names)
 	seenCertDomains := map[string]string{}
-	defaults := 0
+	defaultsByListener := map[string]int{}
 	out := make([]SiteCertificateMeta, 0, len(names))
 	for _, name := range names {
 		src := certSources[name]
@@ -280,17 +356,18 @@ func buildSiteCertificates(tomlPath string, domains []siteDomainSource, certSour
 			seenCertDomains[extra] = name
 			sans = append(sans, extra)
 		}
-		if src.ALBDefault {
-			defaults++
-			if defaults > 1 {
-				return nil, fmt.Errorf("%s 每个站点最多只能有一个证书分组设置 alb_default = true", tomlPath)
+		if src.Deploy.Driver == "aliyun-alb" && src.Deploy.Default {
+			defaultsByListener[src.Deploy.ListenerID]++
+			if defaultsByListener[src.Deploy.ListenerID] > 1 {
+				return nil, fmt.Errorf("%s ALB 监听 %q 最多只能有一个证书设置 deploy.default = true", tomlPath, src.Deploy.ListenerID)
 			}
 		}
 		out = append(out, SiteCertificateMeta{
-			Name:       src.Name,
-			Zone:       src.Zone,
-			Domains:    sans,
-			ALBDefault: src.ALBDefault,
+			Name:        src.Name,
+			Zone:        src.Zone,
+			Domains:     sans,
+			DNSProvider: src.DNSProvider,
+			Deploy:      src.Deploy,
 		})
 	}
 	return out, nil

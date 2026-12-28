@@ -18,19 +18,25 @@ const (
 	maxDomainLength  = 253
 )
 
+type SSLCertDeploy struct {
+	Driver     string
+	ListenerID string
+	Region     string
+	Default    bool
+}
+
 type SSLCertTarget struct {
-	SiteID  string
-	Name    string
-	Domains []string
-	DNSZone string
-	Default bool
+	SiteID      string
+	Name        string
+	Domains     []string
+	DNSZone     string
+	DNSProvider string
+	Deploy      SSLCertDeploy
 }
 
 type AppSSLConfig struct {
 	Email         string
-	Region        string
 	ACMEDirectory string
-	ALBListenerID string
 }
 
 type SitesConfig struct {
@@ -55,9 +61,8 @@ type SSLConfig struct {
 func (c AppSSLConfig) toSSLConfig(dataDir, version string, targets []SSLCertTarget) SSLConfig {
 	return SSLConfig{
 		Email:         c.Email,
-		Region:        c.Region,
+		Region:        defaultSSLRegion,
 		ACMEDirectory: c.ACMEDirectory,
-		ALBListenerID: c.ALBListenerID,
 		DataDir:       dataDir,
 		Version:       version,
 		Certificates:  append([]SSLCertTarget(nil), targets...),
@@ -66,7 +71,6 @@ func (c AppSSLConfig) toSSLConfig(dataDir, version string, targets []SSLCertTarg
 
 type fileConfig struct {
 	ACME  acmeFileConfig  `toml:"acme"`
-	ALB   albFileConfig   `toml:"alb"`
 	Sites sitesFileConfig `toml:"sites"`
 }
 
@@ -77,11 +81,6 @@ type sitesFileConfig struct {
 type acmeFileConfig struct {
 	Email     string `toml:"email"`
 	Directory string `toml:"directory"`
-	Region    string `toml:"region"`
-}
-
-type albFileConfig struct {
-	ListenerID string `toml:"listener_id"`
 }
 
 func loadConfigFile(path string) (AppSSLConfig, error) {
@@ -102,16 +101,17 @@ func loadAppConfig(path string) (AppConfig, error) {
 		keys := make([]string, 0, len(undecoded))
 		for _, key := range undecoded {
 			ks := key.String()
-			if ks == "certificates" || strings.HasPrefix(ks, "certificates.") {
+			switch {
+			case ks == "certificates" || strings.HasPrefix(ks, "certificates."):
 				return AppConfig{}, fmt.Errorf("配置 %s 的 [[certificates]] 已移除；请将域名与证书配置迁移到站点 site.toml 的 [[site.domains]] 与 [site.certificates.<name>]", path)
+			case ks == "alb" || strings.HasPrefix(ks, "alb."):
+				return AppConfig{}, fmt.Errorf("配置 %s 的 [alb] 已移除；请在站点 site.toml 的 [site.certificates.<name>.deploy] 中配置 listener_id 与 region", path)
+			case ks == "acme.region":
+				return AppConfig{}, fmt.Errorf("配置 %s 的 [acme].region 已移除；请在站点 site.toml 的 [site.certificates.<name>.deploy] 中配置 region", path)
 			}
 			keys = append(keys, ks)
 		}
 		return AppConfig{}, fmt.Errorf("配置 %s 包含未知字段: %s", path, strings.Join(keys, ", "))
-	}
-	region := strings.TrimSpace(fc.ACME.Region)
-	if region == "" {
-		region = defaultSSLRegion
 	}
 	sitesRoot := strings.TrimSpace(fc.Sites.Root)
 	if sitesRoot == "" {
@@ -120,9 +120,7 @@ func loadAppConfig(path string) (AppConfig, error) {
 	return AppConfig{
 		SSL: AppSSLConfig{
 			Email:         strings.TrimSpace(fc.ACME.Email),
-			Region:        region,
 			ACMEDirectory: strings.TrimSpace(fc.ACME.Directory),
-			ALBListenerID: strings.TrimSpace(fc.ALB.ListenerID),
 		},
 		Sites: SitesConfig{Root: sitesRoot},
 	}, nil
@@ -181,13 +179,13 @@ func normalizeZone(raw string) (string, error) {
 	return zone, nil
 }
 
-func validateCertTargets(targets []SSLCertTarget, listenerID string) error {
+func validateCertTargets(targets []SSLCertTarget) error {
 	if len(targets) == 0 {
 		return nil
 	}
 	ids := make(map[string]bool, len(targets))
 	seenDomains := make(map[string]string)
-	defaults := 0
+	defaultsByListener := map[string]int{}
 	for _, target := range targets {
 		if !siteIDRe.MatchString(target.SiteID) {
 			return fmt.Errorf("证书目标的站点 id %q 无效", target.SiteID)
@@ -223,20 +221,52 @@ func validateCertTargets(targets []SSLCertTarget, listenerID string) error {
 			}
 			seenDomains[domain] = id
 		}
-		if target.Default {
-			defaults++
+		switch target.DNSProvider {
+		case "aliyun", "dnspod":
+		default:
+			return fmt.Errorf("证书 %s 的 dns_provider %q 无效", id, target.DNSProvider)
+		}
+		switch target.Deploy.Driver {
+		case "aliyun-alb":
+			listenerID := strings.TrimSpace(target.Deploy.ListenerID)
+			if listenerID == "" {
+				return fmt.Errorf("证书 %s 使用 aliyun-alb 时必须配置 listener_id", id)
+			}
+			if strings.TrimSpace(target.Deploy.Region) == "" {
+				return fmt.Errorf("证书 %s 使用 aliyun-alb 时必须配置 region", id)
+			}
+			if target.Deploy.Default {
+				defaultsByListener[listenerID]++
+			}
+		case "local":
+			if target.Deploy.ListenerID != "" || target.Deploy.Region != "" || target.Deploy.Default {
+				return fmt.Errorf("证书 %s 使用 local 部署时不能配置 listener_id/region/default", id)
+			}
+		default:
+			return fmt.Errorf("证书 %s 的 deploy.driver %q 无效", id, target.Deploy.Driver)
 		}
 	}
-	if defaults > 1 {
-		return fmt.Errorf("全局最多只能有一个 alb_default = true 的证书（当前 %d 个）", defaults)
+	for listenerID, count := range defaultsByListener {
+		if count != 1 {
+			return fmt.Errorf("ALB 监听 %q 必须有且仅有一个 deploy.default = true 的证书（当前 %d 个）", listenerID, count)
+		}
 	}
-	if strings.TrimSpace(listenerID) != "" && defaults != 1 {
-		return fmt.Errorf("配置了 ALB 监听时必须有且仅有一个 alb_default = true 的证书（当前 %d 个）", defaults)
+	// Any listener with aliyun-alb targets but no explicit default is caught too.
+	seenListeners := map[string]bool{}
+	for _, target := range targets {
+		if target.Deploy.Driver == "aliyun-alb" {
+			seenListeners[target.Deploy.ListenerID] = true
+		}
+	}
+	for listenerID := range seenListeners {
+		if defaultsByListener[listenerID] != 1 {
+			return fmt.Errorf("ALB 监听 %q 必须有且仅有一个 deploy.default = true 的证书（当前 %d 个）", listenerID, defaultsByListener[listenerID])
+		}
 	}
 	return nil
 }
 
-func loadSiteCertTargets(sitesRoot, listenerID string) ([]SSLCertTarget, error) {
+func loadSiteCertTargets(sitesRoot string) ([]SSLCertTarget, error) {
 	sitesRoot = strings.TrimSpace(sitesRoot)
 	if sitesRoot == "" {
 		return nil, errors.New("站点根目录不能为空")
@@ -310,16 +340,27 @@ func loadSiteCertTargets(sitesRoot, listenerID string) ([]SSLCertTarget, error) 
 				}
 				domains = append(domains, domain)
 			}
+			provider := strings.ToLower(strings.TrimSpace(cert.DNSProvider))
+			deploy := SSLCertDeploy{
+				Driver:     strings.ToLower(strings.TrimSpace(cert.Deploy.Driver)),
+				ListenerID: strings.TrimSpace(cert.Deploy.ListenerID),
+				Region:     strings.TrimSpace(cert.Deploy.Region),
+				Default:    cert.Deploy.Default,
+			}
+			if deploy.Driver == "aliyun-alb" && deploy.Region == "" {
+				deploy.Region = defaultSSLRegion
+			}
 			targets = append(targets, SSLCertTarget{
-				SiteID:  meta.ID,
-				Name:    name,
-				Domains: domains,
-				DNSZone: zone,
-				Default: cert.ALBDefault,
+				SiteID:      meta.ID,
+				Name:        name,
+				Domains:     domains,
+				DNSZone:     zone,
+				DNSProvider: provider,
+				Deploy:      deploy,
 			})
 		}
 	}
-	if err := validateCertTargets(targets, listenerID); err != nil {
+	if err := validateCertTargets(targets); err != nil {
 		return nil, fmt.Errorf("校验站点证书配置失败: %w", err)
 	}
 	return targets, nil
@@ -329,10 +370,6 @@ type SSLStartupOptions struct {
 	ExplicitConfigPath string
 	ExecutablePath     string
 	SitesRoot          string
-	Email              string
-	ListenerID         string
-	Region             string
-	ACMEDirectory      string
 	DataDir            string
 	Version            string
 }
@@ -381,17 +418,6 @@ func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, error) {
 		if err != nil {
 			return SSLConfig{}, err
 		}
-	} else {
-		region := strings.TrimSpace(opts.Region)
-		if region == "" {
-			region = defaultSSLRegion
-		}
-		appCfg = AppSSLConfig{
-			Email:         strings.TrimSpace(opts.Email),
-			Region:        region,
-			ACMEDirectory: strings.TrimSpace(opts.ACMEDirectory),
-			ALBListenerID: strings.TrimSpace(opts.ListenerID),
-		}
 	}
 	sitesRoot := strings.TrimSpace(opts.SitesRoot)
 	if sitesRoot == "" {
@@ -400,7 +426,7 @@ func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, error) {
 			return SSLConfig{}, err
 		}
 	}
-	targets, err := loadSiteCertTargets(sitesRoot, appCfg.ALBListenerID)
+	targets, err := loadSiteCertTargets(sitesRoot)
 	if err != nil {
 		return SSLConfig{}, err
 	}

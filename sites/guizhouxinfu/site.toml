@@ -14,7 +14,13 @@
 [site.certificates.website]
   zone = "guizhouxinfu.com"
   extra_domains = ["*.guizhouxinfu.com"]
-  alb_default = true
+  dns_provider = "aliyun"
+
+[site.certificates.website.deploy]
+  driver = "aliyun-alb"
+  listener_id = "lsn-5rt44j9d9ib4xkqjse"
+  region = "cn-hangzhou"
+  default = true
 
 [databases.main]
   driver = "sqlite"

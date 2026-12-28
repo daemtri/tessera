@@ -192,12 +192,12 @@ func (m *sslManager) stateValid(target SSLCertTarget, st sslCertState) bool {
 func (m *sslManager) orderedTargets() []SSLCertTarget {
 	ordered := make([]SSLCertTarget, 0, len(m.cfg.Certificates))
 	for _, target := range m.cfg.Certificates {
-		if target.Default {
+		if target.Deploy.Default {
 			ordered = append(ordered, target)
 		}
 	}
 	for _, target := range m.cfg.Certificates {
-		if !target.Default {
+		if !target.Deploy.Default {
 			ordered = append(ordered, target)
 		}
 	}
@@ -256,7 +256,7 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 		NotAfter:       issued.NotAfter,
 		IssuedAt:       issued.IssuedAt,
 	}
-	if !target.Default && previousID != "" && previousID != certIdentifier {
+	if !target.Deploy.Default && previousID != "" && previousID != certIdentifier {
 		newState.PreviousCertIdentifier = previousID
 	}
 	state.Certificates[id] = newState
@@ -370,7 +370,7 @@ func (m *sslManager) syncTarget(ctx context.Context, target SSLCertTarget, state
 		}
 	}
 
-	if target.Default {
+	if target.Deploy.Default {
 		if defaultID == certID {
 			return nil
 		}
