@@ -336,7 +336,8 @@ resolve 对象 `{ status, ok, url, headers, body, bytes }`：
 - worker 收到完成事件后，确认操作仍活动，在 JS 上下文调用对应 resolve/reject，随后排空微任务并推进操作；已结束/已取消操作的完成事件直接丢弃。
 - 每次只处理一个完成事件并排空 Promise 任务，再处理下一个事件；执行 JS 回调时记录当前操作，`http` 调用绑定到该操作；无当前操作时抛错。
 - 事件通道统一接收：宿主请求、HTTP 完成事件、关闭指令。worker 主循环按事件与最近到期时间推进。
-- 关闭/热重载替换旧 runtime 时：worker 立即取消全部在途 HTTP 任务与操作、停止定时器并退出；不执行任何旧 JS 回调；未完成宿主请求按现有不可用语义结束。
+- 热重载成功时新请求立即使用新 runtime；旧 runtime 按现有 host 语义只为在途请求保留，在途 HTTP 可优雅完成，最后引用释放后 worker 停止并取消剩余悬空任务/定时器；热重载失败保留旧 runtime。
+- 显式 `shutdown`（宿主关闭）时：worker 立即取消全部在途 HTTP 任务与操作、停止定时器并退出；不执行任何旧 JS 回调；未完成宿主请求按现有不可用语义结束。所有 `JsHandle` 引用释放（发送端断开）且无在途操作时 worker 也退出。
 
 ### 8.3 HTTP 客户端实现
 
@@ -377,6 +378,6 @@ resolve 对象 `{ status, ok, url, headers, body, bytes }`：
   - 同一站点两个并发请求：第一个等待慢 HTTP 时，第二个请求可完成；慢请求随后正常返回。
   - 等待 HTTP 期间定时任务仍触发；定时任务等待 HTTP 时普通请求可完成；同一站点定时任务不重叠。
   - 单请求超时返回 504、定时任务超时记录日志并继续后续调度；取消后迟到响应不产生回调/响应。
-  - 热重载成功/失败与 `shutdown` 时在途 HTTP 被取消，不污染新 runtime。
+  - 热重载成功时新请求切到新 runtime、旧在途 HTTP 优雅完成；热重载失败保留旧 runtime；`shutdown` 立即取消在途 HTTP，旧回调不污染后续请求/新 runtime。
   - 现有请求/静态/模板/定时任务/错误响应与大小限制回归通过。
 - **质量门槛**：`cargo test --workspace`、`cargo check --workspace --all-targets` 通过；README 补充 5 个模块的 API、示例、限制与安全说明，删除“尚未提供内置模块”描述（保留完整 `app.db` 后续任务说明）。
