@@ -1,55 +1,45 @@
 # Tessera
 
-Tessera 是一个用 Go 编写的多站点 Web 托管服务：单二进制、TOML 配置，并内嵌常驻的服务端 JavaScript 运行时（goja）。可以用类似 Caddy / Nginx 的方式托管多个站点，同时让每个站点用 JavaScript 编写动态路由、模板页面、定时任务、数据库逻辑和反向代理。
-
-仓库内 `sites/guizhouxinfu/` 只是一个示例站点（完整企业官网，含 SQLite 联系表单与自动证书配置），不是程序本体，可删除或替换。
+Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）或 WebAssembly Component（Wasmtime，WASI Preview 2）编写动态路由、模板页面和定时任务。运行与构建都不依赖 Node.js。
 
 ## 特性
 
-- **单二进制、多站点**：一个进程按 Host 路由多个站点；未知 Host 触发站点目录重扫，新站点默认 1 秒内自动发现。
-- **目录即站点**：`sites/<id>/` 就是一个完整站点，`site.toml` 是站点的唯一配置源；支持热重载，加载失败保留旧 runtime。
-- **服务端 JS**：`index.js` 加载时执行一次，请求与定时任务复用同一 goja runtime；支持 `async`/`await`/Promise、模板渲染、`app.every` / `app.cron`。
-- **反向代理**：`app.proxy(pattern, config)` 加载期声明，命中后 Go 直接转发（负载均衡、健康检查、重试、路径/头改写、TLS/mTLS、WebSocket/SSE、gzip、请求体限制）。
-- **内置工具库**：`http`、`hash`、`crypto`、`jwt`、`url`；无需 Node.js/npm。
-- **数据库**：多命名连接、读写分离（`dsn`/`read_dsns`）、GORM；支持 MySQL、PostgreSQL、SQLite（纯 Go，`CGO_ENABLED=0`）。
-- **自动 SSL**：Let's Encrypt ACME DNS-01；支持阿里云 Alidns / 腾讯云 DNSPod DNS 与 `aliyun-alb` / `local` 部署驱动；到期前 30 天自动续期。
-- **配置安全**：所有密钥与 DSN 直接写入站点 `site.toml`（生产文件 `0600`），不读取密钥环境变量；日志不记录请求/响应体、密钥、DSN、SQL 参数。
-- **单二进制部署**：`CGO_ENABLED=0`，构建 Windows / Linux amd64 / arm64。
+- **单二进制、多站点**：一个进程按 Host 路由多个站点；未知 Host 会触发站点目录重扫，新站点自动发现。
+- **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
+- **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
+- **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
+- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供。
+- **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
+- **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
+- **资源限制**：请求体上限 1 MiB、响应体上限 16 MiB；每个站点的处理器/定时任务/实例调用受 `runtime_timeout`（默认 2s，范围 10ms–10m）约束。
 
 ## 快速开始
 
-要求 **Go 1.24+**；运行时不需要 Node.js。
+要求 **Rust 1.98+**（edition 2024）；运行时不需要 Node.js。
 
 ```powershell
-# 构建三平台二进制并生成站点产物
+# 方式一：直接使用 Cargo 构建（产物为 target/release/tessera 或 tessera.exe）
+cargo build --release --locked
+
+# 方式二：构建当前平台并复制到 dist/
 .\build.ps1
 ```
 
-构建产物为 `dist/tessera-windows-amd64.exe`、`dist/tessera-linux-amd64`、`dist/tessera-linux-arm64` 与 `dist/sites/<id>/`（默认版本见 `build.ps1`）。本地也可以直接 `go run .`：
-
-```powershell
-# 生成并运行示例站点
-go run . -generate sites\guizhouxinfu -out .\.tmp\sites\guizhouxinfu
-go run . -addr 127.0.0.1:8080 -sites-dir .\.tmp\sites -data .\.tmp\data -base-url http://127.0.0.1:8080
-```
-
-打开 <http://127.0.0.1:8080>，或：
-
-```bash
-curl -H "Host: guizhouxinfu.com" http://127.0.0.1:8080/api/healthz
-```
+`build.ps1` 只构建当前宿主平台：Windows 输出 `dist/tessera-windows-amd64.exe`，Linux/macOS 输出 `dist/tessera-<os>-<arch>`。加 `-DebugMode` 可构建 debug 版本并复制 debug 二进制。
 
 ### 最小站点
 
 `sites/hello/site.toml`：
 
 ```toml
-[site]
 id = "hello"
 base_url = "http://hello.example.com"
 default = true
 
-[[site.domains]]
+[settings]
+greeting = "hello"
+
+[[domains]]
 host = "hello.example.com"
 ```
 
@@ -58,191 +48,226 @@ host = "hello.example.com"
 ```js
 app.static("/", "public");
 
-app.get("/api/ping", async function (ctx) {
-  return { ok: true, host: ctx.host, asset: app.assetVersion };
-});
-
-app.notFound(function (ctx) {
-  return ctx.json(404, { ok: false, error: "not found" });
+app.get("/api/ping", function (ctx) {
+  return { ok: true, host: ctx.host, greeting: app.settings.greeting };
 });
 ```
 
-在 `sites/hello/public/index.html` 放一个静态首页即可；生成并运行：
+在 `sites/hello/public/index.html` 放一个静态首页即可。运行并访问：
 
 ```powershell
-go run . -generate sites\hello -out .\.tmp\sites\hello
-go run . -addr 127.0.0.1:8080 -sites-dir .\.tmp\sites -data .\.tmp\data
+cargo run -p tessera -- --sites-dir sites --data-dir data --listen 127.0.0.1:8080
 curl -H "Host: hello.example.com" http://127.0.0.1:8080/api/ping
+```
+
+宿主保留健康检查接口 `GET /api/healthz`：
+
+```bash
+curl -H "Host: hello.example.com" http://127.0.0.1:8080/api/healthz
 ```
 
 ## 工作方式
 
 ```text
 sites/<id>/
-├── site.toml          # 站点配置（域名、证书、设置、超时、数据库）
-├── index.js           # 服务端 JS 入口（必需）
-├── lib/**/*.js        # 服务端模块（可选）
-├── templates/*.html   # ctx.render 模板（可选）
-├── static/**          # 生成到 public/static/**（可选）
-└── public/**          # 静态资源（可选，需通过 app.static 注册）
+├── site.toml          # 站点配置（域、设置、运行时等）
+├── index.js           # JS 站点入口（与 index.wasm 互斥）
+├── index.wasm         # Wasm 站点入口（与 index.js 互斥）
+├── lib/**/*.js        # JS 站点相对模块（可选）
+├── templates/*.html   # MiniJinja 模板（可选）
+└── public/**          # 静态资源（可选，需 app.static 注册）
 ```
 
-请求匹配站点后按优先级处理：
+每站点可写数据位于 `<data_dir>/sites/<id>/`，不放入站点目录。`site.toml`、`index.js`、`index.wasm`、`lib/`、`templates/` 等服务端文件永不静态暴露。
 
-`/api/healthz` > `app.proxy` > 精确 HTTP 路由 > `any` 路由 > `app.static` > `app.notFound` > 404。
+请求按 Host 匹配站点；`/api/healthz` 为宿主保留接口。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 404；`/api/*` 未命中固定返回 JSON 404。
 
-- 每个站点独立 runtime、事件循环、模块缓存、数据库连接池、定时任务和反向代理健康检查。
-- `index.js`、依赖模块、`templates/**`、`site.toml`、`public/**` 变化自动重建 runtime；新 runtime 成功后才替换旧实例。
-- `site.toml`、`index.js`、`lib/`、`templates/` 等 `public/` 之外的服务端文件永不静态暴露。
+- 每个站点拥有独立 worker 线程与 runtime；同一站点的请求与定时任务串行执行，站点间互不影响。
+- 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
+- 新站点目录或未知 Host 会自动触发重扫；删除或失效的站点会移除其路由。
 
 ## 配置
 
+配置只来自 CLI 与 TOML 文件，不读取环境变量。
+
 ### 应用配置 `config.toml`
 
-默认读取可执行文件同目录的 `config.toml`（可用 `-config` 指定）：
+默认读取可执行文件同目录的 `config.toml`，也可以用 `--config` 指定：
 
 ```toml
+[server]
+listen = "0.0.0.0:8080"
+base_url = ""          # 可选；为 https:// 时对 X-Forwarded-Proto: http 请求做 HTTPS 重定向
+data_dir = "data"      # 运行数据根目录
+trust_proxy = false    # 保留兼容配置
+
 [sites]
-root = "sites"                 # 站点根目录；相对路径基于 config.toml 所在目录
+root = "sites"         # 站点根目录；相对 config.toml 所在目录
 
 [acme]
-email = "admin@example.com"    # 可选
-directory = ""                 # 留空使用 Let's Encrypt 生产环境
+email = ""             # 可选，供后续自动证书阶段使用
+directory = ""         # 留空使用 Let's Encrypt 生产环境
 ```
+
+`[acme]` 当前阶段仅解析与校验并保存，尚未执行证书签发。未知字段或非法值会在启动时报错。
 
 ### 站点配置 `site.toml`
 
-```toml
-[site]
-id = "demo"
-base_url = "https://demo.example.com"
-default = true                 # 未知 Host 的兜底站点
-runtime_timeout = "2s"         # 处理器/定时任务总超时，10ms–10m
+使用扁平格式，旧式 `[site]` 嵌套写法会直接报错：
 
-[site.settings]                # 只读配置，运行时冻结为 app.settings
+```toml
+id = "demo"                 # 必须与站点目录名一致
+base_url = "https://demo.example.com"
+default = false             # 未知 Host 的兜底站点；全局最多一个 true
+runtime_timeout = "2s"      # 处理器/定时任务/实例调用超时，10ms–10m
+
+[settings]                  # 只读配置：JS 中冻结为 app.settings
 apiBase = "https://api.example.com"
 
-[[site.domains]]
-host = "demo.example.com"
-certificate = "website"        # 可选；绑定到证书分组
-
-[site.certificates.website]
-zone = "example.com"
-extra_domains = ["*.example.com"]
-
-[site.certificates.website.dns]
-type = "aliyun"                # aliyun | dnspod
-access_key_id = "..."
-access_key_secret = "..."
-
-[site.certificates.website.deploy]
-driver = "aliyun-alb"          # aliyun-alb | local
-listener_id = "lsn-..."
-region = "cn-hangzhou"
-default = true
-access_key_id = "..."
-access_key_secret = "..."
-
-[databases.main]
-driver = "sqlite"              # mysql | postgres | sqlite
-dsn = "file:data/app.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
-# read_dsns = ["..."]          # 可选只读副本
-default = true
+[[domains]]
+host = "demo.example.com"   # 精确域名，小写，不支持通配符/IP/端口
+# certificate = "website"   # 可选，绑定证书分组
 ```
 
-- 证书凭据和数据库 DSN 都直接写在 `site.toml`；生产环境仅将真实密钥保存在服务器 `site.toml`（`chmod 600`），不要提交到 Git。
-- DNS provider：`aliyun` 用 `access_key_id`/`access_key_secret`，`dnspod` 用 `secret_id`/`secret_key`；可选 `endpoint`、`ttl`（60–86400，默认 600）。
-- `aliyun-alb` 需要 `listener_id`；同一 `listener_id` 必须有且仅有一个 `default = true`。`local` 写入 `<data>/certs/<siteID>/<certName>/`。
-- 支持多个命名数据库连接；`read_dsns` 只读轮询失败会回退主库。
-- 未知字段、非法值或冲突配置会在生成或启动时报错。
-
-## 站点运行时
-
-```js
-const http = require("http");
-const hash = require("hash");
-
-app.static("/static", "public/static");
-app.get("/", function (ctx) {
-  return ctx.render("home.html", { Title: "Demo" });
-});
-app.get("/api/items", async function (ctx) {
-  const rows = await app.db.table("items").find();
-  return { items: rows };
-});
-app.cron("0 3 * * *", async function () {
-  console.log("cleanup", hash.sha256("ok"));
-});
-app.proxy("/upstream", {
-  match: "prefix",
-  upstreams: ["http://127.0.0.1:9001"],
-  healthCheck: { enabled: true, path: "/health" }
-});
-app.notFound(function (ctx) {
-  return ctx.json(404, { ok: false, error: "not found" });
-});
-```
-
-- `require` 仅支持站点内相对 `.js` 路径与内置模块；相对 `require` 只在加载阶段可用。
-- 处理器 `ctx` 提供 `method`、`path`、`host`、`headers`、`query`、`body`、`bodyText`，响应助手 `ctx.render` / `ctx.json` / `ctx.text`，或直接返回 JSON 值。
-- 不暴露 `fs`、`process.env`、`setTimeout`、Node 内置模块；同一站点 JS 在单事件循环中串行执行。
-
-### 数据库 `app.db`
-
-```js
-await app.db.table("items").create({ id: 1, name: "alpha" });
-const rows = await app.db.table("items").where("name = ?", "alpha").find();
-const same = await app.db("main").table("items").first();
-const out = await app.db.transaction(async (tx) => {
-  await tx.table("items").update({ name: "beta" });
-  return { ok: true };
-});
-```
-
-未配置数据库时 `app.db` 为 `undefined`；连接池在首次操作时惰性打开，数据库不可用不影响静态页面与其他站点。
-
-### 内置模块
-
-- `require("http")`：Promise HTTP 客户端（重定向、gzip、超时、大小限制、TLS/mTLS）。
-- `require("hash")`：MD5/SHA-1/SHA-256/SHA-384/SHA-512、HMAC。
-- `require("crypto")`：随机数/UUID、AES-CBC/GCM、RSA/ECDSA、编码工具。
-- `require("jwt")`：HS/RS/ES 签名与校验。
-- `require("url")`：URL 解析、格式化与查询编码。
-
-## 自动 SSL
-
-- 在 `[site.certificates.<name>]` 配置域名分组，启动时汇总所有站点的证书目标。
-- 使用 Let's Encrypt ACME DNS-01 签发；每 12 小时检查一次，到期前 30 天自动续期。
-- 部署驱动：`aliyun-alb`（上传 CAS 并同步 ALB 默认/扩展证书）或 `local`（写入 `<data>/certs/...`，供 Nginx 等使用）。
-- 缺少某张证书的凭据只影响该证书，不影响其他证书或站点 HTTP。
-- 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等负责。
+- 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须在 `domains` 中。
+- `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
+- `[certificates.<name>]` 与 `[databases.<name>]` 的配置结构会被解析和校验（如未知字段、范围、重复项），但证书签发/部署与 `app.db` 运行时属于后续阶段。
+- `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
+- 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
 
 ## CLI
 
-| 参数 | 环境变量 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `-addr` | `TESSERA_ADDR` | `:8080` | HTTP 监听地址 |
-| `-data` | `TESSERA_DATA_DIR` | `data` | SSL 状态/ACME 账户等运行数据目录 |
-| `-base-url` | `TESSERA_BASE_URL` | 空 | 对外地址；`https://` 时启用 HTTP→HTTPS 重定向 |
-| `-sites-dir` | `TESSERA_SITES_DIR` | 空 | 站点根目录覆盖（优先于 `config.toml`） |
-| `-trust-proxy` | `TESSERA_TRUST_PROXY` | `false` | 兼容参数 |
-| `-config` | `TESSERA_CONFIG` | 空 | 应用配置文件路径 |
-| `-generate` / `-out` | — | 空 | 校验并生成站点到输出目录（不连接网络/数据库） |
-| `-version` | — | — | 打印版本号 |
+```text
+tessera [serve] [OPTIONS]
+tessera check [OPTIONS]
+tessera --version
+```
 
-密钥/DSN 永远只从 TOML 读取，不使用环境变量。
+`serve` 是默认子命令。`serve` 参数：
+
+| 参数 | 覆盖配置项 | 说明 |
+| --- | --- | --- |
+| `--config <path>` | — | 配置文件路径，默认 `<可执行文件目录>/config.toml` |
+| `--listen <addr>` | `server.listen` | HTTP 监听地址 |
+| `--sites-dir <path>` | `sites.root` | 站点根目录 |
+| `--data-dir <path>` | `server.data_dir` | 运行数据目录 |
+| `--base-url <url>` | `server.base_url` | 对外地址 |
+| `--trust-proxy` | `server.trust_proxy` | 保留兼容开关 |
+
+`check` 不启动监听、不访问网络、不执行站点脚本，只校验：
+
+- `config.toml` 与站点 `site.toml`（字段、范围、入口互斥、`id` 与目录名一致）；
+- 模板文件可解析、JS 语法可编译、Wasm Component 可编译且导出符合 ABI。
+
+支持 `--config <path>`、`--sites-dir <path>`，以及 `--site <dir>` 校验单个站点。成功输出 `check ok: <n> site(s)`，失败返回非零退出码并给出字段/站点错误路径。
+
+```powershell
+cargo run -p tessera -- check --site sites\hello
+cargo run -p tessera -- --version
+```
+
+## JS 站点运行时
+
+```js
+const util = require("./lib/util");
+
+app.static("/static", "public");
+
+app.get("/", function (ctx) {
+  return ctx.render("home.html", { title: "Demo" });
+});
+
+app.get("/api/ping", async function (ctx) {
+  return { ok: true, host: ctx.host, path: ctx.path, version: app.assetVersion };
+});
+
+app.every(60000, function () {
+  console.log("tick", util.describe("ok"));
+});
+
+app.cron("0 3 * * *", function () {
+  console.log("cleanup");
+});
+
+app.notFound(function (ctx) {
+  return ctx.text(404, "Not Found");
+});
+```
+
+`app` API（均在加载阶段注册）：
+
+- `app.baseURL`、`app.assetVersion`（`public/**` 内容摘要前 16 位十六进制）、`app.settings`（`[settings]` 的深度冻结对象）。
+- `app.get` / `app.post` / `app.put` / `app.patch` / `app.delete` / `app.head` / `app.options` / `app.any(path, handler)`：精确路径匹配；`/api/healthz` 保留。
+- `app.static(prefix, dir)`：挂载站点内静态目录；仅 `GET`/`HEAD`，支持 clean URL（`<path>`、`<path>/index.html`、`<path>.html`）与 `ETag`/`Last-Modified`/304。
+- `app.every(ms, handler)` 与 `app.cron("分 时 日 月 周", handler)`：5 段本地时间 cron；同站点串行不重叠，单次执行受 `runtime_timeout` 限制。
+- `app.notFound(handler)`：用于非 `/api` 的 `GET`/`HEAD` 未命中请求。
+
+处理器 `ctx` 字段：`method`、`path`、`host`、`headers`、`query`、`body`（JSON 请求体解析结果，否则 `null`）、`bodyText`、`bodyError`。响应方式：
+
+- `ctx.render(template, data?, status?)`：渲染 `templates/*.html`（MiniJinja 自动转义，自动合并基础变量，`data` 可覆盖）。
+- `ctx.json(status, value, headers?)`、`ctx.text(status, text, headers?)`：指定状态码与可选响应头。
+- 直接返回普通对象/数组/字符串/数字/布尔值 → 200 JSON；返回 `undefined`/`null` → 204。
+
+模块与限制：
+
+- `require` 仅支持站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`），解析顺序为 `<path>.js` → `<path>/index.js`；只允许在加载阶段使用，越界加载会被拒绝。
+- 支持 `async`/`await`/Promise；未捕获异常返回 500，超时返回 504，站点 worker 在错误后仍可继续处理后续请求。
+- 不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 或 Node 内置模块；`console.log/info/warn/error` 写入宿主结构化日志。
+- 当前阶段尚未提供 `app.db`、`app.proxy` 与内置模块 `require("http" | "hash" | "crypto" | "jwt" | "url")`。
+
+## Wasm 站点运行时
+
+站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 线程中的持久实例里运行，请求间状态保留；trap、超时或热重载后实例销毁并在下一次请求重建。
+
+Wasm 站点的 `site.toml` 可额外配置：
+
+```toml
+[wasm]
+max_memory_bytes = 67108864     # 默认 64 MiB
+fuel = 50000000                 # 可选；未设置则不设 fuel 上限，仍受 runtime_timeout 约束
+
+[wasm.env]                      # 显式注入，不继承宿主环境变量
+APP_ENV = "production"
+
+[wasm.fs]
+mounts = [
+  # 相对站点目录；强制只读，writable = true 会报错；路径必须存在且不得越界
+  { guest = "/public", path = "site:public", writable = false },
+  # 相对 <data_dir>/sites/<id>/；目录自动创建，可读写
+  { guest = "/data", path = "data:cache", writable = true },
+]
+```
+
+标准 WASI Preview 2 能力：
+
+- **`wasi:http`**：通过 `wasi:http/incoming-handler` 接收请求；`wasi:http/outgoing-handler` 可访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验。请求/响应体流式处理并受 1 MiB / 16 MiB 上限约束。
+- **`wasi:sockets`（默认开放、无限制）**：TCP 连接/监听/接受、UDP 收发与 DNS 解析均可用；不设目标、地址或端口白名单，不拦截回环/私有/链路本地地址；仅保留资源上限与超时保护，不提供原始 IP 包/ICMP。
+- **`wasi:filesystem`（默认不挂载）**：只允许通过 `[wasm.fs].mounts` 显式挂载。`site:<相对路径>` 为只读，`data:<相对路径>` 映射到 `<data_dir>/sites/<id>/` 且可写；`guest` 路径必须以 `/` 开头，禁止 `..`、绝对宿主路径和重复挂载，规范化后必须位于对应根目录内。
+- **`wasi:config/store`（只读）**：将扁平 `[settings]` 暴露给组件。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；写入/删除返回只读错误；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
+- **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
+- **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准能力可用；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；不提供 `wasi:cli/terminal-*`。
+- **资源限制**：线性内存受 `max_memory_bytes` 限制；每次调用（含实例化/初始化）受 `runtime_timeout` 与可选 `fuel` 限制；超时返回 504，trap 返回 500，错误不会污染后续请求或其他站点。
+
+## 安全与限制
+
+- 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担。
+- 配置不使用环境变量；日志不记录请求体/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
+- 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
+- 当前阶段尚未实现：JS 数据库与内置工具库（阶段 2）、反向代理 `app.proxy`（阶段 3）、自动 SSL/ACME 签发与部署（阶段 4）、示例站点迁移（阶段 5）。`[certificates.*]`、`[databases.*]` 与 `[acme]` 目前仅完成配置解析与校验。
+- 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env` 或 `setTimeout`。
+- `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
 
 ## 构建与部署
 
-```bash
-# 当前平台二进制
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.11.0" -o tessera .
+```powershell
+# 构建当前平台 release 二进制（生成 target/release/tessera 或 tessera.exe）
+cargo build --release --locked
 
-# 交叉编译示例
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/tessera-linux-amd64 .
+# 构建并复制当前平台二进制到 dist/（Unix 上使用 pwsh ./build.ps1）
+.\build.ps1
 
-# 生成站点
-./tessera -generate sites/guizhouxinfu -out dist/sites/guizhouxinfu
+# debug 版本（target/debug 与 dist/）
+.\build.ps1 -DebugMode
 ```
 
 生产部署建议目录：
@@ -251,16 +276,16 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/tessera-linux-a
 /opt/tessera/
 ├── tessera
 ├── config.toml
-├── sites/<id>/{site.toml,index.js,lib/,templates/,public/}
-└── data/                 # 或通过 -data 指定独立可写目录
+├── sites/<id>/{site.toml,index.js|index.wasm,lib/,templates/,public/}
+└── data/                 # 或通过 --data-dir 指定独立可写目录
 ```
 
-`site.toml` 含生产密钥时使用 `chmod 600`；升级时保留服务器 `site.toml` 中的凭据与 DSN。systemd 示例：
+`site.toml` 含生产密钥时使用 `chmod 600`。systemd 示例：
 
 ```ini
 [Service]
 WorkingDirectory=/opt/tessera
-ExecStart=/opt/tessera/tessera -addr 0.0.0.0:8080 -data /var/lib/tessera/data -base-url https://example.com
+ExecStart=/opt/tessera/tessera --config /opt/tessera/config.toml --listen 0.0.0.0:8080 --data-dir /var/lib/tessera/data
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -269,21 +294,15 @@ ReadWritePaths=/var/lib/tessera/data
 
 ## 示例站点
 
-`sites/guizhouxinfu/` 是一个完整示例：多页面模板渲染、`sitemap.xml`/`robots.txt`、`async` 联系表单写入 SQLite、`app.cron` 清理、自动 SSL 配置占位与响应式静态资源。说明见 [`sites/guizhouxinfu/README.md`](sites/guizhouxinfu/README.md)。
+仓库内 `sites/guizhouxinfu/` 是待后续阶段迁移的旧示例站点（多页面模板、静态资源等），不是程序本体，可删除或替换；在完成迁移前请以上述最小站点格式为准。
 
 ## 开发
 
 ```powershell
-go test ./... -count=1
-go vet ./...
-$env:CGO_ENABLED = "0"; go build ./...
-.\build.ps1
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --locked
 ```
 
-## 限制
-
-- 不负责 TLS 终止；证书通过 `aliyun-alb` 或 `local` 部署。
-- 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env` 或 `setTimeout`。
-- SQLite 已作为示例站集成测试；MySQL/PostgreSQL 驱动已接入，但未在真实服务器上做读写验证。
-- 腾讯云 DNSPod、自定义 DNS endpoint/TTL、`local` 部署驱动由测试覆盖，尚未在生产实际签发验证。
-- Linux arm64 仅交叉编译验证。
+技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config、MiniJinja、TOML/serde、clap、notify、tracing。

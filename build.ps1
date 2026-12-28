@@ -1,53 +1,56 @@
 param(
-  [string]$Version = "1.11.0"
+  [switch]$DebugMode
 )
 
 $ErrorActionPreference = "Stop"
 
+if ($DebugMode) {
+  & cargo build --locked
+  $cargoProfile = "debug"
+} else {
+  & cargo build --release --locked
+  $cargoProfile = "release"
+}
+if ($LASTEXITCODE -ne 0) {
+  throw "cargo build failed"
+}
+
 New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-$ldflags = "-s -w -X main.version=$Version"
 
-$targets = @(
-  @{ os = "windows"; arch = "amd64"; out = "dist/tessera-windows-amd64.exe" },
-  @{ os = "linux";   arch = "amd64"; out = "dist/tessera-linux-amd64" },
-  @{ os = "linux";   arch = "arm64"; out = "dist/tessera-linux-arm64" }
-)
+if ($env:OS -eq "Windows_NT") {
+  $exe = "target/$cargoProfile/tessera.exe"
+  $dest = "dist/tessera-windows-amd64.exe"
+} else {
+  $exe = "target/$cargoProfile/tessera"
 
-$oldGoos = $env:GOOS
-$oldGoarch = $env:GOARCH
-$oldCgo = $env:CGO_ENABLED
-
-try {
-  $env:CGO_ENABLED = "0"
-  foreach ($t in $targets) {
-    $env:GOOS = $t.os
-    $env:GOARCH = $t.arch
-    Write-Host ("Building " + $t.out + " ...")
-    & go build -trimpath -ldflags $ldflags -o $t.out .
-    if ($LASTEXITCODE -ne 0) { throw ("go build failed for " + $t.out) }
+  $osRaw = (& uname -s)
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($osRaw)) {
+    throw "failed to determine OS with uname"
   }
-} finally {
-  $env:GOOS = $oldGoos
-  $env:GOARCH = $oldGoarch
-  $env:CGO_ENABLED = $oldCgo
-}
-
-$distSites = Join-Path "dist" "sites"
-if (Test-Path $distSites) {
-  Remove-Item -Recurse -Force $distSites
-}
-if (Test-Path "sites") {
-  $siteRoots = Get-ChildItem -Directory "sites" | Where-Object { Test-Path (Join-Path $_.FullName "site.toml") }
-  foreach ($site in $siteRoots) {
-    $siteOut = Join-Path $distSites $site.Name
-    Write-Host ("Generating site " + $site.Name + " ...")
-    & "dist/tessera-windows-amd64.exe" -generate $site.FullName -out $siteOut
-    if ($LASTEXITCODE -ne 0) { throw ("site generation failed for " + $site.Name) }
+  switch ($osRaw.Trim().ToLowerInvariant()) {
+    "linux" { $os = "linux" }
+    "darwin" { $os = "macos" }
+    default { $os = $osRaw.Trim().ToLowerInvariant() }
   }
+
+  $archRaw = (& uname -m)
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($archRaw)) {
+    throw "failed to determine architecture with uname"
+  }
+  switch ($archRaw.Trim().ToLowerInvariant()) {
+    "x86_64" { $arch = "amd64" }
+    "amd64" { $arch = "amd64" }
+    "aarch64" { $arch = "arm64" }
+    "arm64" { $arch = "arm64" }
+    default { $arch = $archRaw.Trim().ToLowerInvariant() }
+  }
+
+  $dest = "dist/tessera-$os-$arch"
 }
 
-Write-Host "Build complete:"
-Get-ChildItem "dist/tessera-*" | Where-Object { -not $_.PSIsContainer } | Select-Object Name, Length | Format-Table -AutoSize
-if (Test-Path $distSites) {
-  Get-ChildItem $distSites -Directory | ForEach-Object { Write-Host ("Generated site: dist/sites/" + $_.Name) }
+if (-not (Test-Path -LiteralPath $exe)) {
+  throw "built binary not found: $exe"
 }
+
+Copy-Item -Path $exe -Destination $dest -Force
+Write-Host "Built $dest"
