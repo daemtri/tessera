@@ -12,6 +12,7 @@ use axum::response::Response;
 use axum::routing::any;
 use bytes::Bytes;
 use futures_util::stream;
+use http_body_util::BodyExt;
 use serde_json::json;
 use support::{
     body_bytes, build_table, call_proxy, headers, spawn_http_upstream, spawn_proxy_server,
@@ -419,6 +420,62 @@ async fn positive_flush_interval_streams_without_full_buffering() {
     read_until(&mut stream, &mut buffer, "chunk-2", Duration::from_secs(1)).await;
 }
 
+#[tokio::test]
+async fn buffered_chunk_flushes_before_idle_timeout_when_interval_is_larger() {
+    let upstream = Router::new().fallback(any(|| async {
+        let body = stream::unfold(0u8, |state| async move {
+            match state {
+                0 => Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"first-chunk")),
+                    1,
+                )),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"late")),
+                        2,
+                    ))
+                }
+                _ => None,
+            }
+        });
+        Response::builder()
+            .header("content-type", "text/plain")
+            .body(Body::from_stream(body))
+            .unwrap()
+    }));
+    let (upstream_url, _task) = spawn_http_upstream(upstream).await;
+    let table = build_table(
+        "site",
+        &[(
+            "/api",
+            json!({
+                "upstreams": [upstream_url.as_str()],
+                "timeouts": {"connectMs": 500, "responseMs": 1000, "idleMs": 30},
+                "streaming": {"flushIntervalMs": 100}
+            }),
+        )],
+    );
+    let response = call_proxy(
+        &table,
+        "GET",
+        "/api/x",
+        HeaderMap::new(),
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_millis(250), body.frame())
+        .await
+        .expect("buffered chunk should flush before idle timeout")
+        .expect("frame should exist")
+        .expect("frame should be ok");
+    let data = frame.into_data().expect("data frame");
+    assert_eq!(data.as_ref(), b"first-chunk");
+}
+
 struct DropSignal(Option<oneshot::Sender<()>>);
 
 impl Drop for DropSignal {
@@ -427,6 +484,54 @@ impl Drop for DropSignal {
             let _ = tx.send(());
         }
     }
+}
+
+#[tokio::test]
+async fn client_disconnect_cancels_streaming_response() {
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let cancel_tx = Arc::new(Mutex::new(Some(cancel_tx)));
+    let upstream = Router::new().fallback(any(move |req: Request| {
+        let cancel_tx = cancel_tx.clone();
+        async move {
+            if req.uri().path() == "/api/stream" {
+                let guard = DropSignal(cancel_tx.lock().unwrap().take());
+                let body = stream::unfold((0u8, guard), |(state, guard)| async move {
+                    match state {
+                        0 => Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"chunk-1")),
+                            (1, guard),
+                        )),
+                        1 => {
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        _ => None,
+                    }
+                });
+                Response::builder()
+                    .header("content-type", "text/plain")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            } else {
+                Response::new(Body::from("ok"))
+            }
+        }
+    }));
+    let (upstream_url, _task) = spawn_http_upstream(upstream).await;
+    let table = build_table(
+        "site",
+        &[("/api", json!({"upstreams": [upstream_url.as_str()]}))],
+    );
+    let (proxy_url, _proxy_task) = spawn_proxy_server(table).await;
+    let (mut stream, mut buffer) = raw_get(&proxy_url, "/api/stream").await;
+    read_until(&mut stream, &mut buffer, "chunk-1", Duration::from_secs(1)).await;
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(1), cancel_rx)
+        .await
+        .expect("streaming upstream not canceled on client disconnect")
+        .expect("cancel signal");
+    let (mut stream, mut buffer) = raw_get(&proxy_url, "/api/fast").await;
+    read_until(&mut stream, &mut buffer, "ok", Duration::from_secs(1)).await;
 }
 
 #[tokio::test]

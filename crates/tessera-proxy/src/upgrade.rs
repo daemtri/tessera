@@ -139,6 +139,7 @@ pub(crate) async fn handle_upgrade(
 ) -> Response {
     let client_upgrade = hyper::upgrade::on(&mut req);
     let (parts, body) = req.into_parts();
+    let raw_path = parts.uri.path().to_string();
     let Some(decoded_path) = decode_and_validate_path(parts.uri.path()) else {
         return error_response(&route.config.error_response);
     };
@@ -162,7 +163,7 @@ pub(crate) async fn handle_upgrade(
             &route.config.pattern,
             None,
             parts.method.as_str(),
-            &decoded_path,
+            &raw_path,
             "no upstream",
         );
         return default_error_response(&route.config);
@@ -182,7 +183,7 @@ pub(crate) async fn handle_upgrade(
             &route.config.pattern,
             Some(&upstream_log),
             parts.method.as_str(),
-            &decoded_path,
+            &raw_path,
             "invalid upstream uri",
         );
         return default_error_response(&route.config);
@@ -204,7 +205,7 @@ pub(crate) async fn handle_upgrade(
                 &route.config.pattern,
                 Some(&upstream_log),
                 parts.method.as_str(),
-                &decoded_path,
+                &raw_path,
                 summary,
             );
             return default_error_response(&route.config);
@@ -232,7 +233,7 @@ pub(crate) async fn handle_upgrade(
                 &route.config.pattern,
                 Some(&upstream_log),
                 parts.method.as_str(),
-                &decoded_path,
+                &raw_path,
                 "timeout",
             );
             return default_error_response(&route.config);
@@ -247,7 +248,7 @@ pub(crate) async fn handle_upgrade(
                 &route.config.pattern,
                 Some(&upstream_log),
                 parts.method.as_str(),
-                &decoded_path,
+                &raw_path,
                 "transport error",
             );
             return default_error_response(&route.config);
@@ -271,7 +272,7 @@ pub(crate) async fn handle_upgrade(
                 &route.config.pattern,
                 Some(&upstream_log),
                 parts.method.as_str(),
-                &decoded_path,
+                &raw_path,
                 "upgrade mismatch",
             );
             return default_error_response(&route.config);
@@ -328,7 +329,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
 
     async fn spawn_raw_upstream(
@@ -374,6 +375,166 @@ mod tests {
             .header("upgrade", "websocket")
             .body(Body::empty())
             .unwrap()
+    }
+
+    async fn spawn_proxy_for_route(route: Arc<ProxyRoute>) -> SocketAddr {
+        let app = axum::Router::new().fallback(move |req: Request| {
+            let route = route.clone();
+            async move { route.handle(req, None).await }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn send_upgrade_request(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /ws/x HTTP/1.1\r\nHost: test.local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut chunk))
+                .await
+                .expect("upgrade response timeout")
+                .unwrap();
+            assert!(n > 0, "upgrade response ended early");
+            buffer.extend_from_slice(&chunk[..n]);
+            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        stream
+    }
+
+    async fn spawn_pending_upstream(
+        started_tx: oneshot::Sender<()>,
+        closed_tx: oneshot::Sender<()>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = started_tx.send(());
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+        addr
+    }
+
+    async fn spawn_upgrade_closing_upstream(closed_tx: oneshot::Sender<()>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+        addr
+    }
+
+    async fn route_for_upstream(upstream: SocketAddr) -> Arc<ProxyRoute> {
+        let mut builder = ProxyTableBuilder::new("site");
+        builder
+            .register(
+                "/ws",
+                json!({"upstreams": [format!("http://{upstream}")]}),
+            )
+            .unwrap();
+        let table = builder.finish();
+        table.match_request(&Method::GET, "/ws/x").unwrap()
+    }
+
+    #[tokio::test]
+    async fn pre101_client_disconnect_closes_upstream_and_releases_inflight() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let upstream = spawn_pending_upstream(started_tx, closed_tx).await;
+        let route = route_for_upstream(upstream).await;
+        let proxy = spawn_proxy_for_route(route.clone()).await;
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                b"GET /ws/x HTTP/1.1\r\nHost: test.local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("upstream request timeout")
+            .unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), closed_rx)
+            .await
+            .expect("upstream connection stayed open after client disconnect")
+            .unwrap();
+        assert_eq!(route.balancer.upstreams()[0].inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn tunnel_client_disconnect_closes_upstream_and_releases_inflight() {
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let upstream = spawn_upgrade_closing_upstream(closed_tx).await;
+        let route = route_for_upstream(upstream).await;
+        let proxy = spawn_proxy_for_route(route.clone()).await;
+        let client = send_upgrade_request(proxy).await;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), closed_rx)
+            .await
+            .expect("upstream tunnel stayed open after client disconnect")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while route.balancer.upstreams()[0].inflight() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("inflight guard was not released after tunnel disconnect");
     }
 
     #[tokio::test]

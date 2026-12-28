@@ -149,8 +149,8 @@ pub(crate) fn build_request_headers(
 
     let host = if cfg.preserve_host && !client_host.is_empty() {
         client_host.to_string()
-    } else if let Some(host) = &cfg.host {
-        host.clone()
+    } else if let Some(host) = cfg.host.as_deref().filter(|host| !host.is_empty()) {
+        host.to_string()
     } else {
         upstream.authority_host()
     };

@@ -580,15 +580,15 @@ fn parse_upstreams(value: &Value) -> Result<Vec<UpstreamConfig>, ProxyError> {
         };
         let raw_trimmed = raw_url.trim();
         let url = Url::parse(raw_trimmed)
-            .map_err(|_| ProxyError::new(format!("{label}.url {raw_url:?} 无效（必须是 http/https URL）")))?;
+            .map_err(|_| ProxyError::new(format!("{label}.url 无效（必须是 http/https URL）")))?;
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err(ProxyError::new(format!(
-                "{label}.url {raw_url:?} 无效（必须是 http/https URL）"
+                "{label}.url 无效（必须是 http/https URL）"
             )));
         }
         if url.host_str().is_none_or(str::is_empty) {
             return Err(ProxyError::new(format!(
-                "{label}.url {raw_url:?} 无效（缺少主机）"
+                "{label}.url 无效（缺少主机）"
             )));
         }
         let authority = raw_trimmed
@@ -1580,6 +1580,24 @@ mod tests {
         let err = ProxyConfig::parse("/api", value).unwrap_err().to_string();
         assert!(!err.contains("SECRET_CERT"), "error leaked cert fixture: {err}");
         assert!(!err.contains("SECRET_KEY"), "error leaked key fixture: {err}");
+    }
+
+    #[test]
+    fn upstream_errors_do_not_echo_userinfo_credentials() {
+        for url in [
+            "ftp://user:SECRET_PASS@example.test/",
+            "http://user:SECRET_PASS@",
+            "http://user:SECRET_PASS@example.test/?x=1",
+        ] {
+            let err = ProxyConfig::parse(
+                "/api",
+                json!({"upstreams": [url]}),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(!err.contains("SECRET_PASS"), "{url}: leaked {err}");
+            assert!(!err.contains("user"), "{url}: leaked userinfo {err}");
+        }
     }
 
     #[test]

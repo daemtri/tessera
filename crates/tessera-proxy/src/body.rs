@@ -184,7 +184,10 @@ pub(crate) fn stream_response(
                                                 return Some((Ok(chunk), state));
                                             }
                                         } else if state.flush_at.is_none() {
-                                            state.flush_at = Some(tokio::time::Instant::now() + state.interval);
+                                            state.flush_at = Some(
+                                                tokio::time::Instant::now()
+                                                    + state.interval.min(state.idle),
+                                            );
                                         }
                                     }
                                 }
@@ -216,7 +219,10 @@ pub(crate) fn stream_response(
                                         return Some((Ok(chunk), state));
                                     }
                                 } else {
-                                    state.flush_at = Some(tokio::time::Instant::now() + state.interval);
+                                    state.flush_at = Some(
+                                        tokio::time::Instant::now()
+                                            + state.interval.min(state.idle),
+                                    );
                                 }
                             }
                         }

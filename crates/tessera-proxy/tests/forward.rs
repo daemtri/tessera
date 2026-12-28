@@ -352,6 +352,77 @@ async fn compression_gzip_controls_accept_encoding() {
 }
 
 #[tokio::test]
+async fn empty_host_falls_back_to_upstream_authority() {
+    let upstream = echo_upstream();
+    let (upstream_url, _task) = spawn_http_upstream(upstream).await;
+    let table = build_table(
+        "site",
+        &[(
+            "/api",
+            json!({"upstreams": [upstream_url.as_str()], "host": ""}),
+        )],
+    );
+    let response = call_proxy(
+        &table,
+        "GET",
+        "/api/x",
+        headers(&[("Host", "Test.Example.com:8080")]),
+        Body::empty(),
+        None,
+    )
+    .await;
+    let echoed = parse_json(&body_bytes(response).await);
+    assert_eq!(
+        echoed["host"],
+        upstream_url.authority().to_string().as_str()
+    );
+}
+
+#[tokio::test]
+async fn proxy_failure_logs_do_not_emit_control_characters_from_path() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let closed_url = format!("http://{addr}");
+    let table = build_table(
+        "testsite",
+        &[("/def", json!({"upstreams": [closed_url.as_str()]}))],
+    );
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    #[derive(Clone)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let writer = SharedWriter(buffer.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let response = call_proxy(
+        &table,
+        "POST",
+        "/def/secret%0a2026-01-01%20forged%20log%1b%5b31m",
+        HeaderMap::new(),
+        Body::empty(),
+        None,
+    )
+    .await;
+    drop(guard);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let logs = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
+    assert!(!logs.contains("\n2026-01-01"), "log injected newline: {logs}");
+    assert!(!logs.contains('\u{1b}'), "log injected escape: {logs}");
+}
+
+#[tokio::test]
 async fn body_limit_known_exact_and_chunked() {
     let hits = Arc::new(AtomicUsize::new(0));
     let last_body = Arc::new(AtomicUsize::new(0));
@@ -362,11 +433,21 @@ async fn body_limit_known_exact_and_chunked() {
         let last = last_handler.clone();
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
-            let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
-                .await
-                .unwrap_or_default();
-            last.store(bytes.len(), Ordering::SeqCst);
-            format!("len={}", bytes.len())
+            let mut body = req.into_body();
+            let mut total = 0usize;
+            loop {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            total += data.len();
+                            last.store(total, Ordering::SeqCst);
+                        }
+                    }
+                    Some(Err(_)) | None => break,
+                }
+            }
+            last.store(total, Ordering::SeqCst);
+            format!("len={total}")
         }
     }));
     let (upstream_url, _task) = spawn_http_upstream(upstream).await;
@@ -413,7 +494,11 @@ async fn body_limit_known_exact_and_chunked() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = parse_json(&body_bytes(response).await);
     assert_eq!(body["error"], "请求内容过大");
-    assert!(last_body.load(Ordering::SeqCst) < 11);
+    assert!(
+        last_body.load(Ordering::SeqCst) <= 10,
+        "upstream received {} bytes",
+        last_body.load(Ordering::SeqCst)
+    );
 }
 
 #[tokio::test]

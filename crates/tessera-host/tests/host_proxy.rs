@@ -304,6 +304,88 @@ async fn proxy_bypasses_js_body_and_response_limits() {
 }
 
 #[tokio::test]
+async fn proxy_chunked_overflow_returns_413_over_real_http() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let received_handler = received.clone();
+    let upstream = Router::new().fallback(any(move |req: Request| {
+        let received = received_handler.clone();
+        async move {
+            let mut body = req.into_body();
+            let mut total = 0usize;
+            loop {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            total += data.len();
+                            received.store(total, Ordering::SeqCst);
+                        }
+                    }
+                    Some(Err(_)) | None => break,
+                }
+            }
+            received.store(total, Ordering::SeqCst);
+            format!("len={total}")
+        }
+    }));
+    let upstream_url = spawn_upstream(upstream).await;
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let dir = sites.join("limits");
+    let source = format!(
+        r#"app.proxy("/api", {{ upstreams: ["{upstream_url}"], maxBodyBytes: 10 }});"#
+    );
+    write_site(&dir, "limits", &source);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut config = host_config(root.path(), sites);
+    config.listen = addr;
+    let host = tessera_host::build_host(config).unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        host.serve(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    let start = Instant::now();
+    loop {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "server did not bind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /api/chunked HTTP/1.1\r\nHost: limits.example.com\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n0123456789A\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+        .await
+        .expect("413 response timeout")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    assert!(text.contains("\"error\":\"请求内容过大\""), "{text}");
+    assert!(
+        received.load(Ordering::SeqCst) <= 10,
+        "upstream received {} bytes",
+        received.load(Ordering::SeqCst)
+    );
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), serve_task)
+        .await
+        .expect("serve shutdown timeout")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn proxy_reload_replaces_rules_stops_old_health_and_drains_stream() {
     let a_probes = Arc::new(AtomicUsize::new(0));
     let b_probes = Arc::new(AtomicUsize::new(0));
@@ -706,6 +788,198 @@ app.proxy("/gzstream", {{ upstreams: ["{upstream_url}"], streaming: {{ flushInte
     decoder.read_to_string(&mut decoded).unwrap();
     assert_eq!(decoded, "chunk-1chunk-2");
     host.shutdown();
+}
+
+#[tokio::test]
+async fn proxy_websocket_survives_reload_and_failed_reload_keeps_health() {
+    let a_probes = Arc::new(AtomicUsize::new(0));
+    let a_probes_handler = a_probes.clone();
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_addr = raw_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = raw_listener.accept().await else {
+                break;
+            };
+            let probes = a_probes_handler.clone();
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&buffer)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                if path == "/health" {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    return;
+                }
+                if path == "/ws" {
+                    if stream
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut data = [0u8; 64];
+                    loop {
+                        match stream.read(&mut data).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if stream.write_all(&data[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let b_probes = Arc::new(AtomicUsize::new(0));
+    let b_probes_handler = b_probes.clone();
+    let upstream_b = Router::new().fallback(any(move |req: Request| {
+        let probes = b_probes_handler.clone();
+        async move {
+            if req.uri().path() == "/health" {
+                probes.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            } else {
+                "B"
+            }
+        }
+    }));
+    let b_url = spawn_upstream(upstream_b).await;
+    let a_url = format!("http://{a_addr}");
+
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let dir = sites.join("reloadws");
+    let source_for = |url: &str| {
+        format!(
+            r#"app.proxy("/api", {{ upstreams: ["{url}"], rewrite: {{ stripPrefix: "/api" }}, healthCheck: {{ enabled: true, path: "/health", intervalMs: 100, timeoutMs: 300, unhealthyAfter: 1, healthyAfter: 1 }} }});"#
+        )
+    };
+    write_site(&dir, "reloadws", &source_for(&a_url));
+
+    let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listen.local_addr().unwrap();
+    drop(listen);
+    let mut config = host_config(root.path(), sites);
+    config.listen = addr;
+    let host = tessera_host::build_host(config).unwrap();
+    let app = host.router();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        host.serve(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    let start = Instant::now();
+    loop {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "server did not bind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_until(Duration::from_secs(2), || {
+        a_probes.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    let mut ws_client = TcpStream::connect(addr).await.unwrap();
+    ws_client
+        .write_all(
+            b"GET /api/ws HTTP/1.1\r\nHost: reloadws.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut upgrade_headers = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), ws_client.read(&mut chunk))
+            .await
+            .expect("upgrade response timeout")
+            .unwrap();
+        assert!(n > 0, "upgrade response ended early");
+        upgrade_headers.extend_from_slice(&chunk[..n]);
+        if upgrade_headers.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&upgrade_headers)
+            .to_ascii_lowercase()
+            .starts_with("http/1.1 101")
+    );
+
+    std::fs::write(dir.join("index.js"), source_for(&b_url)).unwrap();
+    wait_for_body(&app, "reloadws.example.com", "/api/x", "B").await;
+    wait_until(Duration::from_secs(2), || {
+        b_probes.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let a_after_reload = a_probes.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(a_probes.load(Ordering::SeqCst), a_after_reload);
+
+    ws_client.write_all(b"ping").await.unwrap();
+    let mut echo = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(2), ws_client.read_exact(&mut echo))
+        .await
+        .expect("old websocket tunnel closed after reload")
+        .unwrap();
+    assert_eq!(&echo, b"ping");
+
+    std::fs::write(
+        dir.join("index.js"),
+        r#"app.proxy("/api", { upstreams: [function(){}] });"#,
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, body) = get_text(&app, "reloadws.example.com", "/api/x").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "B");
+    let b_before = b_probes.load(Ordering::SeqCst);
+    wait_until(Duration::from_secs(2), || {
+        b_probes.load(Ordering::SeqCst) > b_before
+    })
+    .await;
+
+    drop(ws_client);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), serve_task)
+        .await
+        .expect("serve shutdown timeout")
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

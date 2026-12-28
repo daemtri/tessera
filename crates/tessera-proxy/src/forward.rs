@@ -75,6 +75,7 @@ pub(crate) async fn handle_normal(
     peer_ip: Option<IpAddr>,
 ) -> Response {
     let (parts, body) = req.into_parts();
+    let raw_path = parts.uri.path().to_string();
     let Some(decoded_path) = decode_and_validate_path(parts.uri.path()) else {
         return error_response(&route.config.error_response);
     };
@@ -136,7 +137,7 @@ pub(crate) async fn handle_normal(
                             &route.config.pattern,
                             last_upstream.as_deref(),
                             parts.method.as_str(),
-                            &decoded_path,
+                            &raw_path,
                             summary,
                         );
                         return default_error_response(&route.config);
@@ -149,7 +150,7 @@ pub(crate) async fn handle_normal(
                     &route.config.pattern,
                     None,
                     parts.method.as_str(),
-                    &decoded_path,
+                    &raw_path,
                     "no upstream",
                 );
                 return default_error_response(&route.config);
@@ -172,7 +173,7 @@ pub(crate) async fn handle_normal(
                 &route.config.pattern,
                 Some(&upstream_log),
                 parts.method.as_str(),
-                &decoded_path,
+                &raw_path,
                 "invalid upstream uri",
             );
             return default_error_response(&route.config);
@@ -218,7 +219,7 @@ pub(crate) async fn handle_normal(
                     &route.config.pattern,
                     Some(&upstream_log),
                     parts.method.as_str(),
-                    &decoded_path,
+                    &raw_path,
                     "timeout",
                 );
                 return default_error_response(&route.config);
@@ -237,7 +238,7 @@ pub(crate) async fn handle_normal(
                     &route.config.pattern,
                     Some(&upstream_log),
                     parts.method.as_str(),
-                    &decoded_path,
+                    &raw_path,
                     "transport error",
                 );
                 return default_error_response(&route.config);
@@ -274,7 +275,7 @@ pub(crate) async fn handle_normal(
         &route.config.pattern,
         last_upstream.as_deref(),
         parts.method.as_str(),
-        &decoded_path,
+        &raw_path,
         last_error.unwrap_or("no upstream"),
     );
     default_error_response(&route.config)
