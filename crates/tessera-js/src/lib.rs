@@ -15,6 +15,13 @@ use tessera_runtime::SiteRuntime;
 
 pub use check::check_js_syntax;
 
+/// Database connection exposed to a JavaScript site as `app.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsDatabaseConfig {
+    pub driver: String,
+    pub dsn: String,
+}
+
 /// Configuration for a JavaScript site runtime.
 #[derive(Debug, Clone)]
 pub struct JsConfig {
@@ -26,6 +33,7 @@ pub struct JsConfig {
     pub runtime_timeout: Duration,
     pub max_request_body: usize,
     pub max_response_body: usize,
+    pub database: Option<JsDatabaseConfig>,
 }
 
 /// Errors returned while creating a JavaScript site runtime.

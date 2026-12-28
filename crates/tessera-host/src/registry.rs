@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tessera_config::{LoadedSite, SiteConfig, SiteEntryKind, load_site_config};
-use tessera_js::{JsConfig, spawn_js_runtime};
+use tessera_js::{JsConfig, JsDatabaseConfig, spawn_js_runtime};
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tessera_wasm::{WasmConfig, spawn_wasm_runtime};
 
@@ -857,6 +857,15 @@ fn spawn_slot_runtime(
     match loaded.entry {
         SiteEntryKind::Js => {
             let asset_version = compute_asset_version(&loaded.dir, id);
+            let database = loaded
+                .config
+                .databases
+                .values()
+                .find(|db| db.default)
+                .map(|db| JsDatabaseConfig {
+                    driver: db.driver.clone(),
+                    dsn: db.dsn.clone(),
+                });
             let js_config = JsConfig {
                 site_id: id.to_string(),
                 site_dir: loaded.dir.clone(),
@@ -866,6 +875,7 @@ fn spawn_slot_runtime(
                 runtime_timeout: loaded.config.runtime_timeout,
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
+                database,
             };
             spawn_js_runtime(js_config)
                 .map_err(|err| SpawnFailure::Js(truncate_chars(&err.to_string(), 300)))

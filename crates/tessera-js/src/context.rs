@@ -26,7 +26,7 @@ use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
 
 const PRELUDE_JS: &str = r###"
-(function (global, nativeLog, nativeResolve) {
+(function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete) {
   var ROUTE_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
   var routes = {};
   for (var ri = 0; ri < ROUTE_METHODS.length; ri++) {
@@ -261,6 +261,46 @@ const PRELUDE_JS: &str = r###"
         { template: template, data: serialized },
         null
       );
+    };
+  }
+
+  function dbPromise(run) {
+    return new Promise(function (resolve, reject) {
+      try {
+        resolve(run());
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function makeDbBuilder(table, clauses, args) {
+    return {
+      where: function (clause) {
+        if (typeof clause !== "string") {
+          throw new TypeError("where clause must be a string");
+        }
+        if (clause.replace(/^\s+|\s+$/g, "").length === 0) {
+          throw new Error("where clause must not be empty");
+        }
+        var nextClauses = clauses.slice();
+        nextClauses.push(clause);
+        var nextArgs = args.slice();
+        for (var i = 1; i < arguments.length; i++) {
+          nextArgs.push(arguments[i]);
+        }
+        return makeDbBuilder(table, nextClauses, nextArgs);
+      },
+      create: function (rows) {
+        return dbPromise(function () {
+          return nativeDbCreate(table, rows);
+        });
+      },
+      delete: function () {
+        return dbPromise(function () {
+          return nativeDbDelete(table, clauses, args);
+        });
+      }
     };
   }
 
@@ -557,6 +597,23 @@ const PRELUDE_JS: &str = r###"
     }
     defineReadOnly(app, "settings", deepFreeze(settings));
 
+    if (config.hasDatabase === true) {
+      defineReadOnly(app, "db", {
+        exec: function (sql) {
+          var args = [];
+          for (var di = 1; di < arguments.length; di++) {
+            args.push(arguments[di]);
+          }
+          return dbPromise(function () {
+            return nativeDbExec(sql, args);
+          });
+        },
+        table: function (name) {
+          return makeDbBuilder(name, [], []);
+        }
+      });
+    }
+
     for (var i = 0; i < ROUTE_METHODS.length; i++) {
       (function (method) {
         app[method.toLowerCase()] = function (path, handler) {
@@ -641,9 +698,13 @@ const PRELUDE_JS: &str = r###"
   }
 
   global.__tessera_boot = boot;
-})(globalThis, __tessera_native_log, __tessera_native_resolve_module);
+})(globalThis, __tessera_native_log, __tessera_native_resolve_module,
+   __tessera_native_db_exec, __tessera_native_db_create, __tessera_native_db_delete);
 delete globalThis.__tessera_native_log;
 delete globalThis.__tessera_native_resolve_module;
+delete globalThis.__tessera_native_db_exec;
+delete globalThis.__tessera_native_db_create;
+delete globalThis.__tessera_native_db_delete;
 "###;
 
 #[derive(Debug, Clone)]
@@ -792,6 +853,7 @@ impl JsEngine {
             engine.config.site_id.clone(),
             root.clone(),
             Phase::Loading,
+            engine.config.database.clone(),
         ));
         engine.eval_prelude()?;
         engine.boot(&root, &entry_path)?;
@@ -855,6 +917,7 @@ impl JsEngine {
             "settings": self.config.settings,
             "rootDir": root_dir,
             "rootPath": root_path,
+            "hasDatabase": self.config.database.is_some(),
         });
         let code = format!(
             "__tessera_boot({})",
@@ -1840,6 +1903,7 @@ mod tests {
             runtime_timeout: Duration::from_millis(timeout_ms),
             max_request_body: 1 << 20,
             max_response_body: 16 << 20,
+            database: None,
         }
     }
 

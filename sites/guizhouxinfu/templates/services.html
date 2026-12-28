@@ -1,4 +1,4 @@
-{{template "head" .}}
+{% include "_head.html" %}
 
 <section class="page-hero page-hero--services">
   <div class="page-hero-contours" aria-hidden="true">
@@ -33,52 +33,52 @@
 <nav class="jump-nav" aria-label="服务方向快速导航">
   <div class="container jump-inner">
     <span class="jump-label">快速定位</span>
-    {{range .Services}}
-    <a href="#{{.ID}}"><span>{{.No}}</span>{{.Title}}</a>
-    {{end}}
+    {% for service in Services %}
+    <a href="#{{ service.ID }}"><span>{{ service.No }}</span>{{ service.Title }}</a>
+    {% endfor %}
   </div>
 </nav>
 
 <div class="service-list">
-  {{range .Services}}
-  <article class="service-detail" id="{{.ID}}">
+  {% for service in Services %}
+  <article class="service-detail" id="{{ service.ID }}">
     <div class="container service-detail-grid">
       <aside class="service-aside reveal">
-        <span class="service-big-no" aria-hidden="true">{{.No}}</span>
-        <p class="eyebrow">{{.Kicker}}</p>
-        <h2 class="service-title">{{.Title}}</h2>
-        <p class="service-lead">{{.Lead}}</p>
+        <span class="service-big-no" aria-hidden="true">{{ service.No }}</span>
+        <p class="eyebrow">{{ service.Kicker }}</p>
+        <h2 class="service-title">{{ service.Title }}</h2>
+        <p class="service-lead">{{ service.Lead }}</p>
         <div class="service-tags">
-          {{range .Tags}}<span>{{.}}</span>{{end}}
+          {% for tag in service.Tags %}<span>{{ tag }}</span>{% endfor %}
         </div>
       </aside>
       <div class="service-main reveal" style="--delay:.06s">
-        <p class="service-body">{{.Body}}</p>
+        <p class="service-body">{{ service.Body }}</p>
         <div class="service-panels">
           <div class="service-panel">
             <h3><span>01</span>我们提供的服务</h3>
             <ul class="check-list">
-              {{range .Points}}
-              <li><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-check"></use></svg><span>{{.}}</span></li>
-              {{end}}
+              {% for point in service.Points %}
+              <li><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-check"></use></svg><span>{{ point }}</span></li>
+              {% endfor %}
             </ul>
           </div>
           <div class="service-panel service-panel--tint">
             <h3><span>02</span>常见需求场景</h3>
             <ul class="dot-list">
-              {{range .Scenarios}}
-              <li><span>{{.}}</span></li>
-              {{end}}
+              {% for scenario in service.Scenarios %}
+              <li><span>{{ scenario }}</span></li>
+              {% endfor %}
             </ul>
           </div>
         </div>
-        {{if .Note}}
-        <p class="service-note"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg><span>{{.Note}}</span></p>
-        {{end}}
+        {% if service.Note %}
+        <p class="service-note"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg><span>{{ service.Note }}</span></p>
+        {% endif %}
       </div>
     </div>
   </article>
-  {{end}}
+  {% endfor %}
 </div>
 
 <section class="section licensed-band" aria-labelledby="licensed-band-title">
@@ -91,14 +91,15 @@
         <a class="btn btn--light" href="/scope">查看完整经营范围<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-right"></use></svg></a>
       </div>
       <ul class="licensed-list">
-        {{range .Licensed}}
-        <li><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-lock"></use></svg><span>{{.}}</span></li>
-        {{end}}
+        {% for licensed in Licensed %}
+        <li><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-lock"></use></svg><span>{{ licensed }}</span></li>
+        {% endfor %}
       </ul>
     </div>
   </div>
 </section>
 
-{{template "cta" .}}
+{% include "_cta.html" %}
 
-{{template "footer" .}}
+{% include "_footer.html" %}
+

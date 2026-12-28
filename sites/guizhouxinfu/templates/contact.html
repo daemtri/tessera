@@ -1,4 +1,4 @@
-{{template "head" .}}
+{% include "_head.html" %}
 
 <section class="page-hero page-hero--contact">
   <div class="page-hero-contours" aria-hidden="true">
@@ -38,22 +38,22 @@
         <ul class="contact-info-list">
           <li>
             <span class="ci-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-pin"></use></svg></span>
-            <div><span class="ci-label">办公地址</span><p>{{.Company.Address}}</p></div>
+            <div><span class="ci-label">办公地址</span><p>{{ Company.Address }}</p></div>
           </li>
           <li>
             <span class="ci-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-user"></use></svg></span>
-            <div><span class="ci-label">负责人</span><p>{{.Company.Person}}</p></div>
+            <div><span class="ci-label">负责人</span><p>{{ Company.Person }}</p></div>
           </li>
           <li>
             <span class="ci-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-id"></use></svg></span>
-            <div><span class="ci-label">统一社会信用代码</span><p class="mono">{{.Company.CreditCode}}</p></div>
+            <div><span class="ci-label">统一社会信用代码</span><p class="mono">{{ Company.CreditCode }}</p></div>
           </li>
           <li>
             <span class="ci-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-send"></use></svg></span>
             <div><span class="ci-label">咨询方式</span><p>右侧表单提交后会安全保存您的咨询内容，仅用于与您沟通本次需求；保存期限为 1 年，到期自动删除。</p></div>
           </li>
         </ul>
-        <a class="btn btn--light" href="{{.MapURL}}" target="_blank" rel="noopener noreferrer">在地图中查看<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
+        <a class="btn btn--light" href="{{ MapURL|replace("&", "&amp;")|replace("+", "&#43;")|replace("<", "&lt;")|replace(">", "&gt;")|replace('"', "&quot;")|replace("'", "&#x27;")|safe }}" target="_blank" rel="noopener noreferrer">在地图中查看<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
         <p class="contact-tip"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>如计划到访，请直接前往办公地址或联系负责人；在线表单仅用于咨询沟通，不用于预约到访。</p>
       </div>
 
@@ -115,9 +115,9 @@
           <div class="select-wrap">
             <select id="interest" name="interest" required aria-describedby="err-interest">
               <option value="" selected disabled>请选择一项</option>
-              {{range .Interests}}
-              <option value="{{.}}">{{.}}</option>
-              {{end}}
+              {% for interest in Interests %}
+              <option value="{{ interest }}">{{ interest }}</option>
+              {% endfor %}
             </select>
             <svg class="icon select-arrow" aria-hidden="true"><use href="/static/img/icons.svg#i-chevron-down"></use></svg>
           </div>
@@ -206,4 +206,5 @@
   </div>
 </section>
 
-{{template "footer" .}}
+{% include "_footer.html" %}
+

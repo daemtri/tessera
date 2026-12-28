@@ -131,7 +131,7 @@ host = "demo.example.com"   # 精确域名，小写，不支持通配符/IP/端�
 
 - 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须在 `domains` 中。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
-- `[certificates.<name>]` 与 `[databases.<name>]` 的配置结构会被解析和校验（如未知字段、范围、重复项），但证书签发/部署与 `app.db` 运行时属于后续阶段。
+- `[certificates.<name>]` 与 `[databases.<name>]` 的配置结构会被解析和校验（如未知字段、范围、重复项）。JS 站点的 `app.db` 当前支持默认数据库为 SQLite（Turso 引擎）的最小 CRUD 能力；证书签发/部署属于后续阶段。
 - `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
 - 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
 
@@ -213,7 +213,8 @@ app.notFound(function (ctx) {
 - `require` 仅支持站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`），解析顺序为 `<path>.js` → `<path>/index.js`；只允许在加载阶段使用，越界加载会被拒绝。
 - 支持 `async`/`await`/Promise；未捕获异常返回 500，超时返回 504，站点 worker 在错误后仍可继续处理后续请求。
 - 不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 或 Node 内置模块；`console.log/info/warn/error` 写入宿主结构化日志。
-- 当前阶段尚未提供 `app.db`、`app.proxy` 与内置模块 `require("http" | "hash" | "crypto" | "jwt" | "url")`。
+- 当站点配置了默认数据库且驱动为 `sqlite` 时提供 `app.db`（Turso 引擎）：`app.db.exec(sql, ...args)`、`app.db.table(name).where(clause, ...args).create(rowOrRows)`、`.where(...).delete()`；调用返回 Promise，仅在请求处理器与定时任务中可用，DSN 不会暴露给 JS 或日志。
+- 当前阶段尚未提供 `app.proxy`、内置模块 `require("http" | "hash" | "crypto" | "jwt" | "url")`、MySQL/PostgreSQL 运行时及完整数据库查询能力。
 
 ## Wasm 站点运行时
 
@@ -253,7 +254,7 @@ mounts = [
 - 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担。
 - 配置不使用环境变量；日志不记录请求体/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
-- 当前阶段尚未实现：JS 数据库与内置工具库（阶段 2）、反向代理 `app.proxy`（阶段 3）、自动 SSL/ACME 签发与部署（阶段 4）、示例站点迁移（阶段 5）。`[certificates.*]`、`[databases.*]` 与 `[acme]` 目前仅完成配置解析与校验。
+- 当前阶段尚未实现：完整 JS 数据库与内置工具库（阶段 2，当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD）、反向代理 `app.proxy`（阶段 3）、自动 SSL/ACME 签发与部署（阶段 4）。`[certificates.*]` 与 `[acme]` 目前仅完成配置解析与校验。
 - 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env` 或 `setTimeout`。
 - `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
 
@@ -294,7 +295,7 @@ ReadWritePaths=/var/lib/tessera/data
 
 ## 示例站点
 
-仓库内 `sites/guizhouxinfu/` 是待后续阶段迁移的旧示例站点（多页面模板、静态资源等），不是程序本体，可删除或替换；在完成迁移前请以上述最小站点格式为准。
+仓库内 `sites/guizhouxinfu/` 是已迁移到新扁平 `site.toml`、MiniJinja 模板与 `public/` 静态目录的完整示例站点（多页面、静态资源、SQLite 联系表单与定时清理），可直接用 `tessera check --site` 校验并运行。
 
 ## 开发
 
@@ -305,4 +306,4 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config、MiniJinja、TOML/serde、clap、notify、tracing。
+技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config、Turso（SQLite）、MiniJinja、TOML/serde、clap、notify、tracing。

@@ -1,4 +1,4 @@
-{{template "head" .}}
+{% include "_head.html" %}
 
 <section class="page-hero page-hero--about">
   <div class="page-hero-contours" aria-hidden="true">
@@ -36,7 +36,7 @@
       <h2 class="section-title" id="story-title">一家年轻的分公司，<br>一份踏实的<em>长期主义</em>。</h2>
       <div class="about-license-chip">
         <svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-shield"></use></svg>
-        <span>依法登记 · 合规经营<br><small>统一社会信用代码 {{.Company.CreditCode}}</small></span>
+        <span>依法登记 · 合规经营<br><small>统一社会信用代码 {{ Company.CreditCode }}</small></span>
       </div>
     </div>
     <div class="about-story-body reveal" style="--delay:.08s">
@@ -44,7 +44,7 @@
       <p>作为贵州馨抚网络科技有限公司的分公司，我们立足贵阳本地市场，把软件开发、数据与信息技术、数字营销、数字文创、咨询培训与会展策划等能力整合在一起，服务企业的数字化与品牌成长。</p>
       <p>“馨”是温度与口碑，“抚”是理解与回应。我们希望交付的不只是代码、方案或物料，更是一次省心、可靠、经得起复盘的合作体验。</p>
       <div class="about-mini-facts">
-        <div><span>负责人</span><strong>{{.Company.Person}}</strong></div>
+        <div><span>负责人</span><strong>{{ Company.Person }}</strong></div>
         <div><span>成立日期</span><strong>2026.11.09</strong></div>
         <div><span>登记机关</span><strong>南明区市场监督管理局</strong></div>
       </div>
@@ -64,15 +64,15 @@
       </div>
     </div>
     <div class="brand-char-grid">
-      {{range .BrandChars}}
+      {% for brandChar in BrandChars %}
       <article class="brand-char-card reveal">
-        <span class="brand-char" aria-hidden="true">{{.Char}}</span>
+        <span class="brand-char" aria-hidden="true">{{ brandChar.Char }}</span>
         <div class="brand-char-body">
-          <h3>{{.Title}}</h3>
-          <p>{{.Text}}</p>
+          <h3>{{ brandChar.Title }}</h3>
+          <p>{{ brandChar.Text }}</p>
         </div>
       </article>
-      {{end}}
+      {% endfor %}
     </div>
   </div>
 </section>
@@ -89,13 +89,13 @@
       </div>
     </div>
     <div class="value-grid">
-      {{range .Values}}
+      {% for value in Values %}
       <article class="value-card reveal">
-        <span class="value-no">{{.No}}</span>
-        <h3>{{.Title}}</h3>
-        <p>{{.Text}}</p>
+        <span class="value-no">{{ value.No }}</span>
+        <h3>{{ value.Title }}</h3>
+        <p>{{ value.Text }}</p>
       </article>
-      {{end}}
+      {% endfor %}
     </div>
   </div>
 </section>
@@ -118,19 +118,20 @@
         <span class="reg-card-stamp" aria-hidden="true">馨抚</span>
       </div>
       <dl class="reg-list">
-        <div><dt>企业名称</dt><dd>{{.Company.Name}}</dd></div>
-        <div><dt>统一社会信用代码</dt><dd class="mono">{{.Company.CreditCode}}</dd></div>
-        <div><dt>企业类型</dt><dd>{{.Company.Type}}</dd></div>
-        <div><dt>负责人</dt><dd>{{.Company.Person}}</dd></div>
-        <div><dt>成立日期</dt><dd>{{.Company.Established}}</dd></div>
-        <div><dt>登记机关</dt><dd>{{.Company.RegAuthority}}</dd></div>
-        <div><dt>经营场所</dt><dd>{{.Company.Address}}</dd></div>
-        <div><dt>经营范围</dt><dd>共登记 {{.GeneralCount}} 项一般项目、{{.LicensedCount}} 项许可项目，<a href="/scope">查看完整内容 →</a></dd></div>
+        <div><dt>企业名称</dt><dd>{{ Company.Name }}</dd></div>
+        <div><dt>统一社会信用代码</dt><dd class="mono">{{ Company.CreditCode }}</dd></div>
+        <div><dt>企业类型</dt><dd>{{ Company.Type }}</dd></div>
+        <div><dt>负责人</dt><dd>{{ Company.Person }}</dd></div>
+        <div><dt>成立日期</dt><dd>{{ Company.Established }}</dd></div>
+        <div><dt>登记机关</dt><dd>{{ Company.RegAuthority }}</dd></div>
+        <div><dt>经营场所</dt><dd>{{ Company.Address }}</dd></div>
+        <div><dt>经营范围</dt><dd>共登记 {{ GeneralCount }} 项一般项目、{{ LicensedCount }} 项许可项目，<a href="/scope">查看完整内容 →</a></dd></div>
       </dl>
     </div>
   </div>
 </section>
 
-{{template "cta" .}}
+{% include "_cta.html" %}
 
-{{template "footer" .}}
+{% include "_footer.html" %}
+

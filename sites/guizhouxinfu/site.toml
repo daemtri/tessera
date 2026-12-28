@@ -1,27 +1,26 @@
-[site]
-  base_url = "https://guizhouxinfu.com"
-  default = true
-  id = "guizhouxinfu"
+id = "guizhouxinfu"
+base_url = "https://guizhouxinfu.com"
+default = true
 
-[[site.domains]]
+[[domains]]
   host = "guizhouxinfu.com"
   certificate = "website"
 
-[[site.domains]]
+[[domains]]
   host = "www.guizhouxinfu.com"
   certificate = "website"
 
-[site.certificates.website]
+[certificates.website]
   zone = "guizhouxinfu.com"
   extra_domains = ["*.guizhouxinfu.com"]
 
-[site.certificates.website.dns]
+[certificates.website.dns]
   type = "aliyun"
   # 生产凭据填写在服务器站点 site.toml（0600，不提交仓库）
   # access_key_id = "..."
   # access_key_secret = "..."
 
-[site.certificates.website.deploy]
+[certificates.website.deploy]
   driver = "aliyun-alb"
   listener_id = "lsn-5rt44j9d9ib4xkqjse"
   region = "cn-hangzhou"
@@ -31,5 +30,6 @@
 
 [databases.main]
   driver = "sqlite"
+  # 本地/开发占位 DSN；生产站点 site.toml 在服务器上直接配置真实 dsn = "..."（0600，不提交仓库）
+  dsn = "file:data/contact.db"
   default = true
-  # 生产站点 site.toml 直接配置 dsn = "..."（0600，不提交仓库）

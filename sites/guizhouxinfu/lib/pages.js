@@ -72,8 +72,8 @@ exports.notFound = function (ctx) {
     Title: "页面未找到 · 馨抚科技",
     Desc: "您访问的页面不存在或已被移动。",
     BodyClass: "page-404",
-    Path: "/404",
-    Canonical: ""
+    current_path: "/404",
+    canonical: ""
   }), 404);
 };
 

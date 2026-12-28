@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ Title }}</title>
+  <meta name="description" content="{{ Desc }}">
+  <meta name="theme-color" content="#122C25">
+  {% if canonical %}<link rel="canonical" href="{{ canonical }}">{% endif %}
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="馨抚科技">
+  <meta property="og:title" content="{{ Title }}">
+  <meta property="og:description" content="{{ Desc }}">
+  {% if canonical %}<meta property="og:url" content="{{ canonical }}">{% endif %}
+  <meta property="og:image" content="{{ base_url ~ "/static/img/og-cover.png" }}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="/static/img/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/static/img/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
+  <link rel="preload" href="/static/fonts/noto-serif-sc-700-1.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/noto-sans-sc-400-1.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/fonts.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/static/css/site.css?v={{ asset_version }}">
+  <script src="/static/js/site.js?v={{ asset_version }}" defer></script>
+  {% if JSONLD %}<script type="application/ld+json">{{ JSONLD|safe }}</script>{% endif %}
+</head>
+<body class="{{ BodyClass }}">
+  <nav class="skip-nav" aria-label="快捷跳转">
+    <a class="skip-link" href="#main">跳到主要内容</a>
+  </nav>
+
+  <aside class="site-topbar" aria-label="站点信息">
+    <div class="container topbar-inner">
+      <span class="topbar-note"><span class="pulse-dot" aria-hidden="true"></span>立足贵阳南明 · 服务企业数字化与品牌成长</span>
+      <span class="topbar-meta" aria-hidden="true">GUIYANG · CHINA / 26.6°N 106.7°E</span>
+    </div>
+  </aside>
+
+  <header class="site-header" id="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        {% include "_brandmark.html" %}
+        <span class="brand-text">
+          <strong>馨抚科技</strong>
+          <small>XINFU TECHNOLOGY</small>
+        </span>
+        <span class="sr-only">返回首页</span>
+      </a>
+
+      <nav class="site-nav" id="site-nav" aria-label="主导航">
+        <a href="/" class="{% if current_path == "/" %}is-active{% endif %}">首页</a>
+        <a href="/services" class="{% if current_path == "/services" %}is-active{% endif %}">服务矩阵</a>
+        <a href="/about" class="{% if current_path == "/about" %}is-active{% endif %}">关于我们</a>
+        <a href="/scope" class="{% if current_path == "/scope" %}is-active{% endif %}">经营范围</a>
+        <a href="/contact" class="{% if current_path == "/contact" %}is-active{% endif %}">联系我们</a>
+        <a href="/contact" class="nav-cta">项目咨询<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
+      </nav>
+
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="打开导航菜单">
+        <span></span><span></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+

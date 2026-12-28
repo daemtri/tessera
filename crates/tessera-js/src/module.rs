@@ -1,12 +1,16 @@
 //! CommonJS module loading and host-side require resolution.
 
 use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, js_string};
+use serde_json::Value as JsonValue;
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use tokio::runtime::Runtime;
+use turso::Value as SqlValue;
 
-use crate::JsError;
 use crate::response::truncate_chars;
+use crate::{JsDatabaseConfig, JsError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -19,15 +23,31 @@ pub(crate) struct HostState {
     pub(crate) site_dir: PathBuf,
     pub(crate) phase: Cell<Phase>,
     pub(crate) route: RefCell<String>,
+    pub(crate) database: Option<JsDatabaseConfig>,
+    pub(crate) db_runtime: Option<Rc<Runtime>>,
 }
 
 impl HostState {
-    pub(crate) fn new(site_id: String, site_dir: PathBuf, phase: Phase) -> Self {
+    pub(crate) fn new(
+        site_id: String,
+        site_dir: PathBuf,
+        phase: Phase,
+        database: Option<JsDatabaseConfig>,
+    ) -> Self {
+        let db_runtime = database.as_ref().and_then(|_| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .map(Rc::new)
+        });
         Self {
             site_id,
             site_dir,
             phase: Cell::new(phase),
             route: RefCell::new(String::new()),
+            database,
+            db_runtime,
         }
     }
 }
@@ -208,6 +228,269 @@ pub(crate) fn native_log(
     Ok(JsValue::undefined())
 }
 
+fn db_error(message: &'static str) -> boa_engine::JsError {
+    boa_engine::JsNativeError::error()
+        .with_message(message)
+        .into()
+}
+
+fn db_call_context(context: &Context) -> JsResult<(JsDatabaseConfig, Rc<Runtime>)> {
+    let Some(state) = context.get_data::<HostState>() else {
+        return Err(db_error("database is not available"));
+    };
+    if state.phase.get() != Phase::Ready {
+        return Err(db_error("database is only available after load"));
+    }
+    let database = state
+        .database
+        .clone()
+        .ok_or_else(|| db_error("database is not configured"))?;
+    let runtime = state
+        .db_runtime
+        .clone()
+        .ok_or_else(|| db_error("failed to initialize database runtime"))?;
+    Ok((database, runtime))
+}
+
+fn sqlite_path_from_dsn(dsn: &str) -> JsResult<String> {
+    let trimmed = dsn.trim();
+    let without_scheme = trimmed.strip_prefix("file:").unwrap_or(trimmed);
+    let path_part = without_scheme.split('?').next().unwrap_or(without_scheme);
+    let path_part = path_part.trim();
+    if path_part.is_empty() {
+        return Err(db_error("invalid database configuration"));
+    }
+    Ok(path_part.to_string())
+}
+
+fn database_path(config: &JsDatabaseConfig) -> JsResult<String> {
+    if !config.driver.trim().eq_ignore_ascii_case("sqlite") {
+        return Err(db_error("unsupported database driver"));
+    }
+    sqlite_path_from_dsn(&config.dsn)
+}
+
+fn is_valid_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn js_value_to_json(value: &JsValue, context: &mut Context) -> JsResult<JsonValue> {
+    match value.to_json(context) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) | Err(_) => Err(db_error("unsupported database value")),
+    }
+}
+
+fn json_to_sql_value(value: &JsonValue) -> JsResult<SqlValue> {
+    match value {
+        JsonValue::Null => Ok(SqlValue::Null),
+        JsonValue::Bool(flag) => Ok(SqlValue::Integer(i64::from(*flag))),
+        JsonValue::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Ok(SqlValue::Integer(integer))
+            } else if let Some(float) = number.as_f64()
+                && float.is_finite()
+            {
+                Ok(SqlValue::Real(float))
+            } else {
+                Err(db_error("unsupported database value"))
+            }
+        }
+        JsonValue::String(text) => Ok(SqlValue::Text(text.clone())),
+        JsonValue::Array(_) | JsonValue::Object(_) => Err(db_error("unsupported database value")),
+    }
+}
+
+fn sql_args_from_js(value: Option<&JsValue>, context: &mut Context) -> JsResult<Vec<SqlValue>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let json = js_value_to_json(value, context)?;
+    let JsonValue::Array(items) = json else {
+        return Err(db_error("database arguments must be an array"));
+    };
+    items.iter().map(json_to_sql_value).collect()
+}
+
+fn table_arg(value: Option<&JsValue>) -> JsResult<String> {
+    let Some(name) = value.and_then(JsValue::as_string) else {
+        return Err(db_error("table name must be a string"));
+    };
+    let name = name.to_std_string_lossy();
+    if !is_valid_identifier(&name) {
+        return Err(db_error("invalid table name"));
+    }
+    Ok(name)
+}
+
+pub(crate) fn native_db_exec(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (database, runtime) = db_call_context(context)?;
+    let Some(sql) = arg_string(args, 0) else {
+        return Err(db_error("sql must be a string"));
+    };
+    if sql.trim().is_empty() {
+        return Err(db_error("sql must not be empty"));
+    }
+    let params = sql_args_from_js(args.get(1), context)?;
+    let path = database_path(&database)?;
+    runtime.block_on(async move {
+        let db = turso::Builder::new_local(&path)
+            .build()
+            .await
+            .map_err(|_| db_error("failed to open database"))?;
+        let connection = db
+            .connect()
+            .map_err(|_| db_error("failed to open database"))?;
+        if params.is_empty() {
+            connection
+                .execute_batch(&sql)
+                .await
+                .map_err(|_| db_error("database operation failed"))?;
+        } else {
+            connection
+                .execute(&sql, params)
+                .await
+                .map_err(|_| db_error("database operation failed"))?;
+        }
+        Ok::<(), boa_engine::JsError>(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+pub(crate) fn native_db_create(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (database, runtime) = db_call_context(context)?;
+    let table = table_arg(args.first())?;
+    let Some(rows_value) = args.get(1) else {
+        return Err(db_error("rows must be an object or array"));
+    };
+    let rows_json = js_value_to_json(rows_value, context)?;
+    let mut raw_rows: Vec<&serde_json::Map<String, JsonValue>> = Vec::new();
+    match &rows_json {
+        JsonValue::Object(row) => raw_rows.push(row),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                return Err(db_error("rows must not be empty"));
+            }
+            for item in items {
+                match item {
+                    JsonValue::Object(row) => raw_rows.push(row),
+                    _ => return Err(db_error("row must be an object")),
+                }
+            }
+        }
+        _ => return Err(db_error("rows must be an object or array")),
+    }
+
+    let mut statements: Vec<(String, Vec<SqlValue>)> = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        if row.is_empty() {
+            return Err(db_error("row must not be empty"));
+        }
+        let mut columns = Vec::with_capacity(row.len());
+        let mut values = Vec::with_capacity(row.len());
+        for (column, value) in row {
+            if !is_valid_identifier(column) {
+                return Err(db_error("invalid column name"));
+            }
+            columns.push(column.as_str());
+            values.push(json_to_sql_value(value)?);
+        }
+        let column_sql = columns
+            .iter()
+            .map(|column| format!("\"{column}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = vec!["?"; columns.len()].join(", ");
+        statements.push((
+            format!("INSERT INTO \"{table}\" ({column_sql}) VALUES ({placeholders})"),
+            values,
+        ));
+    }
+
+    let path = database_path(&database)?;
+    runtime.block_on(async move {
+        let db = turso::Builder::new_local(&path)
+            .build()
+            .await
+            .map_err(|_| db_error("failed to open database"))?;
+        let connection = db
+            .connect()
+            .map_err(|_| db_error("failed to open database"))?;
+        for (sql, values) in statements {
+            connection
+                .execute(&sql, values)
+                .await
+                .map_err(|_| db_error("database operation failed"))?;
+        }
+        Ok::<(), boa_engine::JsError>(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+pub(crate) fn native_db_delete(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (database, runtime) = db_call_context(context)?;
+    let table = table_arg(args.first())?;
+    let Some(clauses_value) = args.get(1) else {
+        return Err(db_error("where clauses must be an array"));
+    };
+    let clauses_json = js_value_to_json(clauses_value, context)?;
+    let JsonValue::Array(clause_items) = clauses_json else {
+        return Err(db_error("where clauses must be an array"));
+    };
+    let mut clauses = Vec::with_capacity(clause_items.len());
+    for item in &clause_items {
+        let Some(clause) = item.as_str() else {
+            return Err(db_error("where clause must be a string"));
+        };
+        if clause.trim().is_empty() {
+            return Err(db_error("where clause must not be empty"));
+        }
+        clauses.push(clause);
+    }
+    let params = sql_args_from_js(args.get(2), context)?;
+
+    let mut sql = format!("DELETE FROM \"{table}\"");
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    let path = database_path(&database)?;
+    runtime.block_on(async move {
+        let db = turso::Builder::new_local(&path)
+            .build()
+            .await
+            .map_err(|_| db_error("failed to open database"))?;
+        let connection = db
+            .connect()
+            .map_err(|_| db_error("failed to open database"))?;
+        connection
+            .execute(&sql, params)
+            .await
+            .map_err(|_| db_error("database operation failed"))?;
+        Ok::<(), boa_engine::JsError>(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
 pub(crate) fn install_natives(context: &mut Context) -> JsResult<()> {
     context.register_global_builtin_callable(
         js_string!("__tessera_native_log"),
@@ -218,6 +501,21 @@ pub(crate) fn install_natives(context: &mut Context) -> JsResult<()> {
         js_string!("__tessera_native_resolve_module"),
         2,
         NativeFunction::from_fn_ptr(native_resolve_module),
+    )?;
+    context.register_global_builtin_callable(
+        js_string!("__tessera_native_db_exec"),
+        2,
+        NativeFunction::from_fn_ptr(native_db_exec),
+    )?;
+    context.register_global_builtin_callable(
+        js_string!("__tessera_native_db_create"),
+        2,
+        NativeFunction::from_fn_ptr(native_db_create),
+    )?;
+    context.register_global_builtin_callable(
+        js_string!("__tessera_native_db_delete"),
+        3,
+        NativeFunction::from_fn_ptr(native_db_delete),
     )?;
     Ok(())
 }

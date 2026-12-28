@@ -1,4 +1,4 @@
-{{template "head" .}}
+{% include "_head.html" %}
 
 <section class="page-hero page-hero--scope">
   <div class="page-hero-contours" aria-hidden="true">
@@ -23,7 +23,7 @@
       <div class="page-hero-side reveal" style="--delay:.08s">
         <p>我们严格在登记经营范围内开展经营活动。本页完整列示营业执照登记的一般项目与许可项目，供客户与合作伙伴查阅。</p>
         <div class="page-hero-chips">
-          <span>{{.GeneralCount}} 项一般项目</span><span>{{.LicensedCount}} 项许可项目</span><span>营业执照登记信息</span>
+          <span>{{ GeneralCount }} 项一般项目</span><span>{{ LicensedCount }} 项许可项目</span><span>营业执照登记信息</span>
         </div>
       </div>
     </div>
@@ -35,7 +35,7 @@
     <div class="section-head reveal">
       <div>
         <p class="eyebrow">01 / 一般项目</p>
-        <h2 class="section-title" id="general-title">{{.GeneralCount}} 项一般项目，<br><em>凭营业执照</em>依法自主开展。</h2>
+        <h2 class="section-title" id="general-title">{{ GeneralCount }} 项一般项目，<br><em>凭营业执照</em>依法自主开展。</h2>
       </div>
       <div class="section-head-side">
         <p>为方便阅读，我们将一般项目按业务方向归类展示；各项名称均保持营业执照登记原文，完整原文见本页下方。</p>
@@ -43,20 +43,20 @@
     </div>
 
     <div class="scope-groups">
-      {{range .ScopeGroups}}
+      {% for group in ScopeGroups %}
       <article class="scope-group reveal">
         <header class="scope-group-head">
-          <span class="scope-group-no">{{.No}}</span>
-          <h3>{{.Title}}</h3>
-          <span class="scope-group-count">{{len .Items}} 项</span>
+          <span class="scope-group-no">{{ group.No }}</span>
+          <h3>{{ group.Title }}</h3>
+          <span class="scope-group-count">{{ group.Items|length }} 项</span>
         </header>
         <ul class="scope-list">
-          {{range .Items}}
-          <li><span class="scope-item-no">{{.No}}</span><span class="scope-item-text">{{.Text}}</span></li>
-          {{end}}
+          {% for item in group.Items %}
+          <li><span class="scope-item-no">{{ item.No }}</span><span class="scope-item-text">{{ item.Text }}</span></li>
+          {% endfor %}
         </ul>
       </article>
-      {{end}}
+      {% endfor %}
     </div>
   </div>
 </section>
@@ -67,20 +67,20 @@
     <div class="section-head reveal">
       <div>
         <p class="eyebrow eyebrow--light">02 / 许可项目</p>
-        <h2 class="section-title section-title--light" id="licensed-title">{{.LicensedCount}} 项许可项目，<br><em>经批准后</em>方可开展。</h2>
+        <h2 class="section-title section-title--light" id="licensed-title">{{ LicensedCount }} 项许可项目，<br><em>经批准后</em>方可开展。</h2>
       </div>
       <div class="section-head-side">
         <p>许可项目须经相关部门批准后方可开展经营活动，具体经营项目以相关部门批准文件或许可证件为准。本页展示登记事项，不构成已取得相应许可的证明。</p>
       </div>
     </div>
     <ul class="scope-licensed-grid">
-      {{range .Licensed}}
+      {% for licensed in Licensed %}
       <li class="licensed-item reveal">
         <span class="licensed-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-lock"></use></svg></span>
-        <span class="licensed-text">{{.}}</span>
+        <span class="licensed-text">{{ licensed }}</span>
         <span class="licensed-tag">依法审批</span>
       </li>
-      {{end}}
+      {% endfor %}
     </ul>
     <p class="scope-licensed-note reveal"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-shield"></use></svg><span>如您有许可项目相关需求，欢迎先与我们沟通。我们将在合规前提下，协助您判断可行路径与推进方式。</span></p>
   </div>
@@ -101,15 +101,16 @@
     </div>
     <div class="scope-raw-card reveal" style="--delay:.06s">
       <div class="scope-raw-meta">
-        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-id"></use></svg>统一社会信用代码：{{.Company.CreditCode}}</span>
-        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-calendar"></use></svg>登记日期：{{.Company.Established}}</span>
+        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-id"></use></svg>统一社会信用代码：{{ Company.CreditCode }}</span>
+        <span><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-calendar"></use></svg>登记日期：{{ Company.Established }}</span>
       </div>
-      <p id="scope-raw-text" class="scope-raw-text">{{.ScopeRaw}}</p>
+      <p id="scope-raw-text" class="scope-raw-text">{{ ScopeRaw }}</p>
     </div>
     <p class="scope-raw-note reveal"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg><span>登记原文依据营业执照（副本）录入，标点按中文规范整理；如与登记机关最新公示信息存在差异，以登记机关公示为准。</span></p>
   </div>
 </section>
 
-{{template "cta" .}}
+{% include "_cta.html" %}
 
-{{template "footer" .}}
+{% include "_footer.html" %}
+

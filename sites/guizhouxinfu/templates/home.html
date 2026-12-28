@@ -1,4 +1,4 @@
-{{template "head" .}}
+{% include "_head.html" %}
 
 <section class="hero">
   <div class="hero-bg" aria-hidden="true"></div>
@@ -172,7 +172,7 @@
             <span class="fact-label">核心服务方向</span>
           </div>
           <div class="fact">
-            <span class="fact-num">{{.GeneralCount}}+{{.LicensedCount}}</span>
+            <span class="fact-num">{{ GeneralCount }}+{{ LicensedCount }}</span>
             <span class="fact-label">一般项目 + 许可项目</span>
           </div>
         </div>
@@ -195,21 +195,21 @@
     </div>
 
     <div class="bento">
-      {{range .Services}}
-      <article class="bento-card bento-card--{{.Size}} bento-card--{{.Tone}} reveal" data-no="{{.No}}">
+      {% for service in Services %}
+      <article class="bento-card bento-card--{{ service.Size }} bento-card--{{ service.Tone }} reveal" data-no="{{ service.No }}">
         <div class="bento-top">
-          <span class="bento-no">{{.No}}</span>
-          <span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-{{.Icon}}"></use></svg></span>
+          <span class="bento-no">{{ service.No }}</span>
+          <span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-{{ service.Icon }}"></use></svg></span>
         </div>
         <div class="bento-content">
-          <p class="bento-kicker">{{.Kicker}}</p>
-          <h3><a href="/services#{{.ID}}">{{.Title}}</a></h3>
-          <p class="bento-desc">{{.Short}}</p>
+          <p class="bento-kicker">{{ service.Kicker }}</p>
+          <h3><a href="/services#{{ service.ID }}">{{ service.Title }}</a></h3>
+          <p class="bento-desc">{{ service.Short }}</p>
           <div class="tag-row">
-            {{range .HomeTags}}<span>{{.}}</span>{{end}}
+            {% for tag in service.HomeTags %}<span>{{ tag }}</span>{% endfor %}
           </div>
         </div>
-        {{if eq .Size "feature"}}
+        {% if service.Size == "feature" %}
         <svg class="bento-visual" viewBox="0 0 360 280" aria-hidden="true">
           <rect x="58" y="26" width="286" height="204" rx="16" fill="#1A4136" stroke="#F4EFE5" stroke-opacity=".16"/>
           <rect x="58" y="26" width="286" height="36" rx="16" fill="#F4EFE5" fill-opacity=".06"/>
@@ -240,10 +240,10 @@
           <text x="253" y="234" font-size="10.5" font-weight="700" fill="#122C25" font-family="'Noto Sans SC',sans-serif">DEPLOY / 上线</text>
           <text x="253" y="248" font-size="7.5" fill="#5F6F68" font-family="'Noto Sans SC',sans-serif">build · test · release</text>
         </svg>
-        {{end}}
-        <a class="bento-link" href="/services#{{.ID}}" aria-label="了解{{.Title}}详情"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
+        {% endif %}
+        <a class="bento-link" href="/services#{{ service.ID }}" aria-label="了解{{ service.Title }}详情"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
       </article>
-      {{end}}
+      {% endfor %}
     </div>
 
     <p class="bento-note reveal"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg><span>许可项目：第二类增值电信业务、网络文化经营、广播电视节目制作经营、出版物批发、出版物零售、出版物互联网销售，须经相关部门批准后方可开展。<a href="/scope">查看完整经营范围</a></span></p>
@@ -274,15 +274,15 @@
       </blockquote>
     </div>
     <ol class="method-list">
-      {{range .Principles}}
+      {% for principle in Principles %}
       <li class="method-item reveal">
-        <span class="method-no">{{.No}}</span>
+        <span class="method-no">{{ principle.No }}</span>
         <div>
-          <h3>{{.Title}}</h3>
-          <p>{{.Text}}</p>
+          <h3>{{ principle.Title }}</h3>
+          <p>{{ principle.Text }}</p>
         </div>
       </li>
-      {{end}}
+      {% endfor %}
     </ol>
   </div>
 </section>
@@ -299,18 +299,19 @@
       </div>
     </div>
     <ol class="process-grid">
-      {{range .Steps}}
+      {% for step in Steps %}
       <li class="process-step reveal">
-        <span class="process-no">{{.No}}</span>
-        <h3>{{.Title}}</h3>
-        <p>{{.Text}}</p>
+        <span class="process-no">{{ step.No }}</span>
+        <h3>{{ step.Title }}</h3>
+        <p>{{ step.Text }}</p>
       </li>
-      {{end}}
+      {% endfor %}
     </ol>
     <p class="process-note reveal"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>以上为一般合作流程，具体阶段、周期与交付标准以双方签署的合同为准。</p>
   </div>
 </section>
 
-{{template "cta" .}}
+{% include "_cta.html" %}
 
-{{template "footer" .}}
+{% include "_footer.html" %}
+

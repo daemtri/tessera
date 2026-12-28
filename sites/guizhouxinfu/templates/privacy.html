@@ -1,4 +1,4 @@
-{{template "head" .}}
+{% include "_head.html" %}
 
 <section class="page-hero page-hero--compact">
   <div class="container">
@@ -94,9 +94,9 @@
       <section id="contact-privacy">
         <h2><span>08</span>联系我们</h2>
         <ul>
-          <li>运营主体：{{.Company.Name}}</li>
-          <li>办公地址：{{.Company.Address}}</li>
-          <li>负责人：{{.Company.Person}}</li>
+          <li>运营主体：{{ Company.Name }}</li>
+          <li>办公地址：{{ Company.Address }}</li>
+          <li>负责人：{{ Company.Person }}</li>
           <li>联系说明：如需查阅、更正或删除您提交的表单信息，或对本说明有任何疑问，请通过办公地址或负责人联系我们。</li>
         </ul>
       </section>
@@ -104,4 +104,5 @@
   </div>
 </section>
 
-{{template "footer" .}}
+{% include "_footer.html" %}
+
