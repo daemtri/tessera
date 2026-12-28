@@ -104,23 +104,16 @@ func main() {
 	if sslErr != nil {
 		logger.Error("加载 SSL 配置失败，跳过自动 SSL", "err", sslErr)
 	} else if len(sslCfg.Certificates) > 0 {
-		ak := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"))
-		sk := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
-		if ak == "" || sk == "" {
-			logger.Error("自动 SSL 需要 ALIBABA_CLOUD_ACCESS_KEY_ID 和 ALIBABA_CLOUD_ACCESS_KEY_SECRET，已跳过自动 SSL")
+		issuer, err := newACMEIssuer(ACMEConfig{
+			DirectoryURL: sslCfg.ACMEDirectory,
+			Email:        sslCfg.Email,
+			DataDir:      *dataDir,
+			UserAgent:    "xinfu-site/" + version,
+		}, logger)
+		if err != nil {
+			logger.Error("初始化自动 SSL 失败，已跳过自动 SSL", "err", err)
 		} else {
-			aliyun := NewAliyunClient(ak, sk, sslCfg.Region)
-			issuer, err := newACMEIssuer(ACMEConfig{
-				DirectoryURL: sslCfg.ACMEDirectory,
-				Email:        sslCfg.Email,
-				DataDir:      *dataDir,
-				UserAgent:    "xinfu-site/" + version,
-			}, logger)
-			if err != nil {
-				logger.Error("初始化自动 SSL 失败，已跳过自动 SSL", "err", err)
-			} else {
-				sslMgr = newSSLManager(sslCfg, logger, issuer, aliyun, aliyun)
-			}
+			sslMgr = newSSLManager(sslCfg, logger, issuer, nil, nil)
 		}
 	}
 

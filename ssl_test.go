@@ -246,12 +246,11 @@ func newFakeALB(defaultCert string, additional ...string) *fakeALB {
 	return f
 }
 
-func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, alb sslALB, targets []SSLCertTarget, modify ...func(*SSLConfig)) *sslManager {
+func newTestManagerWithDeployer(t *testing.T, issuer certificateIssuer, certs sslCertStore, alb sslALB, targets []SSLCertTarget, modify ...func(*SSLConfig)) (*sslManager, *aliyunALBDeployer) {
 	t.Helper()
 	cfg := SSLConfig{
-		DataDir:       t.TempDir(),
-		ALBListenerID: "lsn-test",
-		Certificates:  targets,
+		DataDir:      t.TempDir(),
+		Certificates: targets,
 	}
 	for _, fn := range modify {
 		if fn != nil {
@@ -259,9 +258,18 @@ func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, 
 		}
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	m := newSSLManager(cfg, log, issuer, certs, alb)
-	m.dnsResolver = func(string) (dnsProvider, error) { return &fakeDNS{}, nil }
+	deployer := newAliyunALBDeployer(certs, alb, log)
+	m := newSSLManager(cfg, log, issuer,
+		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
 	m.now = func() time.Time { return testNow }
+	deployer.now = m.now
+	return m, deployer
+}
+
+func newTestManager(t *testing.T, issuer certificateIssuer, certs sslCertStore, alb sslALB, targets []SSLCertTarget, modify ...func(*SSLConfig)) *sslManager {
+	t.Helper()
+	m, _ := newTestManagerWithDeployer(t, issuer, certs, alb, targets, modify...)
 	return m
 }
 
@@ -464,25 +472,35 @@ func TestEnsureRenewsWhenNearingExpiry(t *testing.T) {
 	}
 }
 
-func TestEnsureFirstIssueWithoutListener(t *testing.T) {
+func TestEnsureFirstIssueWithLocalDeployer(t *testing.T) {
+	dataDir := t.TempDir()
+	target := localTestTarget()
 	newNotAfter := testNow.Add(90 * 24 * time.Hour)
-	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
-	certs := &fakeCertStore{certIDs: []string{"333-cn-hangzhou"}}
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "LOCAL-CERT", KeyPEM: "LOCAL-KEY", NotAfter: newNotAfter, IssuedAt: testNow}}
+	certs := &fakeCertStore{}
 	alb := &fakeALB{}
-	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{defaultTarget()}, func(c *SSLConfig) { c.ALBListenerID = "" })
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	deployer := newLocalDeployer(dataDir)
+	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{target}}
+	m := newSSLManager(cfg, log, issuer,
+		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
+	m.now = func() time.Time { return testNow }
 
 	if err := m.ensure(context.Background()); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
-	if issuer.calls.Load() != 1 || certs.calls.Load() != 1 {
-		t.Fatalf("calls issuer=%d upload=%d, want 1/1", issuer.calls.Load(), certs.calls.Load())
-	}
-	if alb.listCalls.Load() != 0 || alb.updateCalls.Load() != 0 || alb.associateCalls.Load() != 0 || alb.dissociateCalls.Load() != 0 {
-		t.Fatalf("unexpected ALB calls")
+	if issuer.calls.Load() != 1 || certs.calls.Load() != 0 || alb.listCalls.Load() != 0 || alb.updateCalls.Load() != 0 {
+		t.Fatalf("calls issuer=%d certs=%d alb=%d/%d", issuer.calls.Load(), certs.calls.Load(), alb.listCalls.Load(), alb.updateCalls.Load())
 	}
 	st := mustLoadState(t, m)
-	if st.Certificates["guizhouxinfu/website"].CertIdentifier != "333-cn-hangzhou" {
-		t.Fatalf("state = %#v", st)
+	got := st.Certificates["guizhouxinfu/local"]
+	wantID := localCertFingerprint("LOCAL-CERT")
+	if got.CertIdentifier != wantID || got.PreviousCertIdentifier != "" {
+		t.Fatalf("state = %#v, want cert_identifier %q", got, wantID)
+	}
+	if err := deployer.Validate(context.Background(), target, wantID); err != nil {
+		t.Fatalf("local cert files invalid: %v", err)
 	}
 }
 
@@ -863,9 +881,9 @@ func TestAdditionalCertWaitsForAsyncAssociateBeforeDissociate(t *testing.T) {
 	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
 	alb.associateDelayPolls = 1
 	alb.dissociateDelayPolls = 1
-	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
-	m.albPollInterval = time.Millisecond
-	m.albSyncTimeout = 200 * time.Millisecond
+	m, deployer := newTestManagerWithDeployer(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	deployer.albPollInterval = time.Millisecond
+	deployer.albSyncTimeout = 200 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
 		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
@@ -900,9 +918,9 @@ func TestAdditionalCertAssociateWaitTimeoutKeepsPrevious(t *testing.T) {
 	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
 	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
 	alb.associateDelayPolls = 1000
-	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
-	m.albPollInterval = time.Millisecond
-	m.albSyncTimeout = 20 * time.Millisecond
+	m, deployer := newTestManagerWithDeployer(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	deployer.albPollInterval = time.Millisecond
+	deployer.albSyncTimeout = 20 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
 		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})
@@ -930,9 +948,9 @@ func TestAdditionalCertDissociateWaitTimeoutRetainsPreviousForRetry(t *testing.T
 	certs := &fakeCertStore{certIDs: []string{"api-new-cn-hangzhou"}}
 	alb := newFakeALB("web-cn-hangzhou", "api-old-cn-hangzhou")
 	alb.dissociateDelayPolls = 1000
-	m := newTestManager(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
-	m.albPollInterval = time.Millisecond
-	m.albSyncTimeout = 20 * time.Millisecond
+	m, deployer := newTestManagerWithDeployer(t, issuer, certs, alb, []SSLCertTarget{apiTarget()})
+	deployer.albPollInterval = time.Millisecond
+	deployer.albSyncTimeout = 20 * time.Millisecond
 	mustSaveState(t, m, map[string]sslCertState{
 		"guizhouxinfu/api": stateFor(apiTarget().Domains, "api-old-cn-hangzhou", testNow.Add(10*24*time.Hour)),
 	})

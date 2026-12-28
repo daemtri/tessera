@@ -35,47 +35,36 @@ type sslStateFile struct {
 	Certificates map[string]sslCertState `json:"certificates"`
 }
 
-type sslCertStore interface {
-	UploadUserCertificate(ctx context.Context, name, certPEM, keyPEM string) (string, error)
-}
-
-type sslALB interface {
-	ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error)
-	UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error
-	AssociateAdditionalCertificatesWithListener(ctx context.Context, listenerID string, certIdentifiers []string) error
-	DissociateAdditionalCertificatesFromListener(ctx context.Context, listenerID string, certIdentifiers []string) error
-}
-
 type sslManager struct {
-	cfg             SSLConfig
-	log             *slog.Logger
-	issuer          certificateIssuer
-	dnsResolver     dnsProviderResolver
-	certs           sslCertStore
-	alb             sslALB
-	now             func() time.Time
-	renewBefore     time.Duration
-	checkInterval   time.Duration
-	albPollInterval time.Duration
-	albSyncTimeout  time.Duration
+	cfg              SSLConfig
+	log              *slog.Logger
+	issuer           certificateIssuer
+	dnsResolver      dnsProviderResolver
+	deployerResolver deployerResolver
+	now              func() time.Time
+	renewBefore      time.Duration
+	checkInterval    time.Duration
 }
 
-func newSSLManager(cfg SSLConfig, log *slog.Logger, issuer certificateIssuer, certs sslCertStore, alb sslALB) *sslManager {
+func newSSLManager(cfg SSLConfig, log *slog.Logger, issuer certificateIssuer, dnsResolver dnsProviderResolver, deployerResolver deployerResolver) *sslManager {
 	if log == nil {
 		log = slog.Default()
 	}
+	if dnsResolver == nil {
+		dnsResolver = newDNSProviderResolver(os.Getenv)
+	}
+	if deployerResolver == nil {
+		deployerResolver = newDeployerResolver(cfg.DataDir, os.Getenv, log)
+	}
 	return &sslManager{
-		cfg:             cfg,
-		log:             log,
-		issuer:          issuer,
-		dnsResolver:     newDNSProviderResolver(os.Getenv),
-		certs:           certs,
-		alb:             alb,
-		now:             time.Now,
-		renewBefore:     30 * 24 * time.Hour,
-		checkInterval:   12 * time.Hour,
-		albPollInterval: 2 * time.Second,
-		albSyncTimeout:  60 * time.Second,
+		cfg:              cfg,
+		log:              log,
+		issuer:           issuer,
+		dnsResolver:      dnsResolver,
+		deployerResolver: deployerResolver,
+		now:              time.Now,
+		renewBefore:      30 * 24 * time.Hour,
+		checkInterval:    12 * time.Hour,
 	}
 }
 
@@ -228,8 +217,21 @@ func (m *sslManager) ensure(ctx context.Context) error {
 func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, state *sslStateFile) error {
 	id := target.ID()
 	prev := state.Certificates[id]
-	if m.stateValid(target, prev) {
-		if err := m.syncTarget(ctx, target, state, prev.CertIdentifier, prev.PreviousCertIdentifier); err != nil {
+	deployer, err := m.deployerResolver(target)
+	if err != nil {
+		return fmt.Errorf("获取部署驱动 %q: %w", target.Deploy.Driver, err)
+	}
+	valid := m.stateValid(target, prev)
+	if valid {
+		if err := deployer.Validate(ctx, target, prev.CertIdentifier); err != nil {
+			valid = false
+		}
+	}
+	if valid {
+		otherTargetUses := func(certID string) bool {
+			return m.certUsedByOtherTarget(state, id, certID)
+		}
+		if err := deployer.Sync(ctx, target, prev.CertIdentifier, prev.PreviousCertIdentifier, otherTargetUses); err != nil {
 			return err
 		}
 		if prev.PreviousCertIdentifier != "" {
@@ -250,10 +252,9 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 	if err != nil {
 		return fmt.Errorf("签发证书: %w", err)
 	}
-	name := target.CASPrefix() + "-" + m.now().UTC().Format("20060102T150405Z")
-	certIdentifier, err := m.certs.UploadUserCertificate(ctx, name, issued.CertPEM, issued.KeyPEM)
+	certIdentifier, err := deployer.Provision(ctx, target, issued)
 	if err != nil {
-		return fmt.Errorf("上传证书到 CAS: %w", err)
+		return fmt.Errorf("部署证书: %w", err)
 	}
 	previousID := prev.CertIdentifier
 	newState := sslCertState{
@@ -262,7 +263,7 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 		NotAfter:       issued.NotAfter,
 		IssuedAt:       issued.IssuedAt,
 	}
-	if !target.Deploy.Default && previousID != "" && previousID != certIdentifier {
+	if target.Deploy.Driver == "aliyun-alb" && !target.Deploy.Default && previousID != "" && previousID != certIdentifier {
 		newState.PreviousCertIdentifier = previousID
 	}
 	state.Certificates[id] = newState
@@ -271,11 +272,16 @@ func (m *sslManager) ensureTarget(ctx context.Context, target SSLCertTarget, sta
 	}
 	m.log.Info("SSL 证书已更新",
 		"certificate", id,
+		"dns_provider", target.DNSProvider,
+		"deploy_driver", target.Deploy.Driver,
 		"domains", strings.Join(target.Domains, ","),
 		"cert_identifier", certIdentifier,
 		"not_after", issued.NotAfter.UTC().Format(time.RFC3339),
 	)
-	if err := m.syncTarget(ctx, target, state, certIdentifier, newState.PreviousCertIdentifier); err != nil {
+	otherTargetUses := func(certID string) bool {
+		return m.certUsedByOtherTarget(state, id, certID)
+	}
+	if err := deployer.Sync(ctx, target, certIdentifier, newState.PreviousCertIdentifier, otherTargetUses); err != nil {
 		return err
 	}
 	if newState.PreviousCertIdentifier != "" {
@@ -298,140 +304,6 @@ func (m *sslManager) certUsedByOtherTarget(state *sslStateFile, targetName, cert
 		}
 	}
 	return false
-}
-
-func isActiveCertStatus(status string) bool {
-	return status == "" || strings.EqualFold(status, "Associated")
-}
-
-func findListenerCert(certs []ListenerCertificate, certID string) (ListenerCertificate, bool) {
-	for _, cert := range certs {
-		if cert.CertificateID == certID {
-			return cert, true
-		}
-	}
-	return ListenerCertificate{}, false
-}
-
-func (m *sslManager) waitForCertActive(ctx context.Context, certID string) error {
-	deadline, cancel := context.WithTimeout(ctx, m.albSyncTimeout)
-	defer cancel()
-	for {
-		certs, err := m.alb.ListListenerCertificates(deadline, m.cfg.ALBListenerID)
-		if err != nil {
-			return fmt.Errorf("查询 ALB 监听证书: %w", err)
-		}
-		cert, ok := findListenerCert(certs, certID)
-		if ok && isActiveCertStatus(cert.Status) {
-			return nil
-		}
-		select {
-		case <-deadline.Done():
-			if !ok {
-				return fmt.Errorf("等待 ALB 扩展证书生效 %s 超时: 证书未出现在监听中", certID)
-			}
-			return fmt.Errorf("等待 ALB 扩展证书生效 %s 超时: 当前状态 %q", certID, cert.Status)
-		case <-time.After(m.albPollInterval):
-		}
-	}
-}
-
-func (m *sslManager) waitForCertRemoved(ctx context.Context, certID string) error {
-	deadline, cancel := context.WithTimeout(ctx, m.albSyncTimeout)
-	defer cancel()
-	for {
-		certs, err := m.alb.ListListenerCertificates(deadline, m.cfg.ALBListenerID)
-		if err != nil {
-			return fmt.Errorf("查询 ALB 监听证书: %w", err)
-		}
-		cert, ok := findListenerCert(certs, certID)
-		if !ok {
-			return nil
-		}
-		select {
-		case <-deadline.Done():
-			return fmt.Errorf("等待 ALB 旧扩展证书解绑 %s 超时: 当前状态 %q", certID, cert.Status)
-		case <-time.After(m.albPollInterval):
-		}
-	}
-}
-
-func (m *sslManager) syncTarget(ctx context.Context, target SSLCertTarget, state *sslStateFile, certID, previousID string) error {
-	if strings.TrimSpace(m.cfg.ALBListenerID) == "" {
-		return nil
-	}
-	certs, err := m.alb.ListListenerCertificates(ctx, m.cfg.ALBListenerID)
-	if err != nil {
-		return fmt.Errorf("查询 ALB 监听证书: %w", err)
-	}
-	entries := make(map[string]ListenerCertificate, len(certs))
-	defaultID := ""
-	for _, cert := range certs {
-		if cert.CertificateID == "" {
-			continue
-		}
-		entries[cert.CertificateID] = cert
-		if cert.IsDefault {
-			defaultID = cert.CertificateID
-		}
-	}
-
-	if target.Deploy.Default {
-		if defaultID == certID {
-			return nil
-		}
-		if err := m.alb.UpdateListenerAttribute(ctx, m.cfg.ALBListenerID, certID); err != nil {
-			return fmt.Errorf("更新 ALB 默认证书 %s: %w", target.ID(), err)
-		}
-		m.log.Info("ALB 监听默认证书已同步",
-			"certificate", target.ID(),
-			"listener", m.cfg.ALBListenerID,
-			"cert_identifier", certID,
-		)
-		return nil
-	}
-
-	if cert, ok := entries[certID]; ok {
-		if !isActiveCertStatus(cert.Status) {
-			if err := m.waitForCertActive(ctx, certID); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := m.alb.AssociateAdditionalCertificatesWithListener(ctx, m.cfg.ALBListenerID, []string{certID}); err != nil {
-			return fmt.Errorf("绑定 ALB 扩展证书 %s: %w", target.ID(), err)
-		}
-		m.log.Info("ALB 监听扩展证书已绑定",
-			"certificate", target.ID(),
-			"listener", m.cfg.ALBListenerID,
-			"cert_identifier", certID,
-		)
-		if err := m.waitForCertActive(ctx, certID); err != nil {
-			return err
-		}
-	}
-
-	if previousID == "" || previousID == certID || previousID == defaultID || m.certUsedByOtherTarget(state, target.ID(), previousID) {
-		return nil
-	}
-	prevCert, ok := entries[previousID]
-	if !ok {
-		return nil
-	}
-	if isActiveCertStatus(prevCert.Status) {
-		if err := m.alb.DissociateAdditionalCertificatesFromListener(ctx, m.cfg.ALBListenerID, []string{previousID}); err != nil {
-			return fmt.Errorf("解绑 ALB 旧扩展证书 %s: %w", target.ID(), err)
-		}
-		m.log.Info("ALB 监听旧扩展证书已解绑",
-			"certificate", target.ID(),
-			"listener", m.cfg.ALBListenerID,
-			"cert_identifier", previousID,
-		)
-	}
-	if err := m.waitForCertRemoved(ctx, previousID); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (m *sslManager) Run(ctx context.Context) {
