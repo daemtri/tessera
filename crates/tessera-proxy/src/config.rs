@@ -91,6 +91,43 @@ impl Default for HealthCheckConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BasicAuthConfig {
+    pub(crate) realm: String,
+    pub(crate) users: Vec<(String, String)>,
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let max = left.len().max(right.len());
+    let mut diff = (left.len() ^ right.len()) as u8;
+    for index in 0..max {
+        let a = *left.get(index).unwrap_or(&0);
+        let b = *right.get(index).unwrap_or(&0);
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+impl BasicAuthConfig {
+    pub(crate) fn verify(&self, username: &str, password: &str) -> bool {
+        let username = username.as_bytes();
+        let password = password.as_bytes();
+        let mut matched = false;
+        for (configured_user, configured_password) in &self.users {
+            let user_ok = constant_time_eq(configured_user.as_bytes(), username);
+            let password_ok = constant_time_eq(configured_password.as_bytes(), password);
+            matched |= user_ok & password_ok;
+        }
+        matched
+    }
+
+    pub(crate) fn challenge_header(&self) -> HeaderValue {
+        HeaderValue::from_str(&format!("Basic realm=\"{}\"", self.realm)).unwrap_or_else(|_| {
+            HeaderValue::from_static("Basic realm=\"Restricted\"")
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HeaderRules {
     pub(crate) remove: Vec<HeaderName>,
@@ -224,6 +261,7 @@ pub(crate) struct ProxyConfig {
     pub(crate) compression_gzip: bool,
     pub(crate) max_body_bytes: u64,
     pub(crate) error_response: ErrorResponseConfig,
+    pub(crate) basic_auth: Option<BasicAuthConfig>,
 }
 
 impl ProxyConfig {
@@ -258,6 +296,7 @@ impl ProxyConfig {
                 "compression",
                 "maxBodyBytes",
                 "errorResponse",
+                "basicAuth",
             ],
             "app.proxy 配置",
         )?;
@@ -384,6 +423,10 @@ impl ProxyConfig {
             None => ErrorResponseConfig::default(),
             Some(value) => parse_error_response(value)?,
         };
+        let basic_auth = match map.get("basicAuth") {
+            None => None,
+            Some(value) => Some(parse_basic_auth(value)?),
+        };
 
         Ok(Self {
             pattern: pattern.to_string(),
@@ -406,6 +449,7 @@ impl ProxyConfig {
             compression_gzip,
             max_body_bytes,
             error_response,
+            basic_auth,
         })
     }
 }
@@ -1060,6 +1104,52 @@ fn parse_compression(value: &Value) -> Result<bool, ProxyError> {
     }
 }
 
+fn parse_basic_auth(value: &Value) -> Result<BasicAuthConfig, ProxyError> {
+    let map = as_object(value, "basicAuth")?;
+    check_keys(map, &["realm", "users"], "basicAuth")?;
+    let realm = match map.get("realm") {
+        None => "Restricted".to_string(),
+        Some(value) => {
+            let realm = as_str(value, "basicAuth.realm")?;
+            if realm.is_empty()
+                || realm
+                    .chars()
+                    .any(|c| !(0x20..=0x7e).contains(&(c as u32)) || c == '"' || c == '\\')
+            {
+                return Err(ProxyError::new("basicAuth.realm 无效"));
+            }
+            realm.to_string()
+        }
+    };
+    let users_value = map
+        .get("users")
+        .ok_or_else(|| ProxyError::new("basicAuth.users 必须是非空对象"))?;
+    let users_map = as_object(users_value, "basicAuth.users")?;
+    if users_map.is_empty() {
+        return Err(ProxyError::new("basicAuth.users 不能为空"));
+    }
+    let mut users = Vec::with_capacity(users_map.len());
+    for (username, raw_password) in users_map {
+        if username.is_empty() {
+            return Err(ProxyError::new("basicAuth.users 用户名不能为空"));
+        }
+        if username.contains(':') || username.chars().any(char::is_control) {
+            return Err(ProxyError::new("basicAuth.users 用户名无效"));
+        }
+        let password = raw_password
+            .as_str()
+            .ok_or_else(|| ProxyError::new("basicAuth.users 密码必须是字符串"))?;
+        if password.is_empty() {
+            return Err(ProxyError::new("basicAuth.users 密码不能为空"));
+        }
+        if password.contains(['\r', '\n', '\0']) {
+            return Err(ProxyError::new("basicAuth.users 密码包含非法字符"));
+        }
+        users.push((username.clone(), password.to_string()));
+    }
+    Ok(BasicAuthConfig { realm, users })
+}
+
 fn parse_error_response(value: &Value) -> Result<ErrorResponseConfig, ProxyError> {
     let map = as_object(value, "errorResponse")?;
     check_keys(map, &["status", "body", "headers"], "errorResponse")?;
@@ -1132,6 +1222,7 @@ mod tests {
         assert_eq!(cfg.upstreams.len(), 1);
         assert_eq!(cfg.upstreams[0].weight, 1);
         assert!(!cfg.upstreams[0].backup);
+        assert!(cfg.basic_auth.is_none());
     }
 
     #[test]
@@ -1597,6 +1688,78 @@ mod tests {
             .to_string();
             assert!(!err.contains("SECRET_PASS"), "{url}: leaked {err}");
             assert!(!err.contains("user"), "{url}: leaked userinfo {err}");
+        }
+    }
+
+    #[test]
+    fn basic_auth_defaults_and_custom_realm() {
+        let cfg = ProxyConfig::parse(
+            "/api",
+            json!({
+                "upstreams": ["http://127.0.0.1:9001"],
+                "basicAuth": {"users": {"alice": "secret", "bob": "pa:ss"}}
+            }),
+        )
+        .expect("basic auth config");
+        let auth = cfg.basic_auth.as_ref().expect("basic auth");
+        assert_eq!(auth.realm, "Restricted");
+        assert_eq!(auth.users.len(), 2);
+        assert!(auth.verify("alice", "secret"));
+        assert!(auth.verify("bob", "pa:ss"));
+        assert!(!auth.verify("alice", "wrong"));
+        assert!(!auth.verify("Alice", "secret"));
+        assert!(!auth.verify("nobody", "secret"));
+        assert!(!auth.verify("alice", ""));
+
+        let custom = ProxyConfig::parse(
+            "/api",
+            json!({
+                "upstreams": ["http://127.0.0.1:9001"],
+                "basicAuth": {"realm": "Admin Area", "users": {"alice": "secret"}}
+            }),
+        )
+        .expect("custom realm");
+        assert_eq!(custom.basic_auth.unwrap().realm, "Admin Area");
+    }
+
+    #[test]
+    fn basic_auth_validation_errors() {
+        let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+            ("null", json!(null), "basicAuth"),
+            ("non-object", json!("x"), "basicAuth"),
+            ("unknown field", json!({"users": {"alice": "SECRET_BASIC_PW"}, "x": 1}), "未知字段"),
+            ("missing users", json!({}), "users"),
+            ("empty users", json!({"users": {}}), "users"),
+            ("non-string password", json!({"users": {"alice": 1}}), "users"),
+            ("empty username", json!({"users": {"": "SECRET_BASIC_PW"}}), "users"),
+            ("empty password", json!({"users": {"alice": ""}}), "users"),
+            ("colon username", json!({"users": {"bad:name": "SECRET_BASIC_PW"}}), "users"),
+            ("crlf username", json!({"users": {"bad\nname": "SECRET_BASIC_PW"}}), "users"),
+            ("nul username", json!({"users": {"bad\u{0000}name": "SECRET_BASIC_PW"}}), "users"),
+            ("control username", json!({"users": {"bad\u{0007}name": "SECRET_BASIC_PW"}}), "users"),
+            ("crlf password", json!({"users": {"alice": "SECRET_BASIC_PW\r\n"}}), "users"),
+            ("nul password", json!({"users": {"alice": "SECRET_BASIC_PW\u{0000}"}}), "users"),
+            ("empty realm", json!({"realm": "", "users": {"alice": "SECRET_BASIC_PW"}}), "realm"),
+            ("quote realm", json!({"realm": "bad\"realm", "users": {"alice": "SECRET_BASIC_PW"}}), "realm"),
+            ("backslash realm", json!({"realm": "bad\\realm", "users": {"alice": "SECRET_BASIC_PW"}}), "realm"),
+            ("crlf realm", json!({"realm": "bad\r\nrealm", "users": {"alice": "SECRET_BASIC_PW"}}), "realm"),
+            ("non-ascii realm", json!({"realm": "管理", "users": {"alice": "SECRET_BASIC_PW"}}), "realm"),
+        ];
+        for (name, basic_auth, want) in cases {
+            let err = ProxyConfig::parse(
+                "/api",
+                json!({"upstreams": ["http://127.0.0.1:9001"], "basicAuth": basic_auth}),
+            )
+            .expect_err(name)
+            .to_string();
+            assert!(
+                err.contains(want),
+                "case {name}: error {err:?} did not contain {want:?}"
+            );
+            assert!(
+                !err.contains("SECRET_BASIC_PW"),
+                "case {name}: error leaked password: {err}"
+            );
         }
     }
 

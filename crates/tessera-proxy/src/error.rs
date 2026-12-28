@@ -59,6 +59,20 @@ pub(crate) fn bad_request_body() -> Response {
     )
 }
 
+#[allow(dead_code)]
+pub(crate) fn unauthorized(challenge: &HeaderValue) -> Response {
+    let mut response = Response::new(Body::from("Unauthorized"));
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    let headers = response.headers_mut();
+    headers.insert(header::WWW_AUTHENTICATE, challenge.clone());
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
 pub(crate) fn upgrade_required() -> Response {
     let mut response = Response::new(Body::from("Upgrade Not Supported\n"));
     *response.status_mut() = StatusCode::UPGRADE_REQUIRED;
