@@ -29,7 +29,7 @@
 - Rust stable（当前环境 1.100，MSVC 工具链）
 - Tokio + Axum/Hyper：HTTP 服务与异步运行时
 - Boa 0.22：JS 引擎（纯 Rust）
-- Wasmtime 52 + `wasmtime-wasi` + `wasmtime-wasi-http` 52.0.1：Wasm 组件运行时（WASI Preview 2，标准 HTTP / sockets / filesystem）
+- Wasmtime 52 + `wasmtime-wasi` + `wasmtime-wasi-http` 52.0.1 + `wasmtime-wasi-config` 52.0.1：Wasm 组件运行时（WASI Preview 2，标准 HTTP / sockets / filesystem / config）
 - MiniJinja：HTML 模板引擎（纯 Rust）
 - `toml` + `serde`：配置解析
 - `clap`：CLI
@@ -322,7 +322,8 @@ mounts = [
 - **出站 HTTP(S)（默认开放）**：通过标准 `wasi:http/outgoing-handler`（`wasmtime-wasi-http` 默认 send-request 实现）访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验，重定向按 WASI HTTP 语义处理；请求/响应体与操作时间受宿主资源上限约束。
 - **文件系统（默认不挂载）**：通过标准 WASI Preview 2 `wasi:filesystem` preopen 目录提供；只允许 `site:<相对路径>`（只读，`writable=true` 报配置错误）与 `data:<相对路径>`（映射到 `<data_dir>/sites/<id>/`，目录自动创建、可读写）；禁止空/重复 `guest`、`..`、绝对宿主路径与任意宿主机路径；canonicalize 后必须位于对应根内；guest 路径以 `/` 开头（如 `/public`、`/data`）。
 - **环境变量（默认不继承）**：仅 `[wasm.env]` 字符串键值显式注入 WASI environment；禁止从宿主进程环境读取或透传。
-- **标准 I/O 与其他 WASI**：无 args；stdin 为空；stdout/stderr 捕获到 `tracing`（单请求 ≤64 KiB，截断并标记）；WASI clocks/random 可用；不自动预打开任何目录。
+- **站点配置（只读）**：通过标准 `wasi:config/store`（`wasmtime-wasi-config` 52.0.1）把 `site.toml` 的 `[settings]` 暴露给 Wasm 组件；仅支持读取（`get`/`get-all`），写入/删除返回只读错误。值转换规则：嵌套表用 `.` 连接键名扁平化（如 `database.host`），字符串原样，布尔值 `true`/`false`，整数/浮点数十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store；修改 `[settings]` 触发热重载后新实例读取新值。`[settings]` 与 JS `app.settings` 是同一份只读配置，不包含宿主环境变量、密钥文件或 DSN 等未写入 `[settings]` 的内容。
+- **标准 I/O 与其他 WASI**：无 args；stdin 为空；stdout/stderr 捕获到 `tracing`（单请求 ≤64 KiB，截断并标记）；WASI clocks/random 可用；不自动预打开任何目录；`wasi:cli/terminal-*` 不提供（stdout/stderr 为普通流）。
 - **资源限制**：线性内存 ≤ `max_memory_bytes`；`runtime_timeout` 通过 Wasmtime epoch 中断（后台 10ms tick）与可选 fuel 共同限制每次调用（含实例化/初始化）；响应体 ≤16 MiB；超时返回 504 通用错误并销毁实例，trap 返回 500 通用错误并销毁实例。
 - `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
 
@@ -339,7 +340,7 @@ mounts = [
 - **配置/站点模型**：新扁平 `site.toml` 合法/非法用例（entry 互斥、id=目录名、domains/certificates/db/wasm 字段、重复 host/id/default、未知字段、旧格式拒绝、`site.toml` 600 权限不检查但文档要求）。
 - **宿主**：Host 路由、默认站点、未知 Host 重扫、healthz、重定向、错误 JSON/纯文本、静态路径穿越/符号链接/304/clean URL、模板渲染与自动转义、热重载成功替换/失败保留旧 runtime/删除站点清理。
 - **JS/Boa**：加载期注册限制、同步/异步/模板返回、状态码/headers、`require` 相对路径与越界拒绝、缓存/循环、定时任务与超时中断、单站点互斥、多站点隔离、JS 语法错误保留旧 runtime、请求/响应大小限制。
-- **Wasm/Wasmtime**：使用 Rust `wasm32-wasip2` 测试组件（实现 `wasi:http/incoming-handler`，WIT 绑定）覆盖 200/404/header/body 流式与请求/响应上限、trap/超时/超大响应、`index.js`+`index.wasm` 互斥、核心模块/缺少导出拒绝；WASI 读写挂载隔离（site 只读、data 可写、逃逸拒绝）、`[wasm.env]` 不继承宿主环境；本地 TCP/UDP echo/HTTP 测试通过标准 `wasi:sockets` 与 `wasi:http/outgoing-handler` 验证回环/内网/任意目标不受限；内存/fuel/epoch 限制、实例 trap 后重建。
+- **Wasm/Wasmtime**：使用 Rust `wasm32-wasip2` 测试组件（实现 `wasi:http/incoming-handler`，WIT 绑定）覆盖 200/404/header/body 流式与请求/响应上限、trap/超时/超大响应、`index.js`+`index.wasm` 互斥、核心模块/缺少导出拒绝；WASI 读写挂载隔离（site 只读、data 可写、逃逸拒绝）、`[wasm.env]` 不继承宿主环境；`wasi:config/store` 的 `get`/`get-all` 返回扁平化 `[settings]` 值、只读拒绝写入、热重载后更新；本地 TCP/UDP echo/HTTP 测试通过标准 `wasi:sockets` 与 `wasi:http/outgoing-handler` 验证回环/内网/任意目标不受限；内存/fuel/epoch 限制、实例 trap 后重建。
 - **CLI/构建**：`tessera check` 校验成功/失败；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；Go 代码、模块、构建脚本依赖全部移除，仓库仅由 Cargo 构建。
 
 ## 11. 后续阶段路线图
