@@ -1,0 +1,334 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessera"))
+}
+
+fn write_site(sites_root: &Path, id: &str, index_js: &str) -> PathBuf {
+    let site = sites_root.join(id);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        format!(
+            "id = \"{id}\"\nbase_url = \"https://{id}.example.com\"\n[[domains]]\nhost = \"{id}.example.com\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(site.join("index.js"), index_js).unwrap();
+    site
+}
+
+fn assert_failed_cleanly(out: &Output) {
+    assert!(!out.status.success(), "expected failure");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("tessera:"), "stderr={err}");
+}
+
+#[test]
+fn version_and_check_errors() {
+    let out = bin().arg("--version").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tessera 2.0.0");
+
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("bad");
+    std::fs::create_dir(&site).unwrap();
+    std::fs::write(site.join("index.js"), "").unwrap();
+    std::fs::write(site.join("index.wasm"), b"\0asm").unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        "id=\"bad\"\nbase_url=\"http://bad.example.com\"\n[[domains]]\nhost=\"bad.example.com\"\n",
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("index.js") && err.contains("index.wasm"));
+
+    // 合法 JS 站点 check 通过
+    std::fs::remove_file(site.join("index.wasm")).unwrap();
+    std::fs::write(
+        site.join("index.js"),
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 非法 JS 语法 check 失败
+    std::fs::write(site.join("index.js"), "app.get(\"/\", function() {").unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn check_scans_sites_and_reports_ok_count() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    write_site(
+        &sites,
+        "alpha",
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    );
+    let beta = write_site(&sites, "beta", "module.exports = 1;");
+    std::fs::create_dir_all(beta.join("lib/nested")).unwrap();
+    std::fs::write(
+        beta.join("lib/nested/util.js"),
+        "module.exports = function () { return 42; };",
+    )
+    .unwrap();
+    // Non-JS files and a directory named like a JS file are ignored.
+    std::fs::write(beta.join("lib/readme.txt"), "{ not js").unwrap();
+    std::fs::create_dir_all(beta.join("lib/dir.js")).unwrap();
+
+    let out = bin()
+        .args(["check", "--sites-dir"])
+        .arg(&sites)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "check ok: 2 site(s)"
+    );
+}
+
+#[test]
+fn check_scan_collects_errors_from_all_sites() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    write_site(
+        &sites,
+        "good",
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    );
+    let bad_js = write_site(&sites, "badjs", "module.exports = 1;");
+    std::fs::create_dir_all(bad_js.join("lib")).unwrap();
+    std::fs::write(bad_js.join("lib/broken.js"), "function ( {").unwrap();
+
+    let bad_cfg = sites.join("badcfg");
+    std::fs::create_dir_all(&bad_cfg).unwrap();
+    std::fs::write(
+        bad_cfg.join("index.js"),
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    )
+    .unwrap();
+    std::fs::write(
+        bad_cfg.join("site.toml"),
+        "id = \"badcfg\"\n[[domains]]\nhost = \"badcfg.example.com\"\n",
+    )
+    .unwrap();
+
+    let out = bin()
+        .args(["check", "--sites-dir"])
+        .arg(&sites)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("badjs"), "stderr={err}");
+    assert!(err.contains("badcfg"), "stderr={err}");
+    assert!(err.contains("broken.js"), "stderr={err}");
+    assert!(!out.status.success());
+}
+
+#[test]
+fn check_site_reads_lib_files_and_rejects_bad_syntax() {
+    let root = tempfile::tempdir().unwrap();
+    let site = write_site(&root.path().join("sites"), "app", "module.exports = 1;");
+    std::fs::create_dir_all(site.join("lib/nested")).unwrap();
+    std::fs::write(
+        site.join("lib/nested/util.js"),
+        "module.exports = function () { return 1; };",
+    )
+    .unwrap();
+
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::write(site.join("lib/nested/util.js"), "const = ;").unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lib/nested/util.js"), "stderr={err}");
+}
+
+#[test]
+fn check_site_invalid_config_does_not_leak_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("leaky");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.js"),
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        "id = \"leaky\"\nbase_url = \"https://leaky.example.com\"\n[[domains]]\nhost = \"leaky.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
+    )
+    .unwrap();
+
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("S3CR3T"), "secret leaked: {err}");
+    assert!(!err.contains("postgres://user"), "DSN leaked: {err}");
+}
+
+#[test]
+fn check_site_rejects_invalid_wasm_and_accepts_valid_component() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+
+    let bad = sites.join("badwasm");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(
+        bad.join("site.toml"),
+        "id = \"badwasm\"\nbase_url = \"https://badwasm.example.com\"\n[[domains]]\nhost = \"badwasm.example.com\"\n",
+    )
+    .unwrap();
+    std::fs::write(bad.join("index.wasm"), b"\0asm").unwrap();
+    let out = bin().args(["check", "--site"]).arg(&bad).output().unwrap();
+    assert_failed_cleanly(&out);
+
+    let good = sites.join("wasmapp");
+    std::fs::create_dir_all(&good).unwrap();
+    std::fs::write(
+        good.join("site.toml"),
+        "id = \"wasmapp\"\nbase_url = \"https://wasmapp.example.com\"\n[[domains]]\nhost = \"wasmapp.example.com\"\n",
+    )
+    .unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tessera-wasm/tests/fixtures/wasi_http_guest.wasm");
+    std::fs::copy(&fixture, good.join("index.wasm")).unwrap();
+    let out = bin().args(["check", "--site"]).arg(&good).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn check_resolves_config_relative_sites_root_and_cli_sites_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let conf = root.path().join("conf");
+    let sites = conf.join("sites");
+    write_site(
+        &sites,
+        "alpha",
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    );
+    std::fs::write(conf.join("config.toml"), "[sites]\nroot = \"sites\"\n").unwrap();
+
+    let out = bin()
+        .current_dir(root.path())
+        .args(["check", "--config", "conf/config.toml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "check ok: 1 site(s)"
+    );
+
+    let out = bin()
+        .current_dir(root.path())
+        .args(["check", "--sites-dir", "conf/sites"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "check ok: 1 site(s)"
+    );
+}
+
+#[test]
+fn serve_bad_explicit_config_and_missing_config_fail_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let bad = root.path().join("bad.toml");
+    std::fs::write(
+        &bad,
+        "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = \"S3CR3T-CONFIG\n",
+    )
+    .unwrap();
+
+    for args in [
+        vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            bad.display().to_string(),
+        ],
+        vec!["--config".to_string(), bad.display().to_string()],
+    ] {
+        let out = bin().args(&args).output().unwrap();
+        assert_failed_cleanly(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("S3CR3T"), "secret leaked: {err}");
+    }
+
+    let missing = root.path().join("missing.toml");
+    let out = bin()
+        .args(["serve", "--config"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("missing.toml"), "stderr={err}");
+}
+
+#[test]
+fn serve_rejects_invalid_cli_overrides_without_leaking_userinfo() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = root.path().join("config.toml");
+    std::fs::write(&cfg, "[server]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+
+    let out = bin()
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .args(["--base-url", "https://user:S3CR3T@example.com"])
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("S3CR3T"), "secret leaked: {err}");
+    assert!(!err.contains("https://user"), "userinfo leaked: {err}");
+
+    let out = bin()
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .args(["--listen", "not-a-socket-addr"])
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+}

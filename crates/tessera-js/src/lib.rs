@@ -1,5 +1,6 @@
 //! Boa-based JavaScript site runtime.
 
+mod check;
 mod context;
 mod module;
 mod response;
@@ -11,6 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tessera_runtime::SiteRuntime;
+
+pub use check::check_js_syntax;
 
 /// Configuration for a JavaScript site runtime.
 #[derive(Debug, Clone)]

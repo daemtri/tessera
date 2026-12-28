@@ -1,0 +1,24 @@
+[package]
+name = "tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tessera-config = { path = "../tessera-config" }
+tessera-host = { path = "../tessera-host" }
+tessera-js = { path = "../tessera-js" }
+tessera-template = { path = "../tessera-template" }
+tessera-wasm = { path = "../tessera-wasm" }
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
