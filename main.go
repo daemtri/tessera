@@ -46,8 +46,7 @@ func main() {
 		sitesDir   = flag.String("sites-dir", envOr("XF_SITES_DIR", ""), "站点根目录（覆盖 config.toml 的 [sites].root）")
 		configPath = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
 
-		sslDomain        = flag.String("ssl-domain", envOr("XF_SSL_DOMAIN", ""), "旧版兼容：自动 SSL 主域名，例如 guizhouxinfu.com（无 config.toml 时生效）")
-		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "旧版兼容：Let's Encrypt 账户联系邮箱（可选）")
+		sslEmail         = flag.String("ssl-email", envOr("XF_SSL_EMAIL", ""), "Let's Encrypt 账户联系邮箱（可选，无 config.toml 时生效）")
 		albListenerID    = flag.String("alb-listener-id", envOr("XF_ALB_LISTENER_ID", ""), "旧版兼容：需要更新默认证书的 ALB HTTPS 监听 ID")
 		sslRegion        = flag.String("ssl-region", envOr("XF_SSL_REGION", "cn-hangzhou"), "旧版兼容：阿里云地域")
 		sslACMEDirectory = flag.String("ssl-acme-directory", envOr("XF_SSL_ACME_DIRECTORY", ""), "旧版兼容：ACME 目录地址（默认 Let's Encrypt 生产环境）")
@@ -90,10 +89,10 @@ func main() {
 	}
 
 	var sslMgr *sslManager
-	sslCfg, sslSource, sslErr := resolveSSLConfig(SSLStartupOptions{
+	sslCfg, sslErr := resolveSSLConfig(SSLStartupOptions{
 		ExplicitConfigPath: *configPath,
 		ExecutablePath:     exePath,
-		LegacyDomain:       *sslDomain,
+		SitesRoot:          *sitesDir,
 		Email:              *sslEmail,
 		ListenerID:         *albListenerID,
 		Region:             *sslRegion,
@@ -104,9 +103,6 @@ func main() {
 	if sslErr != nil {
 		logger.Error("加载 SSL 配置失败，跳过自动 SSL", "err", sslErr)
 	} else if len(sslCfg.Certificates) > 0 {
-		if sslSource == "config" && strings.TrimSpace(*sslDomain) != "" {
-			logger.Warn("已加载 config.toml，忽略 -ssl-domain 等旧 SSL 参数")
-		}
 		ak := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"))
 		sk := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
 		if ak == "" || sk == "" {

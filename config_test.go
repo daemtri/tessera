@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,151 +19,452 @@ func writeTempConfig(t *testing.T, content string) string {
 	return path
 }
 
-func TestLoadConfigFileWildcard(t *testing.T) {
-	path := writeTempConfig(t, `
-[acme]
-email = "admin@example.com"
-region = "cn-hangzhou"
-directory = ""
-
-[alb]
-listener_id = "lsn-test"
-
-[[certificates]]
-name = "wildcard"
-domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = true
-`)
-	cfg, err := loadConfigFile(path)
+func writeSiteMetaJSON(t *testing.T, root, dir string, meta SiteRuntimeMeta) {
+	t.Helper()
+	raw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		t.Fatalf("loadConfigFile: %v", err)
+		t.Fatalf("marshal site meta: %v", err)
 	}
-	if cfg.Email != "admin@example.com" || cfg.Region != "cn-hangzhou" || cfg.ACMEDirectory != "" || cfg.ALBListenerID != "lsn-test" {
-		t.Fatalf("global config = %#v", cfg)
+	writeRawSiteJSON(t, root, dir, string(raw))
+}
+
+func writeRawSiteJSON(t *testing.T, root, dir, raw string) {
+	t.Helper()
+	full := filepath.Join(root, dir)
+	if err := os.MkdirAll(full, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
 	}
-	wantTargets := []SSLCertTarget{{
-		Name:    "wildcard",
-		Domains: []string{"guizhouxinfu.com", "*.guizhouxinfu.com"},
-		DNSZone: "guizhouxinfu.com",
-		Default: true,
-	}}
-	if !reflect.DeepEqual(cfg.Certificates, wantTargets) {
-		t.Fatalf("certificates = %#v, want %#v", cfg.Certificates, wantTargets)
+	if err := os.WriteFile(filepath.Join(full, "site.json"), []byte(raw), 0o644); err != nil {
+		t.Fatalf("write site.json: %v", err)
 	}
 }
 
-func TestLoadConfigFileSharedAndSeparate(t *testing.T) {
-	t.Run("shared-and-default-region", func(t *testing.T) {
+func TestLoadAppConfig(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
 		path := writeTempConfig(t, `
+[sites]
+root = "custom"
+
+[acme]
+email = "admin@example.com"
+region = "cn-beijing"
+directory = "https://acme.example/dir"
+
 [alb]
 listener_id = "lsn-test"
-
-[[certificates]]
-name = "shared"
-domains = ["guizhouxinfu.com", "www.guizhouxinfu.com", "api.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = true
 `)
-		cfg, err := loadConfigFile(path)
+		cfg, err := loadAppConfig(path)
 		if err != nil {
-			t.Fatalf("loadConfigFile: %v", err)
+			t.Fatalf("loadAppConfig: %v", err)
 		}
-		if cfg.Region != "cn-hangzhou" {
-			t.Fatalf("region = %q, want cn-hangzhou", cfg.Region)
+		if cfg.Sites.Root != "custom" || cfg.SSL.Email != "admin@example.com" || cfg.SSL.Region != "cn-beijing" ||
+			cfg.SSL.ACMEDirectory != "https://acme.example/dir" || cfg.SSL.ALBListenerID != "lsn-test" {
+			t.Fatalf("config = %#v", cfg)
 		}
-		if len(cfg.Certificates) != 1 || len(cfg.Certificates[0].Domains) != 3 {
-			t.Fatalf("certificates = %#v", cfg.Certificates)
+		sslCfg, err := loadConfigFile(path)
+		if err != nil || sslCfg != cfg.SSL {
+			t.Fatalf("loadConfigFile = %#v, %v; want %#v", sslCfg, err, cfg.SSL)
 		}
 	})
-	t.Run("separate", func(t *testing.T) {
+
+	t.Run("defaults", func(t *testing.T) {
+		path := writeTempConfig(t, "[sites]\nroot = \"  \"\n")
+		cfg, err := loadAppConfig(path)
+		if err != nil {
+			t.Fatalf("loadAppConfig defaults: %v", err)
+		}
+		if cfg.Sites.Root != "sites" || cfg.SSL.Region != "cn-hangzhou" {
+			t.Fatalf("defaults = %#v", cfg)
+		}
+	})
+
+	t.Run("certificates-rejected", func(t *testing.T) {
 		path := writeTempConfig(t, `
-[alb]
-listener_id = "lsn-test"
+[acme]
+region = "cn-hangzhou"
 
 [[certificates]]
 name = "website"
-domains = ["guizhouxinfu.com", "www.guizhouxinfu.com"]
+domains = ["guizhouxinfu.com"]
 zone = "guizhouxinfu.com"
 default = true
-
-[[certificates]]
-name = "api"
-domains = ["api.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = false
 `)
-		cfg, err := loadConfigFile(path)
-		if err != nil {
-			t.Fatalf("loadConfigFile: %v", err)
+		_, err := loadAppConfig(path)
+		if err == nil {
+			t.Fatal("expected error for config.toml [[certificates]]")
 		}
-		if len(cfg.Certificates) != 2 {
-			t.Fatalf("certificates = %#v", cfg.Certificates)
-		}
-		if !cfg.Certificates[0].Default || cfg.Certificates[1].Default || cfg.Certificates[1].Name != "api" {
-			t.Fatalf("certificates = %#v", cfg.Certificates)
+		if !strings.Contains(err.Error(), "site.toml") || !strings.Contains(err.Error(), "site.domains") || !strings.Contains(err.Error(), "site.certificates") {
+			t.Fatalf("migration error = %v", err)
 		}
 	})
-	t.Run("no-listener-no-default-required", func(t *testing.T) {
-		path := writeTempConfig(t, `
-[[certificates]]
-name = "api"
-domains = ["api.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = false
-`)
-		cfg, err := loadConfigFile(path)
-		if err != nil {
-			t.Fatalf("loadConfigFile: %v", err)
+
+	t.Run("unknown-fields", func(t *testing.T) {
+		cases := []string{
+			"[acme]\nemial = \"admin@example.com\"\n",
+			"[alb]\nlistenerId = \"lsn-test\"\n",
+			"[sites]\nroot = \"sites\"\nunknown = true\n",
+			"top_level = true\n",
+			"not toml = [",
 		}
-		if cfg.ALBListenerID != "" || cfg.Certificates[0].Default {
-			t.Fatalf("config = %#v", cfg)
+		for _, content := range cases {
+			path := writeTempConfig(t, content)
+			if _, err := loadAppConfig(path); err == nil {
+				t.Fatalf("expected error for %q", content)
+			}
 		}
 	})
 }
 
-func TestLoadConfigFileInvalid(t *testing.T) {
+func TestLoadSiteCertTargets(t *testing.T) {
+	root := t.TempDir()
+	writeSiteMetaJSON(t, root, "site-a", SiteRuntimeMeta{
+		ID: "sitea",
+		Certificates: []SiteCertificateMeta{{
+			Name:       "website",
+			Zone:       "example.com",
+			Domains:    []string{"example.com", "www.example.com", "*.example.com"},
+			ALBDefault: true,
+		}},
+	})
+	writeSiteMetaJSON(t, root, "site-b", SiteRuntimeMeta{
+		ID: "siteb",
+		Certificates: []SiteCertificateMeta{{
+			Name:    "api",
+			Zone:    "example.com",
+			Domains: []string{"api.example.com"},
+		}},
+	})
+	writeSiteMetaJSON(t, root, "plain", SiteRuntimeMeta{ID: "plain"})
+
+	targets, err := loadSiteCertTargets(root, "lsn-test")
+	if err != nil {
+		t.Fatalf("loadSiteCertTargets: %v", err)
+	}
+	want := []SSLCertTarget{
+		{
+			SiteID:  "sitea",
+			Name:    "website",
+			Domains: []string{"example.com", "www.example.com", "*.example.com"},
+			DNSZone: "example.com",
+			Default: true,
+		},
+		{
+			SiteID:  "siteb",
+			Name:    "api",
+			Domains: []string{"api.example.com"},
+			DNSZone: "example.com",
+		},
+	}
+	if !reflect.DeepEqual(targets, want) {
+		t.Fatalf("targets = %#v, want %#v", targets, want)
+	}
+
+	// No listener allows no default (or exactly one default).
+	noDefaultRoot := t.TempDir()
+	writeSiteMetaJSON(t, noDefaultRoot, "api", SiteRuntimeMeta{
+		ID: "siteapi",
+		Certificates: []SiteCertificateMeta{{
+			Name:    "api",
+			Zone:    "example.com",
+			Domains: []string{"api.example.com"},
+		}},
+	})
+	targets, err = loadSiteCertTargets(noDefaultRoot, "")
+	if err != nil || len(targets) != 1 || targets[0].SiteID != "siteapi" || targets[0].Name != "api" {
+		t.Fatalf("targets no listener = %#v, %v", targets, err)
+	}
+
+	// Listener with no certificate targets stays disabled without error.
+	if targets, err := loadSiteCertTargets(t.TempDir(), "lsn-test"); err != nil || len(targets) != 0 {
+		t.Fatalf("no targets = %#v, %v; want empty, nil", targets, err)
+	}
+}
+
+func TestLoadSiteCertTargetsInvalid(t *testing.T) {
+	oneTarget := func(siteID, certName, zone string, domains []string, albDefault bool) SiteRuntimeMeta {
+		return SiteRuntimeMeta{
+			ID: siteID,
+			Certificates: []SiteCertificateMeta{{
+				Name:       certName,
+				Zone:       zone,
+				Domains:    domains,
+				ALBDefault: albDefault,
+			}},
+		}
+	}
 	manyDomains := make([]string, 0, 101)
 	for i := 0; i < 101; i++ {
-		manyDomains = append(manyDomains, `"d`+strconv.Itoa(i)+`.guizhouxinfu.com"`)
+		manyDomains = append(manyDomains, "d"+strconv.Itoa(i)+".example.com")
 	}
-	longDomain := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 60) + ".guizhouxinfu.com"
-
 	cases := []struct {
-		name    string
-		content string
+		name     string
+		listener string
+		setup    func(t *testing.T, root string)
 	}{
-		{"syntax", `not toml = [`},
-		{"missing-name", "[[certificates]]\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"missing-domains", "[[certificates]]\nname = \"x\"\nzone = \"guizhouxinfu.com\"\n"},
-		{"missing-zone", "[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\n"},
-		{"duplicate-name", "[[certificates]]\nname = \"dup\"\ndomains = [\"a.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n[[certificates]]\nname = \"dup\"\ndomains = [\"b.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"duplicate-domain", "[[certificates]]\nname = \"a\"\ndomains = [\"guizhouxinfu.com\", \"api.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n[[certificates]]\nname = \"b\"\ndomains = [\"api.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"empty-domains", "[[certificates]]\nname = \"x\"\ndomains = []\nzone = \"guizhouxinfu.com\"\n"},
-		{"too-many-domains", "[[certificates]]\nname = \"x\"\ndomains = [" + strings.Join(manyDomains, ", ") + "]\nzone = \"guizhouxinfu.com\"\n"},
-		{"invalid-name-space", "[[certificates]]\nname = \"bad name\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"invalid-name-dot", "[[certificates]]\nname = \"bad.name\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"invalid-name-long", "[[certificates]]\nname = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"wildcard-double", "[[certificates]]\nname = \"x\"\ndomains = [\"*.*.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"wildcard-middle", "[[certificates]]\nname = \"x\"\ndomains = [\"api.*.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"wildcard-alone", "[[certificates]]\nname = \"x\"\ndomains = [\"*\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"outside-zone", "[[certificates]]\nname = \"x\"\ndomains = [\"example.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"ip-domain", "[[certificates]]\nname = \"x\"\ndomains = [\"1.2.3.4\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"too-long-domain", "[[certificates]]\nname = \"x\"\ndomains = [\"" + longDomain + "\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"listener-no-default", "[alb]\nlistener_id = \"lsn-test\"\n[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = false\n"},
-		{"listener-two-defaults", "[alb]\nlistener_id = \"lsn-test\"\n[[certificates]]\nname = \"a\"\ndomains = [\"a.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n[[certificates]]\nname = \"b\"\ndomains = [\"b.guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n"},
-		{"unknown-acme-key", "[acme]\nemial = \"admin@example.com\"\n[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\n"},
-		{"unknown-alb-key", "[alb]\nlistenerId = \"lsn-test\"\n[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefault = true\n"},
-		{"unknown-cert-key", "[[certificates]]\nname = \"x\"\ndomains = [\"guizhouxinfu.com\"]\nzone = \"guizhouxinfu.com\"\ndefautl = true\n"},
+		{
+			name:     "listener-no-default",
+			listener: "lsn-test",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "website", "example.com", []string{"example.com"}, false))
+			},
+		},
+		{
+			name:     "two-defaults-with-listener",
+			listener: "lsn-test",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, true))
+				writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"b.example.com"}, true))
+			},
+		},
+		{
+			name: "two-defaults-without-listener",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"a.example.com"}, true))
+				writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"b.example.com"}, true))
+			},
+		},
+		{
+			name: "duplicate-domain-across-sites",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"example.com"}, false))
+				writeSiteMetaJSON(t, root, "b", oneTarget("siteb", "b", "example.com", []string{"example.com"}, false))
+			},
+		},
+		{
+			name: "duplicate-domain-within-cert",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"example.com", "example.com"}, false))
+			},
+		},
+		{
+			name: "duplicate-site-id",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("dup", "a", "example.com", []string{"a.example.com"}, false))
+				writeSiteMetaJSON(t, root, "b", oneTarget("dup", "b", "example.com", []string{"b.example.com"}, false))
+			},
+		},
+		{
+			name: "invalid-site-id",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("Bad ID", "a", "example.com", []string{"a.example.com"}, false))
+			},
+		},
+		{
+			name: "invalid-cert-name",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "Bad", "example.com", []string{"a.example.com"}, false))
+			},
+		},
+		{
+			name: "duplicate-cert-name-within-site",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", SiteRuntimeMeta{
+					ID: "sitea",
+					Certificates: []SiteCertificateMeta{
+						{Name: "api", Zone: "example.com", Domains: []string{"api.example.com"}},
+						{Name: "api", Zone: "example.com", Domains: []string{"admin.example.com"}},
+					},
+				})
+			},
+		},
+		{
+			name: "empty-domains",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", nil, false))
+			},
+		},
+		{
+			name: "too-many-domains",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", manyDomains, false))
+			},
+		},
+		{
+			name: "outside-zone",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"other.com"}, false))
+			},
+		},
+		{
+			name: "wildcard-zone",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "*.example.com", []string{"a.example.com"}, false))
+			},
+		},
+		{
+			name: "invalid-domain",
+			setup: func(t *testing.T, root string) {
+				writeSiteMetaJSON(t, root, "a", oneTarget("sitea", "a", "example.com", []string{"https://example.com"}, false))
+			},
+		},
+		{
+			name: "malformed-site-json",
+			setup: func(t *testing.T, root string) {
+				writeRawSiteJSON(t, root, "a", "{bad")
+			},
+		},
+		{
+			name: "missing-site-json",
+			setup: func(t *testing.T, root string) {
+				if err := os.MkdirAll(filepath.Join(root, "empty"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			path := writeTempConfig(t, tc.content)
-			if _, err := loadConfigFile(path); err == nil {
+			root := t.TempDir()
+			tc.setup(t, root)
+			if _, err := loadSiteCertTargets(root, tc.listener); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
 	}
+}
+
+func TestResolveSSLConfig(t *testing.T) {
+	t.Run("explicit-config-and-site-target", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, `
+[sites]
+root = "sites"
+
+[acme]
+email = "admin@example.com"
+region = "cn-beijing"
+
+[alb]
+listener_id = "lsn-test"
+`)
+		root := t.TempDir()
+		writeSiteMetaJSON(t, root, "sitea", SiteRuntimeMeta{
+			ID: "sitea",
+			Certificates: []SiteCertificateMeta{{
+				Name:       "website",
+				Zone:       "example.com",
+				Domains:    []string{"example.com", "*.example.com"},
+				ALBDefault: true,
+			}},
+		})
+		cfg, err := resolveSSLConfig(SSLStartupOptions{
+			ExplicitConfigPath: cfgPath,
+			SitesRoot:          root,
+			DataDir:            "/data",
+			Version:            "1.8.0",
+		})
+		if err != nil {
+			t.Fatalf("resolveSSLConfig: %v", err)
+		}
+		if cfg.Email != "admin@example.com" || cfg.Region != "cn-beijing" || cfg.ALBListenerID != "lsn-test" ||
+			cfg.DataDir != "/data" || cfg.Version != "1.8.0" || len(cfg.Certificates) != 1 {
+			t.Fatalf("cfg = %#v", cfg)
+		}
+		if cfg.Certificates[0].SiteID != "sitea" || cfg.Certificates[0].Name != "website" || !cfg.Certificates[0].Default {
+			t.Fatalf("target = %#v", cfg.Certificates[0])
+		}
+	})
+
+	t.Run("auto-discovered-config-relative-sites-root", func(t *testing.T) {
+		exeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[sites]\nroot = \"custom\"\n[alb]\nlistener_id = \"lsn-test\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		siteRoot := filepath.Join(exeDir, "custom")
+		writeSiteMetaJSON(t, siteRoot, "sitea", SiteRuntimeMeta{
+			ID: "sitea",
+			Certificates: []SiteCertificateMeta{{
+				Name:       "website",
+				Zone:       "example.com",
+				Domains:    []string{"example.com"},
+				ALBDefault: true,
+			}},
+		})
+		cfg, err := resolveSSLConfig(SSLStartupOptions{
+			ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
+			DataDir:        "/data",
+			Version:        "1.8.0",
+		})
+		if err != nil || len(cfg.Certificates) != 1 || cfg.ALBListenerID != "lsn-test" {
+			t.Fatalf("cfg = %#v, err = %v", cfg, err)
+		}
+	})
+
+	t.Run("app-level-flags-without-config", func(t *testing.T) {
+		root := t.TempDir()
+		writeSiteMetaJSON(t, root, "sitea", SiteRuntimeMeta{
+			ID: "sitea",
+			Certificates: []SiteCertificateMeta{{
+				Name:       "website",
+				Zone:       "example.com",
+				Domains:    []string{"example.com"},
+				ALBDefault: true,
+			}},
+		})
+		cfg, err := resolveSSLConfig(SSLStartupOptions{
+			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+			SitesRoot:      root,
+			Email:          "ops@example.com",
+			ListenerID:     "lsn-flags",
+			ACMEDirectory:  "https://acme.example/dir",
+			DataDir:        "/data",
+			Version:        "1.8.0",
+		})
+		if err != nil {
+			t.Fatalf("resolveSSLConfig flags: %v", err)
+		}
+		if cfg.Email != "ops@example.com" || cfg.Region != "cn-hangzhou" || cfg.ALBListenerID != "lsn-flags" ||
+			cfg.ACMEDirectory != "https://acme.example/dir" || len(cfg.Certificates) != 1 {
+			t.Fatalf("cfg = %#v", cfg)
+		}
+	})
+
+	t.Run("invalid-site-metadata-errors", func(t *testing.T) {
+		root := t.TempDir()
+		writeRawSiteJSON(t, root, "bad", "{bad")
+		_, err := resolveSSLConfig(SSLStartupOptions{
+			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+			SitesRoot:      root,
+			DataDir:        "/data",
+			Version:        "1.8.0",
+		})
+		if err == nil {
+			t.Fatal("expected error for invalid site metadata")
+		}
+	})
+
+	t.Run("no-certificates-disabled", func(t *testing.T) {
+		root := t.TempDir()
+		writeSiteMetaJSON(t, root, "plain", SiteRuntimeMeta{ID: "plain"})
+		cfg, err := resolveSSLConfig(SSLStartupOptions{
+			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+			SitesRoot:      root,
+			ListenerID:     "lsn-test",
+			DataDir:        "/data",
+			Version:        "1.8.0",
+		})
+		if err != nil || !reflect.DeepEqual(cfg, SSLConfig{}) {
+			t.Fatalf("cfg = %#v, err = %v; want zero, nil", cfg, err)
+		}
+	})
+
+	t.Run("missing-explicit-config-errors", func(t *testing.T) {
+		if _, err := resolveSSLConfig(SSLStartupOptions{
+			ExplicitConfigPath: filepath.Join(t.TempDir(), "missing.toml"),
+			SitesRoot:          t.TempDir(),
+		}); err == nil {
+			t.Fatal("expected error for missing explicit config path")
+		}
+	})
+
+	t.Run("invalid-config-errors", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, "[acme]\nunknown_field = true\n")
+		if _, err := resolveSSLConfig(SSLStartupOptions{
+			ExplicitConfigPath: cfgPath,
+			SitesRoot:          t.TempDir(),
+		}); err == nil {
+			t.Fatal("expected error for invalid config file")
+		}
+	})
 }
 
 func TestNormalizeCertDomain(t *testing.T) {
@@ -183,201 +485,6 @@ func TestNormalizeCertDomain(t *testing.T) {
 		if got, err := normalizeCertDomain(raw); err == nil {
 			t.Fatalf("normalizeCertDomain(%q) = %q, want error", raw, got)
 		}
-	}
-}
-
-func TestLegacyConfig(t *testing.T) {
-	cfg, err := legacyConfig("guizhouxinfu.com", "", "lsn-test", "", "")
-	if err != nil {
-		t.Fatalf("legacyConfig: %v", err)
-	}
-	if cfg.Region != "cn-hangzhou" || cfg.ALBListenerID != "lsn-test" || len(cfg.Certificates) != 1 {
-		t.Fatalf("legacy config = %#v", cfg)
-	}
-	want := SSLCertTarget{
-		Name:    "default",
-		Domains: []string{"guizhouxinfu.com", "www.guizhouxinfu.com"},
-		DNSZone: "guizhouxinfu.com",
-		Default: true,
-	}
-	if !reflect.DeepEqual(cfg.Certificates[0], want) {
-		t.Fatalf("legacy target = %#v, want %#v", cfg.Certificates[0], want)
-	}
-	if _, err := legacyConfig("https://guizhouxinfu.com", "", "", "", ""); err == nil {
-		t.Fatal("expected error for invalid legacy domain")
-	}
-}
-
-const wildcardConfigTOML = `
-[alb]
-listener_id = "lsn-test"
-
-[[certificates]]
-name = "wildcard"
-domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = true
-`
-
-func TestResolveSSLConfigConfigWinsOverLegacy(t *testing.T) {
-	exeDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte(wildcardConfigTOML), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
-		ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
-		LegacyDomain:   "guizhouxinfu.com",
-		DataDir:        "/data",
-		Version:        "1.2.3",
-	})
-	if err != nil {
-		t.Fatalf("resolveSSLConfig: %v", err)
-	}
-	if source != "config" {
-		t.Fatalf("source = %q, want config", source)
-	}
-	if len(cfg.Certificates) != 1 || cfg.Certificates[0].Name != "wildcard" || !reflect.DeepEqual(cfg.Certificates[0].Domains, []string{"guizhouxinfu.com", "*.guizhouxinfu.com"}) {
-		t.Fatalf("certificates = %#v", cfg.Certificates)
-	}
-	if cfg.ALBListenerID != "lsn-test" || cfg.DataDir != "/data" || cfg.Version != "1.2.3" {
-		t.Fatalf("cfg = %#v", cfg)
-	}
-}
-
-func TestResolveSSLConfigExplicitPath(t *testing.T) {
-	path := writeTempConfig(t, wildcardConfigTOML)
-	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
-		ExplicitConfigPath: path,
-		DataDir:            "/data",
-		Version:            "1.2.3",
-	})
-	if err != nil {
-		t.Fatalf("resolveSSLConfig: %v", err)
-	}
-	if source != "config" || len(cfg.Certificates) != 1 || cfg.Certificates[0].Name != "wildcard" {
-		t.Fatalf("source=%q cfg=%#v", source, cfg)
-	}
-	if _, _, err := resolveSSLConfig(SSLStartupOptions{ExplicitConfigPath: filepath.Join(t.TempDir(), "missing.toml")}); err == nil {
-		t.Fatal("expected error for missing explicit config path")
-	}
-}
-
-func TestResolveSSLConfigLegacyFallback(t *testing.T) {
-	exeDir := t.TempDir()
-	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
-		ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
-		LegacyDomain:   "guizhouxinfu.com",
-		Email:          "admin@example.com",
-		ListenerID:     "lsn-legacy",
-		Region:         "",
-		ACMEDirectory:  "",
-		DataDir:        "/data",
-		Version:        "1.2.3",
-	})
-	if err != nil {
-		t.Fatalf("resolveSSLConfig: %v", err)
-	}
-	if source != "legacy" {
-		t.Fatalf("source = %q, want legacy", source)
-	}
-	if cfg.Email != "admin@example.com" || cfg.Region != "cn-hangzhou" || cfg.ALBListenerID != "lsn-legacy" || cfg.DataDir != "/data" || cfg.Version != "1.2.3" {
-		t.Fatalf("cfg = %#v", cfg)
-	}
-	if len(cfg.Certificates) != 1 || !cfg.Certificates[0].Default || !reflect.DeepEqual(cfg.Certificates[0].Domains, []string{"guizhouxinfu.com", "www.guizhouxinfu.com"}) {
-		t.Fatalf("certificates = %#v", cfg.Certificates)
-	}
-}
-
-func TestResolveSSLConfigDisabled(t *testing.T) {
-	cfg, source, err := resolveSSLConfig(SSLStartupOptions{
-		ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
-	})
-	if err != nil || source != "" || !reflect.DeepEqual(cfg, SSLConfig{}) {
-		t.Fatalf("cfg=%#v source=%q err=%v; want zero, empty, nil", cfg, source, err)
-	}
-}
-
-func TestResolveSSLConfigInvalidFileError(t *testing.T) {
-	exeDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[acme]\nunknown_field = true\n"), 0o600); err != nil {
-		t.Fatalf("write invalid config: %v", err)
-	}
-	_, _, err := resolveSSLConfig(SSLStartupOptions{ExecutablePath: filepath.Join(exeDir, "xinfu-site")})
-	if err == nil {
-		t.Fatal("expected error for invalid config file")
-	}
-}
-
-func TestLoadAppConfigSitesRoot(t *testing.T) {
-	path := writeTempConfig(t, `
-[sites]
-root = "custom"
-
-[[certificates]]
-name = "wildcard"
-domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = true
-`)
-	cfg, err := loadAppConfig(path)
-	if err != nil {
-		t.Fatalf("loadAppConfig: %v", err)
-	}
-	if cfg.Sites.Root != "custom" {
-		t.Fatalf("Sites.Root = %q, want custom", cfg.Sites.Root)
-	}
-	if len(cfg.SSL.Certificates) != 1 {
-		t.Fatalf("certificates = %#v", cfg.SSL.Certificates)
-	}
-
-	noSites := writeTempConfig(t, wildcardConfigTOML)
-	cfg, err = loadAppConfig(noSites)
-	if err != nil {
-		t.Fatalf("loadAppConfig(no sites): %v", err)
-	}
-	if cfg.Sites.Root != "sites" {
-		t.Fatalf("default Sites.Root = %q, want sites", cfg.Sites.Root)
-	}
-
-	trimmed := writeTempConfig(t, "[sites]\nroot = \"  \"\n")
-	cfg, err = loadAppConfig(trimmed)
-	if err != nil {
-		t.Fatalf("loadAppConfig(blank root): %v", err)
-	}
-	if cfg.Sites.Root != "sites" {
-		t.Fatalf("blank Sites.Root = %q, want sites", cfg.Sites.Root)
-	}
-}
-
-func TestLoadAppConfigNoCertificates(t *testing.T) {
-	path := writeTempConfig(t, `
-[sites]
-root = "sites"
-`)
-	cfg, err := loadAppConfig(path)
-	if err != nil {
-		t.Fatalf("loadAppConfig no certificates: %v", err)
-	}
-	if len(cfg.SSL.Certificates) != 0 || cfg.Sites.Root != "sites" {
-		t.Fatalf("cfg = %#v", cfg)
-	}
-	if sslCfg, err := loadConfigFile(path); err != nil || len(sslCfg.Certificates) != 0 {
-		t.Fatalf("loadConfigFile no certificates = %#v, %v", sslCfg, err)
-	}
-
-	withListener := writeTempConfig(t, `
-[alb]
-listener_id = "lsn-test"
-`)
-	cfg, err = loadAppConfig(withListener)
-	if err != nil {
-		t.Fatalf("loadAppConfig listener without certificates: %v", err)
-	}
-	if len(cfg.SSL.Certificates) != 0 {
-		t.Fatalf("certificates = %#v, want empty", cfg.SSL.Certificates)
-	}
-	if configWithListener, source, err := resolveSSLConfig(SSLStartupOptions{ExplicitConfigPath: withListener}); err != nil || source != "config" || len(configWithListener.Certificates) != 0 {
-		t.Fatalf("resolveSSLConfig listener without certs = %#v source=%q err=%v", configWithListener, source, err)
 	}
 }
 

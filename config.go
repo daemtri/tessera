@@ -1,12 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -19,6 +19,7 @@ const (
 )
 
 type SSLCertTarget struct {
+	SiteID  string
 	Name    string
 	Domains []string
 	DNSZone string
@@ -30,7 +31,6 @@ type AppSSLConfig struct {
 	Region        string
 	ACMEDirectory string
 	ALBListenerID string
-	Certificates  []SSLCertTarget
 }
 
 type SitesConfig struct {
@@ -52,7 +52,7 @@ type SSLConfig struct {
 	Certificates  []SSLCertTarget
 }
 
-func (c AppSSLConfig) toSSLConfig(dataDir, version string) SSLConfig {
+func (c AppSSLConfig) toSSLConfig(dataDir, version string, targets []SSLCertTarget) SSLConfig {
 	return SSLConfig{
 		Email:         c.Email,
 		Region:        c.Region,
@@ -60,15 +60,14 @@ func (c AppSSLConfig) toSSLConfig(dataDir, version string) SSLConfig {
 		ALBListenerID: c.ALBListenerID,
 		DataDir:       dataDir,
 		Version:       version,
-		Certificates:  append([]SSLCertTarget(nil), c.Certificates...),
+		Certificates:  append([]SSLCertTarget(nil), targets...),
 	}
 }
 
 type fileConfig struct {
-	ACME         acmeFileConfig   `toml:"acme"`
-	ALB          albFileConfig    `toml:"alb"`
-	Sites        sitesFileConfig  `toml:"sites"`
-	Certificates []certFileConfig `toml:"certificates"`
+	ACME  acmeFileConfig  `toml:"acme"`
+	ALB   albFileConfig   `toml:"alb"`
+	Sites sitesFileConfig `toml:"sites"`
 }
 
 type sitesFileConfig struct {
@@ -84,15 +83,6 @@ type acmeFileConfig struct {
 type albFileConfig struct {
 	ListenerID string `toml:"listener_id"`
 }
-
-type certFileConfig struct {
-	Name    string   `toml:"name"`
-	Domains []string `toml:"domains"`
-	Zone    string   `toml:"zone"`
-	Default bool     `toml:"default"`
-}
-
-var certNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 func loadConfigFile(path string) (AppSSLConfig, error) {
 	cfg, err := loadAppConfig(path)
@@ -111,37 +101,17 @@ func loadAppConfig(path string) (AppConfig, error) {
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
 		for _, key := range undecoded {
-			keys = append(keys, key.String())
+			ks := key.String()
+			if ks == "certificates" || strings.HasPrefix(ks, "certificates.") {
+				return AppConfig{}, fmt.Errorf("配置 %s 的 [[certificates]] 已移除；请将域名与证书配置迁移到站点 site.toml 的 [[site.domains]] 与 [site.certificates.<name>]", path)
+			}
+			keys = append(keys, ks)
 		}
 		return AppConfig{}, fmt.Errorf("配置 %s 包含未知字段: %s", path, strings.Join(keys, ", "))
 	}
 	region := strings.TrimSpace(fc.ACME.Region)
 	if region == "" {
 		region = defaultSSLRegion
-	}
-	listenerID := strings.TrimSpace(fc.ALB.ListenerID)
-	targets := make([]SSLCertTarget, 0, len(fc.Certificates))
-	for idx, c := range fc.Certificates {
-		name := strings.TrimSpace(c.Name)
-		if !certNameRe.MatchString(name) {
-			return AppConfig{}, fmt.Errorf("配置 %s 第 %d 个证书的 name %q 无效（仅允许字母、数字、下划线、短横线，1-32 位）", path, idx+1, c.Name)
-		}
-		zone, err := normalizeZone(c.Zone)
-		if err != nil {
-			return AppConfig{}, fmt.Errorf("配置 %s 证书 %s 的 zone %q 无效: %w", path, name, c.Zone, err)
-		}
-		domains := make([]string, 0, len(c.Domains))
-		for _, raw := range c.Domains {
-			d, err := normalizeCertDomain(raw)
-			if err != nil {
-				return AppConfig{}, fmt.Errorf("配置 %s 证书 %s 的域名 %q 无效: %w", path, name, raw, err)
-			}
-			domains = append(domains, d)
-		}
-		targets = append(targets, SSLCertTarget{Name: name, Domains: domains, DNSZone: zone, Default: c.Default})
-	}
-	if err := validateCertTargets(targets, listenerID); err != nil {
-		return AppConfig{}, fmt.Errorf("配置 %s 校验失败: %w", path, err)
 	}
 	sitesRoot := strings.TrimSpace(fc.Sites.Root)
 	if sitesRoot == "" {
@@ -152,38 +122,9 @@ func loadAppConfig(path string) (AppConfig, error) {
 			Email:         strings.TrimSpace(fc.ACME.Email),
 			Region:        region,
 			ACMEDirectory: strings.TrimSpace(fc.ACME.Directory),
-			ALBListenerID: listenerID,
-			Certificates:  targets,
+			ALBListenerID: strings.TrimSpace(fc.ALB.ListenerID),
 		},
 		Sites: SitesConfig{Root: sitesRoot},
-	}, nil
-}
-
-func legacyConfig(domain, email, listenerID, region, acmeDirectory string) (AppSSLConfig, error) {
-	d, err := normalizeDomain(domain)
-	if err != nil {
-		return AppSSLConfig{}, err
-	}
-	region = strings.TrimSpace(region)
-	if region == "" {
-		region = defaultSSLRegion
-	}
-	listenerID = strings.TrimSpace(listenerID)
-	targets := []SSLCertTarget{{
-		Name:    "default",
-		Domains: sslDomains(d),
-		DNSZone: d,
-		Default: true,
-	}}
-	if err := validateCertTargets(targets, listenerID); err != nil {
-		return AppSSLConfig{}, err
-	}
-	return AppSSLConfig{
-		Email:         strings.TrimSpace(email),
-		Region:        region,
-		ACMEDirectory: strings.TrimSpace(acmeDirectory),
-		ALBListenerID: listenerID,
-		Certificates:  targets,
 	}, nil
 }
 
@@ -244,50 +185,150 @@ func validateCertTargets(targets []SSLCertTarget, listenerID string) error {
 	if len(targets) == 0 {
 		return nil
 	}
-	names := make(map[string]bool, len(targets))
+	ids := make(map[string]bool, len(targets))
 	seenDomains := make(map[string]string)
 	defaults := 0
 	for _, target := range targets {
-		if !certNameRe.MatchString(target.Name) {
-			return fmt.Errorf("证书名称 %q 无效（仅允许字母、数字、下划线、短横线，1-32 位）", target.Name)
+		if !siteIDRe.MatchString(target.SiteID) {
+			return fmt.Errorf("证书目标的站点 id %q 无效", target.SiteID)
 		}
-		if names[target.Name] {
-			return fmt.Errorf("证书名称 %q 重复", target.Name)
+		if !siteCertNameRe.MatchString(target.Name) {
+			return fmt.Errorf("证书名称 %q 无效（需匹配 %s）", target.Name, siteCertNameRe.String())
 		}
-		names[target.Name] = true
+		id := target.SiteID + "/" + target.Name
+		if ids[id] {
+			return fmt.Errorf("证书标识 %q 重复", id)
+		}
+		ids[id] = true
+		zone, err := normalizeZone(target.DNSZone)
+		if err != nil || zone != target.DNSZone {
+			return fmt.Errorf("证书 %s 的 zone %q 无效", id, target.DNSZone)
+		}
 		if len(target.Domains) == 0 {
-			return fmt.Errorf("证书 %s 的 domains 不能为空", target.Name)
+			return fmt.Errorf("证书 %s 的 domains 不能为空", id)
 		}
 		if len(target.Domains) > maxCertDomains {
-			return fmt.Errorf("证书 %s 的域名数量 %d 超过上限 %d", target.Name, len(target.Domains), maxCertDomains)
-		}
-		if target.DNSZone == "" {
-			return fmt.Errorf("证书 %s 缺少 zone", target.Name)
+			return fmt.Errorf("证书 %s 的域名数 %d 超过上限 %d", id, len(target.Domains), maxCertDomains)
 		}
 		for _, domain := range target.Domains {
-			base := strings.TrimPrefix(domain, "*.")
-			if base != target.DNSZone && !strings.HasSuffix(base, "."+target.DNSZone) {
-				return fmt.Errorf("证书 %s 的域名 %q 不在 zone %q 内", target.Name, domain, target.DNSZone)
+			norm, err := normalizeCertDomain(domain)
+			if err != nil || norm != domain {
+				return fmt.Errorf("证书 %s 的域名 %q 无效", id, domain)
+			}
+			if !certDomainInZone(domain, zone) {
+				return fmt.Errorf("证书 %s 的域名 %q 不在 zone %q 内", id, domain, zone)
 			}
 			if prev, exists := seenDomains[domain]; exists {
-				return fmt.Errorf("域名 %q 同时在证书 %s 与 %s 中配置", domain, prev, target.Name)
+				return fmt.Errorf("域名 %q 同时在证书 %s 与 %s 中配置", domain, prev, id)
 			}
-			seenDomains[domain] = target.Name
+			seenDomains[domain] = id
 		}
 		if target.Default {
 			defaults++
 		}
 	}
+	if defaults > 1 {
+		return fmt.Errorf("全局最多只能有一个 alb_default = true 的证书（当前 %d 个）", defaults)
+	}
 	if strings.TrimSpace(listenerID) != "" && defaults != 1 {
-		return fmt.Errorf("配置了 ALB 监听时必须有且仅有一个 default = true 的证书（当前 %d 个）", defaults)
+		return fmt.Errorf("配置了 ALB 监听时必须有且仅有一个 alb_default = true 的证书（当前 %d 个）", defaults)
 	}
 	return nil
+}
+
+func loadSiteCertTargets(sitesRoot, listenerID string) ([]SSLCertTarget, error) {
+	sitesRoot = strings.TrimSpace(sitesRoot)
+	if sitesRoot == "" {
+		return nil, errors.New("站点根目录不能为空")
+	}
+	entries, err := os.ReadDir(sitesRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("扫描站点目录 %s 失败: %w", sitesRoot, err)
+	}
+	seenSiteIDs := map[string]string{}
+	var targets []SSLCertTarget
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(sitesRoot, entry.Name(), "site.json"))
+		if err != nil {
+			return nil, fmt.Errorf("读取站点元数据 %s/site.json 失败: %w", entry.Name(), err)
+		}
+		var meta SiteRuntimeMeta
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			return nil, fmt.Errorf("解析站点元数据 %s/site.json 失败: %w", entry.Name(), err)
+		}
+		meta.ID = strings.TrimSpace(meta.ID)
+		if meta.ID == "" {
+			meta.ID = entry.Name()
+		}
+		if !siteIDRe.MatchString(meta.ID) {
+			return nil, fmt.Errorf("站点 %s 的 id %q 无效", entry.Name(), meta.ID)
+		}
+		if prev, exists := seenSiteIDs[meta.ID]; exists {
+			return nil, fmt.Errorf("站点 id %q 在目录 %s 与 %s 中重复", meta.ID, prev, entry.Name())
+		}
+		seenSiteIDs[meta.ID] = entry.Name()
+		seenCertNames := map[string]bool{}
+		for _, cert := range meta.Certificates {
+			name := strings.TrimSpace(cert.Name)
+			if !siteCertNameRe.MatchString(name) {
+				return nil, fmt.Errorf("站点 %s 的证书名称 %q 无效", meta.ID, cert.Name)
+			}
+			if seenCertNames[name] {
+				return nil, fmt.Errorf("站点 %s 的证书名称 %q 重复", meta.ID, name)
+			}
+			seenCertNames[name] = true
+			zoneRaw := strings.TrimSpace(cert.Zone)
+			zone, err := normalizeZone(zoneRaw)
+			if err != nil || zone != zoneRaw {
+				return nil, fmt.Errorf("站点 %s 的证书 %s zone %q 无效", meta.ID, name, cert.Zone)
+			}
+			if len(cert.Domains) == 0 {
+				return nil, fmt.Errorf("站点 %s 的证书 %s domains 不能为空", meta.ID, name)
+			}
+			if len(cert.Domains) > maxCertDomains {
+				return nil, fmt.Errorf("站点 %s 的证书 %s 域名数超过上限 %d", meta.ID, name, maxCertDomains)
+			}
+			seenDomains := map[string]bool{}
+			domains := make([]string, 0, len(cert.Domains))
+			for _, rawDomain := range cert.Domains {
+				domain, err := normalizeCertDomain(rawDomain)
+				if err != nil {
+					return nil, fmt.Errorf("站点 %s 的证书 %s 域名 %q 无效: %w", meta.ID, name, rawDomain, err)
+				}
+				if seenDomains[domain] {
+					return nil, fmt.Errorf("站点 %s 的证书 %s 域名 %q 重复", meta.ID, name, domain)
+				}
+				seenDomains[domain] = true
+				if !certDomainInZone(domain, zone) {
+					return nil, fmt.Errorf("站点 %s 的证书 %s 域名 %q 不在 zone %q 内", meta.ID, name, domain, zone)
+				}
+				domains = append(domains, domain)
+			}
+			targets = append(targets, SSLCertTarget{
+				SiteID:  meta.ID,
+				Name:    name,
+				Domains: domains,
+				DNSZone: zone,
+				Default: cert.ALBDefault,
+			})
+		}
+	}
+	if err := validateCertTargets(targets, listenerID); err != nil {
+		return nil, fmt.Errorf("校验站点证书配置失败: %w", err)
+	}
+	return targets, nil
 }
 
 type SSLStartupOptions struct {
 	ExplicitConfigPath string
 	ExecutablePath     string
-	LegacyDomain       string
+	SitesRoot          string
 	Email              string
 	ListenerID         string
 	Region             string
@@ -325,30 +366,48 @@ func findConfigFile(explicitPath, executablePath string) (path string, explicit,
 	return "", false, false, nil
 }
 
-func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, string, error) {
+func resolveSSLConfig(opts SSLStartupOptions) (SSLConfig, error) {
 	dataDir := strings.TrimSpace(opts.DataDir)
 	if dataDir == "" {
 		dataDir = "data"
 	}
 	cfgPath, _, found, err := findConfigFile(opts.ExplicitConfigPath, opts.ExecutablePath)
 	if err != nil {
-		return SSLConfig{}, "", err
+		return SSLConfig{}, err
 	}
+	var appCfg AppSSLConfig
 	if found {
-		cfg, err := loadConfigFile(cfgPath)
+		appCfg, err = loadConfigFile(cfgPath)
 		if err != nil {
-			return SSLConfig{}, "", err
+			return SSLConfig{}, err
 		}
-		return cfg.toSSLConfig(dataDir, opts.Version), "config", nil
+	} else {
+		region := strings.TrimSpace(opts.Region)
+		if region == "" {
+			region = defaultSSLRegion
+		}
+		appCfg = AppSSLConfig{
+			Email:         strings.TrimSpace(opts.Email),
+			Region:        region,
+			ACMEDirectory: strings.TrimSpace(opts.ACMEDirectory),
+			ALBListenerID: strings.TrimSpace(opts.ListenerID),
+		}
 	}
-	if strings.TrimSpace(opts.LegacyDomain) != "" {
-		cfg, err := legacyConfig(opts.LegacyDomain, opts.Email, opts.ListenerID, opts.Region, opts.ACMEDirectory)
+	sitesRoot := strings.TrimSpace(opts.SitesRoot)
+	if sitesRoot == "" {
+		sitesRoot, err = resolveSitesRoot(opts.ExplicitConfigPath, opts.ExecutablePath, "")
 		if err != nil {
-			return SSLConfig{}, "", err
+			return SSLConfig{}, err
 		}
-		return cfg.toSSLConfig(dataDir, opts.Version), "legacy", nil
 	}
-	return SSLConfig{}, "", nil
+	targets, err := loadSiteCertTargets(sitesRoot, appCfg.ALBListenerID)
+	if err != nil {
+		return SSLConfig{}, err
+	}
+	if len(targets) == 0 {
+		return SSLConfig{}, nil
+	}
+	return appCfg.toSSLConfig(dataDir, opts.Version, targets), nil
 }
 
 func resolveSitesRoot(explicitConfigPath, executablePath, sitesDirOverride string) (string, error) {
