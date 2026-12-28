@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func contactTestRoot(t *testing.T) string {
@@ -418,6 +420,47 @@ app.get("/api/count", async function () {
 	}
 	if got := decodeServerJSON(t, doRequest(h, http.MethodGet, "xinfu.local", "/api/count", nil)); got["n"] != float64(1) {
 		t.Fatalf("count after cleanup = %#v", got)
+	}
+}
+
+func TestContactSchemaTimeoutRecovers(t *testing.T) {
+	root := contactTestRoot(t)
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	locker := openContactTestDB(t, dsn)
+	ctx := context.Background()
+	lockConn, err := locker.Conn(ctx)
+	if err != nil {
+		t.Fatalf("lock connection: %v", err)
+	}
+	if _, err := lockConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("acquire sqlite write lock: %v", err)
+	}
+	h := newTestServer(t, root, func(c *ServerConfig) {
+		c.runtimeTimeout = 120 * time.Millisecond
+	}).Handler()
+	validPayload := `{"name":"恢复测试","phone":"13800138000","interest":"其他合作","message":"这是一条在数据库锁释放后应当恢复写入的记录。","consent":true,"website":""}`
+	rec := postContact(t, h, validPayload, "application/json")
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("first submit under sqlite lock => %d %q", rec.Code, rec.Body.String())
+	}
+	if _, err := lockConn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("release sqlite lock: %v", err)
+	}
+	_ = lockConn.Close()
+
+	// Schema readiness promise from the timed-out request never settles; after the
+	// stale window, a new request must recreate it and succeed.
+	time.Sleep(2200 * time.Millisecond)
+	rec = postContact(t, h, validPayload, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("submit after lock release and stale window => %d %q", rec.Code, rec.Body.String())
+	}
+	if body := decodeServerJSON(t, rec); body["ok"] != true {
+		t.Fatalf("recovery submit body = %#v", body)
+	}
+	if rows := contactRows(t, dsn); len(rows) != 1 || rows[0]["name"] != "恢复测试" {
+		t.Fatalf("rows after recovery = %#v", rows)
 	}
 }
 

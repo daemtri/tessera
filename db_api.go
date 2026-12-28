@@ -34,6 +34,9 @@ func (inst *runtimeInstance) requireCurrentOperation() *runtimeOperation {
 	if inst.loading || inst.currentOp == nil {
 		panic(inst.vm.NewGoError(errors.New("数据库操作只能在请求处理器或定时任务中调用")))
 	}
+	if inst.currentOp.isDone() {
+		panic(inst.vm.NewGoError(errors.New("操作已结束，不能执行数据库操作")))
+	}
 	return inst.currentOp
 }
 
@@ -325,27 +328,47 @@ func (inst *runtimeInstance) runTransactionCallback(op *runtimeOperation, tx *go
 }
 
 func (inst *runtimeInstance) attachTransactionPromise(op *runtimeOperation, tx *gorm.DB, value goja.Value, resolve, reject func(interface{}) error) {
-	onFulfilled := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	rollbackDone := func() {
+		go func() {
+			_ = tx.Rollback().Error
+			op.inTx.Store(false)
+		}()
+	}
+	onFulfilled := inst.vm.ToValue(func(call goja.FunctionCall) (ret goja.Value) {
+		ret = goja.Undefined()
+		defer func() {
+			if rec := recover(); rec != nil {
+				if op.isDone() {
+					rollbackDone()
+				} else {
+					inst.rollbackTransaction(op, tx, reject, runtimePanicError(rec))
+				}
+			}
+		}()
 		if op.isDone() {
-			go func() {
-				_ = tx.Rollback().Error
-				op.inTx.Store(false)
-			}()
-			return goja.Undefined()
+			rollbackDone()
+			return
 		}
 		inst.commitTransaction(op, tx, call.Argument(0), resolve, reject)
-		return goja.Undefined()
+		return
 	})
-	onRejected := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	onRejected := inst.vm.ToValue(func(call goja.FunctionCall) (ret goja.Value) {
+		ret = goja.Undefined()
+		defer func() {
+			if rec := recover(); rec != nil {
+				if op.isDone() {
+					rollbackDone()
+				} else {
+					inst.rollbackTransaction(op, tx, reject, runtimePanicError(rec))
+				}
+			}
+		}()
 		if op.isDone() {
-			go func() {
-				_ = tx.Rollback().Error
-				op.inTx.Store(false)
-			}()
-			return goja.Undefined()
+			rollbackDone()
+			return
 		}
 		inst.rollbackTransaction(op, tx, reject, runtimeRejectionError(call.Argument(0)))
-		return goja.Undefined()
+		return
 	})
 	if _, err := inst.awaitPromise(goja.Undefined(), value, onFulfilled, onRejected); err != nil && !op.isDone() {
 		inst.rollbackTransaction(op, tx, reject, runtimeNormalizeError(err))

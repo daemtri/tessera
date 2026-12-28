@@ -139,13 +139,18 @@ app.get("/api/ok", function () {
 	if rec := runtimeRequest(rt, http.MethodGet, "/api/release", "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("/api/release => %d %q", rec.Code, rec.Body.String())
 	}
-	// The host must ignore the timed-out operation's settlement and keep the loop healthy;
-	// the timed-out request has already received 504 and must not be affected by the late release.
-	if rec := runtimeRequest(rt, http.MethodGet, "/api/state", "", ""); rec.Code != http.StatusOK {
+	// The host ignores the timed-out operation's settlement (no stale response), but a
+	// JS-controlled inner promise may still run user continuations inside goja; the stale
+	// operation cannot write a response or start new database work (see DB stale-op test).
+	rec := runtimeRequest(rt, http.MethodGet, "/api/state", "", "")
+	if rec.Code != http.StatusOK {
 		t.Fatalf("/api/state => %d %q", rec.Code, rec.Body.String())
 	}
+	if got := decodeRuntimeJSON(t, rec); got["lateRan"] != true {
+		t.Fatalf("expected JS-controlled late continuation side effect to be observable in state: %#v", got)
+	}
 
-	rec := runtimeRequest(rt, http.MethodGet, "/api/spin", "", "")
+	rec = runtimeRequest(rt, http.MethodGet, "/api/spin", "", "")
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("/api/spin => %d, want 504", rec.Code)
 	}
@@ -290,6 +295,68 @@ app.get("/api/v", function () { return { v: 1 }; });`,
 	case <-time.After(time.Second):
 		t.Fatal("old in-flight async handler was not canceled on reload")
 	}
+}
+
+func TestRuntimeAsyncThrowingRejectionReason(t *testing.T) {
+	t.Run("handler", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		dir := writeRuntimeSite(t, map[string]string{
+			"index.js": `
+app.get("/api/bad-reason", async function () {
+  await Promise.resolve();
+  throw {
+    toString: function () { throw new Error("stringify-boom"); }
+  };
+});
+app.get("/api/ok", function () { return { ok: true }; });`,
+		})
+		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Logger = logger })
+		start := time.Now()
+		rec := runtimeRequest(rt, http.MethodGet, "/api/bad-reason", "", "")
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("/api/bad-reason => %d %q", rec.Code, rec.Body.String())
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("throwing rejection reason delayed response: %v", elapsed)
+		}
+		if got := decodeRuntimeJSON(t, rec); got["error"] != "接口处理失败" {
+			t.Fatalf("/api/bad-reason body = %#v", got)
+		}
+		out := logBuf.String()
+		if !strings.Contains(out, "route=/api/bad-reason") {
+			t.Fatalf("throwing rejection reason log missing route:\n%s", out)
+		}
+		if rec := runtimeRequest(rt, http.MethodGet, "/api/ok", "", ""); rec.Code != http.StatusOK {
+			t.Fatalf("/api/ok after bad reason => %d", rec.Code)
+		}
+	})
+
+	t.Run("timer", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		dir := writeRuntimeSite(t, map[string]string{
+			"index.js": `
+app.every(20, async function () {
+  console.log("tick-bad-reason");
+  throw {
+    toString: function () { throw new Error("stringify-boom"); }
+  };
+});
+app.get("/api/ok", function () { return { ok: true }; });`,
+		})
+		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Logger = logger })
+		waitFor(t, 800*time.Millisecond, func() bool {
+			out := logBuf.String()
+			return strings.Contains(out, "定时任务执行失败") && strings.Contains(out, "task=every(20ms)")
+		})
+		if out := logBuf.String(); strings.Contains(out, "定时任务执行超时") {
+			t.Fatalf("throwing rejection reason misclassified as timeout:\n%s", out)
+		}
+		if rec := runtimeRequest(rt, http.MethodGet, "/api/ok", "", ""); rec.Code != http.StatusOK {
+			t.Fatalf("/api/ok after timer bad reason => %d", rec.Code)
+		}
+	})
 }
 
 func TestRuntimeAsyncResponseGetterError(t *testing.T) {

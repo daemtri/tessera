@@ -148,7 +148,12 @@ func runtimeIsPromise(v goja.Value) bool {
 	return obj.ExportType() == reflect.TypeOf((*goja.Promise)(nil))
 }
 
-func runtimeRejectionError(v goja.Value) error {
+func runtimeRejectionError(v goja.Value) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = errors.New("Promise rejected")
+		}
+	}()
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return errors.New("Promise rejected")
 	}
@@ -251,19 +256,31 @@ func (inst *runtimeInstance) startHandlerOperation(op *runtimeOperation, handler
 }
 
 func (inst *runtimeInstance) attachOperationPromise(op *runtimeOperation, value goja.Value, resolve func(goja.Value) runtimeHandlerResult) {
-	onFulfilled := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	onFulfilled := inst.vm.ToValue(func(call goja.FunctionCall) (ret goja.Value) {
+		ret = goja.Undefined()
+		defer func() {
+			if rec := recover(); rec != nil && !op.isDone() {
+				op.complete(runtimeHandlerResult{err: runtimePanicError(rec)})
+			}
+		}()
 		if op.isDone() {
-			return goja.Undefined()
+			return
 		}
 		op.complete(resolve(call.Argument(0)))
-		return goja.Undefined()
+		return
 	})
-	onRejected := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	onRejected := inst.vm.ToValue(func(call goja.FunctionCall) (ret goja.Value) {
+		ret = goja.Undefined()
+		defer func() {
+			if rec := recover(); rec != nil && !op.isDone() {
+				op.complete(runtimeHandlerResult{err: runtimePanicError(rec)})
+			}
+		}()
 		if op.isDone() {
-			return goja.Undefined()
+			return
 		}
 		op.complete(runtimeHandlerResult{err: runtimeRejectionError(call.Argument(0))})
-		return goja.Undefined()
+		return
 	})
 	if _, err := inst.awaitPromise(goja.Undefined(), value, onFulfilled, onRejected); err != nil && !op.isDone() {
 		op.complete(runtimeHandlerResult{err: err})

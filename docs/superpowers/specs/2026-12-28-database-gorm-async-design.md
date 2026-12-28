@@ -67,9 +67,9 @@ app.get("/api/data", async function (ctx) {
 - 单段 JS 执行仍用 goja `vm.Interrupt` 保护（每段不超过剩余总时限；无剩余时间则不再执行该 continuation）。
 - 每个异步操作创建 `context.WithTimeout(..., 2s)`；数据库查询使用该操作 context，超时自动取消。
 - 超时行为：
-  - HTTP 路由/notFound：返回 504 JSON `{"ok":false,"error":"接口处理超时"}`（与现有超时响应一致）；已完成/超时后的 Promise 回调不再执行 JS 或写响应；
+  - HTTP 路由/notFound：返回 504 JSON `{"ok":false,"error":"接口处理超时"}`（与现有超时响应一致）；宿主注册的 Promise 结算回调（响应转换/事务提交/回滚）在操作已结束后不再执行，不写旧响应；站点代码自行创建的 JS Promise 在超时后被 JS 代码 resolve 时，goja 可能仍运行其 JS continuation，但宿主操作已标记结束，不能写响应，且其中的数据库终端操作立即被拒绝（`操作已结束`）；
   - 定时任务：记录超时日志，继续正常安排下一次调度；
-  - 数据库查询 goroutine 在 context 取消后尽快退出；结果晚到时若操作已完成则丢弃，不再 resolve 旧 Promise。
+  - 数据库查询 goroutine 在 context 取消后尽快退出；宿主数据库结果晚到时若操作已完成则丢弃，不再 resolve/reject 旧 Promise，不触发 JS continuation。
 - 热重载/Stop：
   - 停止旧 runtime 时取消全部在途异步操作与数据库查询，停止定时器，`vm.Interrupt`，等待在途 HTTP 请求引用释放（沿用现有 ref 计数与 `waitRefsClosed`），最后关闭该 runtime 的数据库连接池；
   - 旧 runtime 被替换前先停止，新 runtime 使用自己的 `runtimeDB`/连接池；
@@ -181,7 +181,7 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at
   ON contact_messages (created_at);
 ```
 
-- 表初始化在首次成功写入时惰性执行（Promise 缓存，成功复用；失败清除缓存允许后续请求重试），不在 `index.js` 加载阶段执行。
+- 表初始化在首次成功写入时惰性执行（Promise 缓存，成功复用；失败清除缓存允许后续请求立即重试；若初始化 Promise 因宿主超时被遗弃而长期未结算，后续请求在超过超时窗口（约 2.1 秒）后丢弃陈旧缓存并重新初始化，避免联系接口永久卡死），不在 `index.js` 加载阶段执行。
 - 每次保存写入清洗后的字段、参考编号（`reference`，即返回给用户的 `id`）、`consent = 1`、`created_at` 为 UTC ISO 字符串；不保存 IP、User-Agent 或请求头。
 - 参考编号沿用现有 `XF-YYYYMMDD-XXXXXX` 格式；主键冲突视为写入失败（不生成重复记录）。
 
@@ -189,7 +189,7 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at
 
 - `POST /api/contact` 保持现有请求格式、大小限制（脚本 16KB UTF-8、宿主 64KB）、400/413/422/405、所有字段校验规则和成功响应格式 `200 {"ok":true,"id":"XF-YYYYMMDD-XXXXXX"}`。
 - 字段校验与清洗后，async handler 通过 `app.db.table("contact_messages").create(...)` 写库；成功后返回参考编号。
-- 蜜罐字段 `website` 非空时仍直接返回成功编号，**不写库**。
+- 在请求格式/字段类型检查通过后，蜜罐字段 `website` 非空时直接返回成功编号（不进行业务校验），**不写库**。
 - 校验失败（422）或格式错误（400/413）**不写库**。
 - 数据库写入/初始化失败时：记录不含表单内容的错误日志（例如经 `console.error`，仅记录错误摘要），返回 `500 {"ok":false,"error":"提交失败，请稍后重试。"}`，不返回虚假成功编号；前端沿用现有错误展示。
 - 保留期限 1 年：在 `index.js` 注册每日 cron（例如 `"17 3 * * *"`）async 任务，删除 `created_at` 小于当前时间减 365 天的记录；删除失败记录日志，不影响下一次调度。实现使用 `new Date().toISOString()` 等 UTC ISO 字符串保证字典序比较一致。
@@ -205,17 +205,17 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at
 - `update`/`delete` 无 `where` 拒绝执行；不提供 `AllowGlobalUpdate`。
 - GORM 日志静默；错误日志不得包含请求体、表单字段值、DSN 或密码。
 - 现有同步处理器、纯静态站点（未配置 `[database]`）、模板渲染、热重载失败保留旧 runtime、未知 Host 重扫、静态安全、`app.notFound` 优先级与响应规则保持兼容。
-- 异步处理器超时不得污染下一个请求（沿用并扩展现有 `runJS` 超时握手/`vm.Interrupt`/`ClearInterrupt` 机制）；超时后迟到的数据库结果不得 resolve 或执行 JS。
+- 异步处理器超时不得污染下一个请求（沿用并扩展现有 `runJS` 超时握手/`vm.Interrupt`/`ClearInterrupt` 机制）；超时/Stop 后宿主数据库结果不再 resolve/reject 或执行 continuation；已结束操作中调用数据库终端方法立即抛错 `操作已结束`；Promise 拒绝原因（包括 toString/Proxy 抛错）必须安全转换为错误并立即完成 500/失败日志，不得让操作挂到超时。
 - 未配置数据库时站点 JS 不调用 `app.db`；馨抚站点页面路由不访问数据库，只在 `/api/contact` 写库，因此数据库不可用时静态页面、sitemap、robots、404 均正常。
 - 运行期日志：数据库错误由处理器/reject 路径记录，包含 `site`、`route`/`task`、错误信息，不记录表单内容或 DSN。
 
 ## 6. 测试要求
 
 - **配置/生成器**：`[database]` 解析与默认值、driver 限制、dsn_env 名称校验、连接池/时长校验、未知字段报错、`database` 不进入 `site.json.data`/模板、`site.json` 只含脱敏 `database` 配置且无 DSN、无 `[database]` 站点保持兼容、`SiteRuntimeMeta` 变更触发 registry/watcher 重建。
-- **异步运行时**：同步处理器回归；async 处理器 resolve 响应对象/普通值/undefined/throw/reject；`app.notFound` async；async 定时任务（等待完成、拒绝/超时日志、停止后不再调度）；2 秒总超时（测试用短超时配置）及超时后迟到 Promise 结果不执行、不污染后续请求；多请求/多查询并发时 JS 仍串行且事件循环不阻塞；热重载/Stop 取消在途操作与查询、关闭连接池；加载阶段数据库操作失败。
+- **异步运行时**：同步处理器回归；async 处理器 resolve 响应对象/普通值/undefined/throw/reject（含 toString/Proxy 抛错的拒绝原因立即 500/失败日志，不延迟为超时）；`app.notFound` async；async 定时任务（等待完成、拒绝/超时日志、停止后不再调度）；2 秒总超时（测试用短超时配置）及超时后宿主迟到数据库结果不执行、不污染后续请求；已结束操作中的数据库调用立即拒绝；共享 Promise 并发请求不串上下文；多请求/多查询并发时 JS 仍串行且事件循环不阻塞；热重载/Stop 取消在途操作与查询、关闭连接池；加载阶段数据库操作失败。
 - **GORM JS API（SQLite 真实集成）**：`table/where(字符串与对象)/select/order/limit/offset/find/first/count/pluck/create(单条/数组)/update/delete/raw/exec`、返回值与类型转换、空结果、参数化、非法表名/列名、`update`/`delete` 无 where 拒绝、commit/rollback、嵌套事务拒绝、错误对象可 catch、SQL 注入字符按参数处理。
 - **驱动配置**：三种 driver 的配置校验/选择的单元测试；SQLite 使用临时文件真实跑通；确保 `CGO_ENABLED=0` 构建（Go 1.24 兼容）；MySQL/PostgreSQL 至少覆盖 dialector 选择/错误路径，不依赖真实外部服务器。
-- **联系表单/站点**：更新 `contact_test.go` 为真实 SQLite 写入测试（成功写入并返回编号、字段清洗、蜜罐/422/400/413/405 不写库、唯一参考编号、数据库写入失败返回 500 文案且静态页仍 200、无 env 时静态页正常而接口 500、1 年清理删除旧记录保留新记录、非法/无 where 不经由站点 API 传入）；更新 `xinfu_test.go` 隐私/联系文案断言与元数据断言；确保生成产物 `dist/sites/guizhouxinfu` 与源码一致（`site.json` 含脱敏 database）。
+- **联系表单/站点**：更新 `contact_test.go` 为真实 SQLite 写入测试（成功写入并返回编号、字段清洗、蜜罐/422/400/413/405 不写库、唯一参考编号、数据库写入失败返回 500 文案且静态页仍 200、无 env 时静态页正常而接口 500、初始化超时后陈旧 schema 缓存自愈恢复写入、1 年清理删除旧记录保留新记录、非法/无 where 不经由站点 API 传入）；更新 `xinfu_test.go` 隐私/联系文案断言与元数据断言；确保生成产物 `dist/sites/guizhouxinfu` 与源码一致（`site.json` 含脱敏 database）。
 - **文档/构建**：`build.ps1` 默认版本 `1.5.0`；README 更新配置、API、async、联系表单持久化/隐私、测试与部署验证记录。
 
 ## 7. 交付与部署

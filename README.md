@@ -31,7 +31,7 @@
   - 定时任务：`app.every(ms, handler)` 与 5 段 `app.cron("分 时 日 月 周", handler)`
   - 站点数据/信息：`app.data`（`site.json.data` 的 JS 副本）、`app.baseURL`、`app.assetVersion`
   - 数据库：`app.db`（仅配置 `[database]` 的站点存在）
-- **async/await 与 Promise**：路由处理器、`app.notFound`、`app.every`/`app.cron` 回调都可以是 `async` 函数或返回原生 Promise；同一站点 JS 仍在单事件循环串行执行，数据库 I/O 在 Go worker goroutine 中运行，等待期间不会阻塞其他请求；每次处理器/定时任务总超时 2 秒（包含所有 `await` 与数据库查询），超时取消查询；热重载/Stop 取消在途 Promise 并等待请求收尾。
+- **async/await 与 Promise**：路由处理器、`app.notFound`、`app.every`/`app.cron` 回调都可以是 `async` 函数或返回原生 Promise；同一站点 JS 仍在单事件循环串行执行，数据库 I/O 在 Go worker goroutine 中运行，等待期间不会阻塞其他请求；每次处理器/定时任务总超时 2 秒（包含所有 `await` 与数据库查询），超时取消查询并忽略宿主旧结果；热重载/Stop 取消在途宿主操作与数据库查询并等待请求收尾。
 - **GORM 数据库 API**：`app.db` 提供 GORM 风格不可变链式 API：`table/where/select/order/limit/offset`、`find/first/count/pluck/create/update/delete`、`raw/exec`、`transaction`；全部终端操作返回 Promise；支持 MySQL、PostgreSQL、纯 Go SQLite（`CGO_ENABLED=0` 可构建）；DSN 只从 `site.toml` 指定的环境变量读取，延迟建池，连接失败不影响静态页面。
 - **运行时模板引擎**：Go 提供 `ctx.render(templateName, data[, status])`，使用 `html/template` 从站点 runtime 的 `templates/` 渲染；自动合并站点数据与 `BaseURL/AssetVersion/Year/Path/Canonical/OGImage` 基础变量；`JSONLD` 自动按安全 JS 注入；支持默认/自定义状态码（200–599）与 HTML 自动转义。
 - **相对模块加载**：`require("./lib/contact")` 仅加载站点内相对 `.js` 文件（自动补 `.js` 或目录 `index.js`），支持 CommonJS 语义、模块缓存与循环引用；仅在加载阶段可用；不暴露 `fs`、网络、`process` 或 Node 内置模块。
@@ -162,7 +162,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 .\dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
 ```
 
-> 未设置 `XINFU_DB_DSN` 时站点静态页面、sitemap、robots、404 仍正常运行；`POST /api/contact` 返回 500 文案且不会写入数据库。运行模式会创建 `-data` 指定的目录（默认 `data`），仅保存自动 SSL 的证书状态与 ACME 账户密钥；SQLite 数据库路径由站点的 `[database]`/环境变量决定，生产放在 `-data` 目录（`/mnt/app/website/data/contact.db`）。
+> 未设置 `XINFU_DB_DSN` 时站点静态页面、sitemap、robots、404 仍正常运行；`POST /api/contact` 返回 500 文案且不会写入数据库。运行模式会创建 `-data` 指定的目录（默认 `data`），保存自动 SSL 的证书状态与 ACME 账户密钥；SQLite 数据库路径由站点的 `[database]`/环境变量决定，生产放在 `-data` 目录（`/mnt/app/website/data/contact.db`，WAL 模式伴随 `-wal`/`-shm` 文件）。
 
 ### 4.2 生成器行为
 
@@ -370,7 +370,7 @@ exports.sitemap = function (ctx) {
 
 - 每个请求的 JS 处理器与定时任务都在该站点事件循环中执行，同一 runtime 不会并发执行。
 - 请求体上限 64KB：超出返回 413 JSON `{"ok":false,"error":"请求内容过大"}`，处理器不会执行。
-- 处理器/notFound/定时任务单次执行总超时 2 秒（同步或 async，包含所有 `await` 与数据库查询）：`vm.Interrupt` 中断当前 JS 执行段，数据库查询通过操作 context 取消，HTTP 返回 504 JSON `{"ok":false,"error":"接口处理超时"}`；超时/Stop 后迟到的 Promise 结算或数据库结果被忽略，不执行回调、不写响应、不污染下一次请求或定时任务。
+- 处理器/notFound/定时任务单次执行总超时 2 秒（同步或 async，包含所有 `await` 与数据库查询）：`vm.Interrupt` 中断当前 JS 执行段，数据库查询通过操作 context 取消，HTTP 返回 504 JSON `{"ok":false,"error":"接口处理超时"}`；超时/Stop 后宿主数据库结果不再 resolve/reject、不执行宿主回调、不写旧响应，不污染下一次请求或定时任务；站点代码自行创建的 JS Promise 若在超时后被 JS resolve，goja 仍可能运行其 JS continuation，但宿主操作已结束，其中的数据库调用会立即抛错 `操作已结束`。
 - 未捕获异常/Promise reject/返回值 getter 或 Proxy 抛错/序列化失败/非法状态码：记录 ERROR（站点、路由、错误信息，不记录请求体/响应体），返回 500 JSON `{"ok":false,"error":"接口处理失败"}`；同步与异步路径一致。
 - 热重载/Stop 取消全部在途异步操作与数据库查询，等待 HTTP 请求引用释放后关闭连接池。
 - 提供 `console.log/info/warn/error`，映射到宿主 `slog`（带 `site`、`phase`、`route`/`task` 与消息；不自动记录请求/响应体）。
@@ -425,11 +425,11 @@ const out = await app.db.transaction(async function (tx) {
 ```
 
 - 方法：`app.db.table(name)` 返回链式构造器；链式方法 `where(query, ...args)`/`where(object)`、`select(...columns)`、`order(expr)`、`limit(n)`、`offset(n)`；终端 `find()`、`first()`、`count()`、`pluck(column)`、`create(obj|array)`、`update(obj)`、`delete()`；根对象 `raw(sql, ...args)`、`exec(sql, ...args)`、`transaction(async fn)`。
-- 所有终端操作返回 Promise；`update`/`delete` 必须带至少一个 `where`（否则 reject），`create` 空对象/空数组 reject；`transaction` 回调 resolve 后提交并 resolve 回调结果，throw/reject/数据库错误/超时回滚并 reject 原始错误；`tx` 只提供 `table/raw/exec`，不支持嵌套事务（`tx.transaction` 为 `undefined`，事务中调用 `app.db.transaction` reject）。
+- 所有终端操作返回 Promise；`update`/`delete` 必须带至少一个 `where`（否则 reject），`create` 空对象/空数组 reject；`transaction` 回调 resolve 后提交并 resolve 回调结果，throw/reject/数据库错误时回滚并 reject 原始错误（Promise 拒绝原因抛错时安全回滚并返回通用拒绝错误）；操作超时由 2 秒总超时机制取消并返回 HTTP 504；`tx` 只提供 `table/raw/exec`，不支持嵌套事务（`tx.transaction` 为 `undefined`，事务中调用 `app.db.transaction` reject）。
 - 表名/`pluck` 列名做简单标识符校验（拒绝 `;`、空格等）；`where` 参数、对象条件、`create`/`update` 值由 GORM 参数化绑定；`where`/`order`/`select`/`raw`/`exec` 中的 SQL 片段由站点代码编写，用户输入必须通过参数或对象条件传入。
 - 返回行是普通 JS 对象：`NULL`→`null`，数值/布尔/字符串直接返回，`time.Time`→ISO8601 字符串，`[]byte`→字符串；GORM 查询结果列名即 JS 字段名。
 - `where` 字符串参数语法为 GORM 占位符 `?`；`raw` 用于返回结果集的 SQL，`exec` 用于 DML/DDL；`raw`/`exec` 均返回 Promise 并由操作 context 取消。
-- 每个操作使用所属请求/定时任务的 2 秒总超时 context；超时后查询取消，迟到结果不再 resolve Promise 或执行 JS continuation。`Stop`/热重载取消全部在途查询与事务并在请求收尾后关闭 `sql.DB`。
+- 每个操作使用所属请求/定时任务的 2 秒总超时 context；超时后查询取消，宿主数据库结果晚到时不再 resolve/reject Promise 或执行 JS continuation；已结束操作中的 `app.db` 终端调用立即抛错 `操作已结束`。`Stop`/热重载取消全部在途查询与事务并在请求收尾后关闭 `sql.DB`。
 
 ---
 
@@ -619,8 +619,8 @@ HTML/JSON 响应；未命中路由/静态 → app.notFound → 404.html 或根�
   - `phone` 与 `email` 至少填写一项（错误键为 `contact`）；
   - `interest` 必须为下拉选项之一（`软件定制与系统集成`、`数据服务与技术咨询`、`数字营销与广告传播`、`数字文创与内容服务`、`企业咨询与教育培训`、`会展活动与综合策划`、`许可项目咨询`、`其他合作`）；
   - `message` 10–2000 字；`consent` 必须为 `true`。
-- `website` 为蜜罐字段：非空时直接返回成功编号（不校验其他字段、**不写库**）。
-- 校验通过（非蜜罐）：`async` 处理器惰性执行 `CREATE TABLE IF NOT EXISTS contact_messages`（及 `created_at` 索引，Promise 缓存，失败后下次重试），然后写入 SQLite；成功：`200 {"ok":true,"id":"XF-YYYYMMDD-XXXXXX"}`。
+- `website` 为蜜罐字段：通过请求格式/字段类型检查后，非空时直接返回成功编号（不进行业务校验，**不写库**）。
+- 校验通过（非蜜罐）：`async` 处理器惰性执行 `CREATE TABLE IF NOT EXISTS contact_messages`（及 `created_at` 索引，Promise 缓存；失败清除缓存可立即重试，初始化超时留下的陈旧 Promise 在约 2.1 秒后被丢弃重建以避免永久卡死），然后写入 SQLite；成功：`200 {"ok":true,"id":"XF-YYYYMMDD-XXXXXX"}`。
 - 校验失败：`422 {"ok":false,"error":"请检查表单中标出的内容。","fields":{...}}`，不写库。
 - 请求格式错误 / 非法 JSON / 非对象 / 未知字段 / 字段类型错误：`400 {"ok":false,"error":"请求格式有误，请刷新页面后重试。"}`，不写库。
 - 超过 16KB（UTF-8 字节）：`413 {"ok":false,"error":"提交内容过长，请精简后重试。"}`，不写库。
@@ -839,9 +839,9 @@ server {
 
 - `go vet ./...`、`go test ./... -count=1` 通过；`CGO_ENABLED=0 go build ./...` 通过；`build.ps1 -Version 1.5.0` 构建三平台二进制并生成 `dist/sites/guizhouxinfu`（`site.json` 含 `database={driver:"sqlite",dsn_env:"XINFU_DB_DSN",...}` 且不含 DSN 值，`data` 不含 `database`）。
 - 生成器/配置测试：`[database]` 默认值/显式值/大小写规范化、driver 限定、dsn_env 校验、连接池/时长校验、未知字段/非表报错、无 `[database]` 站点省略字段、`site.json` 不泄露 DSN、`database` 配置变化触发 registry 重扫与 watcher 重建 runtime；原有模板/static/public/JS 复制、`[[pages]]` 拒绝、模板安全、asset_version、输出保护测试保持通过。
-- 异步运行时测试：async 处理器返回对象/ctx.json/undefined、Promise reject→500 日志、async notFound（含 HEAD）、2 秒/短超时总超时（含 while 循环）、超时后忽略迟到宿主 DB 结果且下一次请求正常、getter 抛错→500、共享 Promise 并发请求不串上下文（`AsyncContextTracker`）、async 定时任务成功/拒绝/超时日志后继续调度、Stop/热重载取消在途 async 请求与事务并关闭连接池；原有模板/热重载/超时握手/registry 测试保持通过。
+- 异步运行时测试：async 处理器返回对象/ctx.json/undefined、Promise reject→500 日志（含拒绝原因 toString/Proxy 抛错立即 500/定时任务失败日志）、async notFound（含 HEAD）、2 秒/短超时总超时（含 while 循环）、超时后忽略迟到宿主 DB 结果且下一次请求正常、getter 抛错→500、已结束操作的 DB 调用立即抛 `操作已结束`、共享 Promise 并发请求不串上下文（`AsyncContextTracker`）、async 定时任务成功/拒绝/超时日志后继续调度、Stop/热重载取消在途 async 请求与事务并关闭连接池；原有模板/热重载/超时握手/registry 测试保持通过。
 - GORM/数据库测试（SQLite 真实文件集成 + MySQL/PostgreSQL 驱动选择/无网络打开单元测试）：链式 `where`（字符串/对象）/`select`/`order`/`limit`/`offset`/`find`/`first`/`count`/`pluck`/`create`（单条/数组）/`update`/`delete`/`raw`/`exec`、空结果/字段类型转换/持久化跨 runtime、参数化防注入、非法表名/列名、无 where 的 update/delete 拒绝、空 create 拒绝、`transaction` 提交/同步与异步回调/throw 回滚/DB 错误回滚/嵌套拒绝、并发请求、超时取消事务回滚、迟到大查询不执行 continuation、缺 env/不可写 DSN 时静态路由 200 且 DB Promise reject、加载阶段 DB 调用失败、Stop/重载关闭旧连接池。
-- Xinfu 集成测试：6 页面 200 动态渲染；`/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案，metadata 同步更新；`/nope` 404 模板（HEAD 无 body）；sitemap/robots/静态安全保持。联系表单真实 SQLite 写入：合法提交 200 编号并保存清洗字段/consent/UTC 时间（不存 IP/UA）、8 个方向与仅手机/仅邮箱、蜜罐/422/400/413/405 不写库、并发提交唯一编号、清理仅删除超过 1 年记录并保留新记录、表缺失时清理不崩溃、数据库失败/缺 env 返回 500 `提交失败，请稍后重试。` 且静态页面正常。
+- Xinfu 集成测试：6 页面 200 动态渲染；`/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案，metadata 同步更新；`/nope` 404 模板（HEAD 无 body）；sitemap/robots/静态安全保持。联系表单真实 SQLite 写入：合法提交 200 编号并保存清洗字段/consent/UTC 时间（不存 IP/UA）、8 个方向与仅手机/仅邮箱、蜜罐/422/400/413/405 不写库、并发提交唯一编号、SQLite 写锁导致初始化超时后陈旧 schema Promise 自愈并恢复写入、清理仅删除超过 1 年记录并保留新记录、表缺失时清理不崩溃、数据库失败/缺 env 返回 500 `提交失败，请稍后重试。` 且静态页面正常。
 - 本地端到端冒烟（`dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18087 -sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>`，`XINFU_DB_DSN=file:<temp>/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）：
   - `/`、`/contact`、`/privacy` 200；`/contact` 与新文案一致且无旧版不持久化表述；`/privacy` 含 `1 年`、`到期自动删除`、`查阅`；
   - `/api/healthz` 返回 `version:1.5.0`；`/nope` 404；`/sitemap.xml` 200 `application/xml`；`/static/css/site.css` 200 immutable；
@@ -850,11 +850,11 @@ server {
 
 2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.5.0** 并验证：
 
-- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `4A684C681369E5F8D0A426CE8DEBCEE4EE0D905F9BFCD541FB12E82808411E38`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `74918827FDA048CD3A457A37046A277DBBBD8F6A637A52EDEDDE45455B9B5C3D`），包含 `site.json`（脱敏 `database={driver:sqlite,dsn_env:XINFU_DB_DSN,...}`、`data` 不含 `database`）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`、`public/static/**`；`/mnt/app/website/config.toml`、`/mnt/app/website/data/ssl-state.json`、`acme-account.key` 保持不变。首次在 `/mnt/app/website/aliyun.env`（0600）追加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（未打印文件内容）。
-- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.5.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.5.0`；`journalctl --since` 警告级别无记录。
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（最终审查修复后重新构建部署的二进制 SHA256 `4CA095707D9898B05B54BF18F254E72F8C9E24D238149117F0A413396D533A59`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（最终站点包 SHA256 `3527AD8A44F95AF75F21459019621FF7193AF1B32BFB7DDAF5F29C7AE1F83768`；初始部署站点包 SHA256 `74918827FDA048CD3A457A37046A277DBBBD8F6A637A52EDEDDE45455B9B5C3D`），包含 `site.json`（脱敏 `database={driver:sqlite,dsn_env:XINFU_DB_DSN,...}`、`data` 不含 `database`）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`、`public/static/**`；`/mnt/app/website/config.toml`、`/mnt/app/website/data/ssl-state.json`、`acme-account.key` 保持不变。首次在 `/mnt/app/website/aliyun.env`（0600）追加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（未打印文件内容）。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.5.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.5.0`；`journalctl --since` 警告级别无记录。最终审查修复（contact schema 缓存超时自愈、Promise 拒绝原因抛错处理、已结束操作 DB 调用拒绝、超时测试去抖）重新构建后已再次部署并复验 `/api/healthz` 1.5.0、页面/404 与线上表单写入正常。
 - 页面与文案：`https://guizhouxinfu.com/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 均 200，`/` 含 ICP 备案号且 `Cache-Control: no-cache`；全站 6 个页面均不含旧版不持久化文案；`/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除/办公地址/负责人”；`https://www.guizhouxinfu.com/` 200；`http://guizhouxinfu.com/` 返回 301 到 HTTPS。
 - 404/sitemap/robots/静态安全：`/nope` 404 且含 `notfound-code`/`Cache-Control: no-cache`；`/sitemap.xml` 200 `application/xml; charset=utf-8`、6 个页面 URL 且不含 `/404`/`/api`；`/robots.txt` 200 含 `Disallow: /api/` 与 sitemap；`/static/css/site.css` 200 immutable；`/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/templates/home.html`、`/site.json`、`/server/contact.js`、`/static/` 均 404。
-- 接口与 SQLite 写入：`GET /api/healthz` 200 `{"ok":true,"service":"xinfu-site","version":"1.5.0",...}`；`POST /api/contact` 合法 JSON → 200 `{"ok":true,"id":"XF-20261228-59C8C7"}`；非法字段 → 422 且 `fields` 含 `phone`/`consent` 等；蜜罐 → 200 假成功编号；`GET /api/contact` 405 `Allow: POST`；`GET /api/unknown` 404 JSON。通过 ECS 上 Python `sqlite3` 查询 `/mnt/app/website/data/contact.db`：`contact_messages` 仅 1 条记录（`row_count 1`，蜜罐/非法请求未写入），列名为 `reference,name,company,phone,email,interest,message,consent,created_at`，值 `XF-20261228-59C8C7`、`张三`、`测试公司`、`13800138000`、`zhang@example.com`、`软件定制与系统集成`、需求描述、`consent=1`、`created_at=2026-12-28T00:32:56.162Z`；`data/` 新增 `contact.db`/`contact.db-wal`/`contact.db-shm`，全站未产生 `leads.jsonl` 或任何留言文件。
+- 接口与 SQLite 写入：`GET /api/healthz` 200 `{"ok":true,"service":"xinfu-site","version":"1.5.0",...}`；`POST /api/contact` 合法 JSON → 200 `{"ok":true,"id":"XF-20261228-59C8C7"}`；非法字段 → 422 且 `fields` 含 `phone`/`consent` 等；蜜罐 → 200 假成功编号；`GET /api/contact` 405 `Allow: POST`；`GET /api/unknown` 404 JSON。通过 ECS 上 Python `sqlite3` 查询 `/mnt/app/website/data/contact.db`：初始部署后 `contact_messages` 仅 1 条记录（`row_count 1`，蜜罐/非法请求未写入），列名为 `reference,name,company,phone,email,interest,message,consent,created_at`，值 `XF-20261228-59C8C7`、`张三`、`测试公司`、`13800138000`、`zhang@example.com`、`软件定制与系统集成`、需求描述、`consent=1`、`created_at=2026-12-28T00:32:56.162Z`。最终审查修复重新部署后再次 `POST /api/contact` → 200 `{"ok":true,"id":"XF-20261228-72B4FC"}`；查询确认 `row_count 2`，新行 `李四`、`验证公司`、`13900139000`、`li@example.com`、`数据服务与技术咨询`、`consent=1`、`created_at=2026-12-28T00:49:56.347Z`；`data/` 含 `contact.db`/`contact.db-wal`/`contact.db-shm`（服务停止时 WAL 会被检查点合并），全站未产生 `leads.jsonl` 或任何留言文件。
 - 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）；`openssl s_client` 以 `guizhouxinfu.com` 与 `www.guizhouxinfu.com` 作为 SNI 均返回 `CN=guizhouxinfu.com`，SAN `DNS:*.guizhouxinfu.com, DNS:guizhouxinfu.com`，有效期至 2027-03-27；证书配置与状态文件保持有效。
 
 v1.4.0 历史记录：曾部署同一 ECS + ALB 并验证 JS 路由动态页面、模板热重载、404/sitemap/robots、静态安全、自动 SSL 与多站点发现；v1.5.0 起联系表单改为 SQLite 持久化并更新隐私/联系文案。

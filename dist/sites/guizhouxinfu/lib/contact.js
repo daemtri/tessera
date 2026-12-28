@@ -35,16 +35,35 @@ var CREATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS contact_messages (" +
   "created_at VARCHAR(40) NOT NULL)";
 var CREATE_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (created_at)";
 var RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
+var SCHEMA_STALE_MS = 2100;
 var schemaReady = null;
+var schemaStartedAt = 0;
 
 function ensureSchema() {
+  var now = Date.now();
+  if (schemaReady && schemaStartedAt > 0 && now - schemaStartedAt > SCHEMA_STALE_MS) {
+    // A request timing out during schema initialization leaves its Promise pending
+    // forever because the host suppresses stale DB settlement; drop stale attempts.
+    schemaReady = null;
+    schemaStartedAt = 0;
+  }
   if (!schemaReady) {
-    schemaReady = app.db.exec(CREATE_TABLE_SQL).then(function () {
+    schemaStartedAt = now;
+    var attempt;
+    attempt = app.db.exec(CREATE_TABLE_SQL).then(function () {
       return app.db.exec(CREATE_INDEX_SQL);
+    }).then(function () {
+      if (schemaReady === attempt) {
+        schemaStartedAt = 0;
+      }
     }).catch(function (err) {
-      schemaReady = null;
+      if (schemaReady === attempt) {
+        schemaReady = null;
+        schemaStartedAt = 0;
+      }
       throw err;
     });
+    schemaReady = attempt;
   }
   return schemaReady;
 }
