@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.98"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+boa_engine = "0.22"
+bytes = "1"
+cap-std = "4"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+httpdate = "1"
+mime_guess = "2"
+minijinja = "3"
+notify = "9"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+toml = "1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+wasmtime = { version = "52.0.1", features = ["component-model", "async"] }
+wasmtime-wasi = { version = "52.0.1", features = ["p2"] }
+wasmtime-wasi-http = "52.0.1"
+wasmtime-wasi-config = "52.0.1"
