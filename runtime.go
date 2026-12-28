@@ -33,6 +33,7 @@ type runtimeConfig struct {
 	BaseURL       string
 	AssetVersion  string
 	SiteData      map[string]any
+	Database      *SiteDatabaseConfig
 }
 
 type runtimeResponse struct {
@@ -145,6 +146,7 @@ func (rt *siteRuntime) Load() error {
 		loadCfg.BaseURL = meta.BaseURL
 		loadCfg.AssetVersion = meta.AssetVersion
 		loadCfg.SiteData = meta.Data
+		loadCfg.Database = meta.Database
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return failWith(err)
 	}

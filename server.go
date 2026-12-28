@@ -232,7 +232,8 @@ func (r *siteRegistry) reloadLocked() {
 		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir &&
 			old.meta.BaseURL == meta.BaseURL &&
 			old.meta.AssetVersion == meta.AssetVersion &&
-			reflect.DeepEqual(old.meta.Data, meta.Data) {
+			reflect.DeepEqual(old.meta.Data, meta.Data) &&
+			reflect.DeepEqual(old.meta.Database, meta.Database) {
 			site = &staticSite{meta: meta, dir: absDir, rt: old.rt}
 		} else {
 			rt := newSiteRuntime(runtimeConfig{
@@ -244,6 +245,7 @@ func (r *siteRegistry) reloadLocked() {
 				BaseURL:       meta.BaseURL,
 				AssetVersion:  meta.AssetVersion,
 				SiteData:      meta.Data,
+				Database:      meta.Database,
 			})
 			if err := rt.Load(); err != nil {
 				r.log.Error("加载站点 JS 失败", "site", meta.ID, "err", err)

@@ -684,6 +684,73 @@ app.get("/api/data", function () {
 	}
 }
 
+func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
+	root := t.TempDir()
+	writeSite(t, root, "site-a", SiteRuntimeMeta{
+		ID:    "site-a",
+		Hosts: []string{"a.com"},
+		Database: &SiteDatabaseConfig{
+			Driver:          "sqlite",
+			DSNEnv:          "XINFU_DB_DSN",
+			MaxOpenConns:    10,
+			MaxIdleConns:    5,
+			ConnMaxLifetime: "30m",
+			ConnMaxIdleTime: "5m",
+		},
+	}, map[string]string{
+		"index.js": `app.get("/", function () { return { ok: true }; });`,
+	})
+	srv := newTestServer(t, root)
+	h := srv.Handler()
+	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK {
+		t.Fatalf("initial / => %d", rec.Code)
+	}
+	oldRT := srv.registry.sites["site-a"].rt
+	if oldRT == nil {
+		t.Fatal("missing initial runtime")
+	}
+
+	// Unchanged site.json keeps the existing runtime and state.
+	srv.registry.mu.Lock()
+	srv.registry.lastScan = time.Time{}
+	srv.registry.mu.Unlock()
+	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil)
+	if got := srv.registry.sites["site-a"].rt; got != oldRT {
+		t.Fatal("unchanged database config should keep runtime")
+	}
+
+	meta := SiteRuntimeMeta{
+		ID:    "site-a",
+		Hosts: []string{"a.com"},
+		Database: &SiteDatabaseConfig{
+			Driver:          "sqlite",
+			DSNEnv:          "OTHER_DB_DSN",
+			MaxOpenConns:    3,
+			MaxIdleConns:    1,
+			ConnMaxLifetime: "1h",
+			ConnMaxIdleTime: "1m",
+		},
+	}
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "site-a", "site.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv.registry.mu.Lock()
+	srv.registry.lastScan = time.Time{}
+	srv.registry.mu.Unlock()
+	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil)
+	newRT := srv.registry.sites["site-a"].rt
+	if newRT == nil || newRT == oldRT {
+		t.Fatal("changed database config should recreate runtime")
+	}
+	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK {
+		t.Fatalf("after database config change / => %d", rec.Code)
+	}
+}
+
 func TestXinfuTemplateHotReloadThroughServer(t *testing.T) {
 	root := t.TempDir()
 	siteDir := filepath.Join(root, "guizhouxinfu")

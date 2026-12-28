@@ -303,6 +303,117 @@ func TestXinfuContactAndPrivacyCopy(t *testing.T) {
 	}
 }
 
+func TestGenerateSiteDatabaseConfig(t *testing.T) {
+	siteDir := t.TempDir()
+	files := map[string]string{"site.toml": validTestSiteTOML + "\n[database]\ndriver = \"sqlite\"\n"}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, siteDir, files)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(siteDir, outDir); err != nil {
+		t.Fatalf("generateSite: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
+		t.Fatalf("parse site.json: %v", err)
+	}
+	if meta.Database == nil {
+		t.Fatal("site.json database is nil")
+	}
+	want := SiteDatabaseConfig{
+		Driver:          "sqlite",
+		DSNEnv:          "XINFU_DB_DSN",
+		MaxOpenConns:    10,
+		MaxIdleConns:    5,
+		ConnMaxLifetime: "30m",
+		ConnMaxIdleTime: "5m",
+	}
+	if *meta.Database != want {
+		t.Fatalf("database defaults = %#v, want %#v", *meta.Database, want)
+	}
+	if _, ok := meta.Data["database"]; ok {
+		t.Fatalf("database must not be in site.json data: %#v", meta.Data)
+	}
+
+	explicitDir := t.TempDir()
+	explicitTOML := validTestSiteTOML + "\n[database]\ndriver = \"Postgres\"\ndsn_env = \"OTHER_DSN\"\nmax_open_conns = 4\nmax_idle_conns = 2\nconn_max_lifetime = \"1h\"\nconn_max_idle_time = \"2m\"\n"
+	efiles := map[string]string{"site.toml": explicitTOML}
+	for k, v := range validTestSiteFiles {
+		efiles[k] = v
+	}
+	writeFiles(t, explicitDir, efiles)
+	explicitOut := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(explicitDir, explicitOut); err != nil {
+		t.Fatalf("generateSite explicit: %v", err)
+	}
+	var emeta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(explicitOut, "site.json"))), &emeta); err != nil {
+		t.Fatalf("parse explicit site.json: %v", err)
+	}
+	wantExplicit := SiteDatabaseConfig{
+		Driver:          "postgres",
+		DSNEnv:          "OTHER_DSN",
+		MaxOpenConns:    4,
+		MaxIdleConns:    2,
+		ConnMaxLifetime: "1h",
+		ConnMaxIdleTime: "2m",
+	}
+	if emeta.Database == nil || *emeta.Database != wantExplicit {
+		t.Fatalf("explicit database = %#v, want %#v", emeta.Database, wantExplicit)
+	}
+
+	// Sites without [database] stay valid and omit database from site.json.
+	plainDir := makeValidTestSite(t)
+	plainOut := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(plainDir, plainOut); err != nil {
+		t.Fatalf("generateSite plain: %v", err)
+	}
+	var pmeta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(plainOut, "site.json"))), &pmeta); err != nil {
+		t.Fatal(err)
+	}
+	if pmeta.Database != nil {
+		t.Fatalf("plain site database = %#v, want nil", pmeta.Database)
+	}
+	if strings.Contains(readFile(t, filepath.Join(plainOut, "site.json")), `"database"`) {
+		t.Fatal("plain site.json should omit database")
+	}
+}
+
+func TestGenerateSiteDatabaseInvalid(t *testing.T) {
+	base := validTestSiteTOML
+	cases := []struct {
+		name string
+		toml string
+	}{
+		{"unknown-driver", base + "\n[database]\ndriver = \"oracle\"\n"},
+		{"missing-driver", base + "\n[database]\ndsn_env = \"XINFU_DB_DSN\"\n"},
+		{"bad-dsn-env", base + "\n[database]\ndriver = \"sqlite\"\ndsn_env = \"1BAD\"\n"},
+		{"zero-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = 0\n"},
+		{"negative-idle", base + "\n[database]\ndriver = \"sqlite\"\nmax_idle_conns = -1\n"},
+		{"idle-gt-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = 2\nmax_idle_conns = 3\n"},
+		{"bad-duration", base + "\n[database]\ndriver = \"sqlite\"\nconn_max_lifetime = \"30\"\n"},
+		{"negative-duration", base + "\n[database]\ndriver = \"sqlite\"\nconn_max_idle_time = \"-1m\"\n"},
+		{"unknown-key", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"file:test.db\"\n"},
+		{"non-table", "database = \"x\"\n\n[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
+		{"wrong-type-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = \"10\"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := map[string]string{"site.toml": tc.toml}
+			for k, v := range validTestSiteFiles {
+				files[k] = v
+			}
+			writeFiles(t, dir, files)
+			if err := generateSite(dir, filepath.Join(t.TempDir(), "out")); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestGenerateSiteInvalid(t *testing.T) {
 	base := validTestSiteTOML
 

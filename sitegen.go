@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -25,18 +26,29 @@ type SiteMeta struct {
 	Default bool     `toml:"default"`
 }
 
+type SiteDatabaseConfig struct {
+	Driver          string `json:"driver" toml:"driver"`
+	DSNEnv          string `json:"dsn_env" toml:"dsn_env"`
+	MaxOpenConns    int    `json:"max_open_conns" toml:"max_open_conns"`
+	MaxIdleConns    int    `json:"max_idle_conns" toml:"max_idle_conns"`
+	ConnMaxLifetime string `json:"conn_max_lifetime" toml:"conn_max_lifetime"`
+	ConnMaxIdleTime string `json:"conn_max_idle_time" toml:"conn_max_idle_time"`
+}
+
 type SiteSource struct {
-	Site SiteMeta
-	Data map[string]any
+	Site     SiteMeta
+	Data     map[string]any
+	Database *SiteDatabaseConfig
 }
 
 type SiteRuntimeMeta struct {
-	ID           string         `json:"id"`
-	Hosts        []string       `json:"hosts"`
-	Default      bool           `json:"default"`
-	BaseURL      string         `json:"base_url,omitempty"`
-	AssetVersion string         `json:"asset_version,omitempty"`
-	Data         map[string]any `json:"data,omitempty"`
+	ID           string              `json:"id"`
+	Hosts        []string            `json:"hosts"`
+	Default      bool                `json:"default"`
+	BaseURL      string              `json:"base_url,omitempty"`
+	AssetVersion string              `json:"asset_version,omitempty"`
+	Data         map[string]any      `json:"data,omitempty"`
+	Database     *SiteDatabaseConfig `json:"database,omitempty"`
 }
 
 var siteIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -104,9 +116,18 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 		return nil, fmt.Errorf("%s 不再支持 [[pages]]；请在站点 index.js 中注册路由并渲染模板", tomlPath)
 	}
 
+	var database *SiteDatabaseConfig
+	if rawDB, exists := raw["database"]; exists {
+		var err error
+		database, err = parseSiteDatabaseConfig(tomlPath, rawDB)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	data := make(map[string]any, len(raw))
 	for key, value := range raw {
-		if key == "site" {
+		if key == "site" || key == "database" {
 			continue
 		}
 		if reservedPageFields[key] {
@@ -122,8 +143,130 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 			BaseURL: baseURL,
 			Default: defaultSite,
 		},
-		Data: data,
+		Data:     data,
+		Database: database,
 	}, nil
+}
+
+var databaseDSNEnvRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func parseSiteDatabaseConfig(tomlPath string, raw any) (*SiteDatabaseConfig, error) {
+	dbMap, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s [database] 必须是表", tomlPath)
+	}
+	allowed := map[string]bool{
+		"driver": true, "dsn_env": true, "max_open_conns": true,
+		"max_idle_conns": true, "conn_max_lifetime": true, "conn_max_idle_time": true,
+	}
+	keys := make([]string, 0, len(dbMap))
+	for key := range dbMap {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !allowed[key] {
+			return nil, fmt.Errorf("%s [database] 包含未知字段 %q", tomlPath, key)
+		}
+	}
+
+	driver, err := rawString(dbMap, "driver", true)
+	if err != nil {
+		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+	}
+	driver = strings.ToLower(driver)
+	switch driver {
+	case "mysql", "postgres", "sqlite":
+	default:
+		return nil, fmt.Errorf("%s [database].driver %q 无效（支持 mysql、postgres、sqlite）", tomlPath, driver)
+	}
+
+	dsnEnv, err := rawString(dbMap, "dsn_env", false)
+	if err != nil {
+		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+	}
+	if dsnEnv == "" {
+		dsnEnv = "XINFU_DB_DSN"
+	}
+	if !databaseDSNEnvRe.MatchString(dsnEnv) {
+		return nil, fmt.Errorf("%s [database].dsn_env %q 无效", tomlPath, dsnEnv)
+	}
+
+	maxOpen, ok, err := rawOptionalInt(dbMap, "max_open_conns")
+	if err != nil {
+		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+	}
+	if !ok {
+		maxOpen = 10
+	}
+	if maxOpen <= 0 {
+		return nil, fmt.Errorf("%s [database].max_open_conns 必须为正整数", tomlPath)
+	}
+	maxIdle, ok, err := rawOptionalInt(dbMap, "max_idle_conns")
+	if err != nil {
+		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+	}
+	if !ok {
+		maxIdle = 5
+	}
+	if maxIdle < 0 {
+		return nil, fmt.Errorf("%s [database].max_idle_conns 不能为负数", tomlPath)
+	}
+	if maxIdle > maxOpen {
+		return nil, fmt.Errorf("%s [database].max_idle_conns 不能大于 max_open_conns", tomlPath)
+	}
+
+	lifetime, err := rawOptionalDuration(dbMap, "conn_max_lifetime", "30m")
+	if err != nil {
+		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+	}
+	idleTime, err := rawOptionalDuration(dbMap, "conn_max_idle_time", "5m")
+	if err != nil {
+		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+	}
+	return &SiteDatabaseConfig{
+		Driver:          driver,
+		DSNEnv:          dsnEnv,
+		MaxOpenConns:    maxOpen,
+		MaxIdleConns:    maxIdle,
+		ConnMaxLifetime: lifetime,
+		ConnMaxIdleTime: idleTime,
+	}, nil
+}
+
+func rawOptionalInt(m map[string]any, key string) (int, bool, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false, nil
+	}
+	switch n := v.(type) {
+	case int64:
+		return int(n), true, nil
+	case int:
+		return n, true, nil
+	default:
+		return 0, false, fmt.Errorf("%s 必须是整数", key)
+	}
+}
+
+func rawOptionalDuration(m map[string]any, key, def string) (string, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return def, nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("%s 必须是字符串", key)
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return "", fmt.Errorf("%s %q 无效（需为非负时长，如 30m）", key, s)
+	}
+	return s, nil
 }
 
 func rawString(m map[string]any, key string, required bool) (string, error) {
@@ -279,6 +422,7 @@ func generateSite(siteDir, outDir string) error {
 		BaseURL:      src.Site.BaseURL,
 		AssetVersion: assetVersion,
 		Data:         src.Data,
+		Database:     src.Database,
 	}, "", "  ")
 	if err != nil {
 		return err
