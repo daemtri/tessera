@@ -24,22 +24,20 @@ app.get("/", function (ctx) {
     Title: "首页标题",
     Desc: "<desc>",
     Override: "passed",
+    Company: { Name: "测试公司" },
     JSONLD: { "@type": "Organization", name: "X" }
   });
 });
 app.get("/override", function (ctx) {
-  return ctx.render("home.html", { Title: "覆盖", Desc: "d", Path: "/custom", Canonical: "" });
+  return ctx.render("home.html", { Title: "覆盖", Desc: "d", Path: "/custom", Canonical: "", Company: { Name: "测试公司" } });
 });
 app.get("/api/data", function () {
-  return { company: app.data.Company.Name, base: app.baseURL, asset: app.assetVersion };
+  return { hasAppData: typeof app.data, base: app.baseURL, asset: app.assetVersion };
 });`,
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
 		c.BaseURL = "https://example.com"
 		c.AssetVersion = "abc1234567"
-		c.SiteData = map[string]any{
-			"Company": map[string]any{"Name": "测试公司"},
-		}
 	})
 
 	rec := runtimeRequest(rt, http.MethodGet, "/", "", "")
@@ -65,7 +63,7 @@ app.get("/api/data", function () {
 	}
 
 	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/data", "", ""))
-	if got["company"] != "测试公司" || got["base"] != "https://example.com" || got["asset"] != "abc1234567" {
+	if got["hasAppData"] != "undefined" || got["base"] != "https://example.com" || got["asset"] != "abc1234567" {
 		t.Fatalf("GET /api/data = %#v", got)
 	}
 
@@ -326,32 +324,31 @@ func TestNotFoundHotReload(t *testing.T) {
 
 func TestRuntimeWatcherRefreshesSiteJSON(t *testing.T) {
 	dir := writeRuntimeSite(t, map[string]string{
-		"site.json":           `{"id":"testsite","hosts":["test.local"],"base_url":"https://old.example","asset_version":"v1","data":{"Company":{"Name":"old"}}}`,
-		"templates/info.html": `{{.Company.Name}}|{{.AssetVersion}}|{{.BaseURL}}|{{.Title}}`,
+		"site.json":           `{"id":"testsite","hosts":["test.local"],"base_url":"https://old.example","asset_version":"v1"}`,
+		"templates/info.html": `{{.AssetVersion}}|{{.BaseURL}}|{{.Title}}`,
 		"index.js": `
 app.get("/", function (ctx) { return ctx.render("info.html", { Title: "t" }); });
 app.get("/api/data", function () {
-  return { company: app.data.Company.Name, base: app.baseURL, asset: app.assetVersion };
+  return { base: app.baseURL, asset: app.assetVersion };
 });`,
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
 		c.WatchInterval = 20 * time.Millisecond
 		c.BaseURL = "https://old.example"
 		c.AssetVersion = "v1"
-		c.SiteData = map[string]any{"Company": map[string]any{"Name": "old"}}
 	})
 	rt.StartWatcher()
-	if rec := runtimeRequest(rt, http.MethodGet, "/", "", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "old|v1|https://old.example|t") {
+	if rec := runtimeRequest(rt, http.MethodGet, "/", "", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v1|https://old.example|t") {
 		t.Fatalf("initial / => %d %q", rec.Code, rec.Body.String())
 	}
-	writeRuntimeFileChanged(t, dir, "site.json", `{"id":"testsite","hosts":["test.local"],"base_url":"https://new.example","asset_version":"v2","data":{"Company":{"Name":"new"}}}`, 1)
+	writeRuntimeFileChanged(t, dir, "site.json", `{"id":"testsite","hosts":["test.local"],"base_url":"https://new.example","asset_version":"v2"}`, 1)
 	waitFor(t, 3*time.Second, func() bool {
 		rec := runtimeRequest(rt, http.MethodGet, "/", "", "")
-		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "new|v2|https://new.example|t")
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "v2|https://new.example|t")
 	})
 	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/data", "", ""))
-	if got["company"] != "new" || got["base"] != "https://new.example" || got["asset"] != "v2" {
-		t.Fatalf("app.data after site.json reload = %#v", got)
+	if got["base"] != "https://new.example" || got["asset"] != "v2" {
+		t.Fatalf("site.json reload = %#v", got)
 	}
 }
 

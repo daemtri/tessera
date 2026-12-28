@@ -232,7 +232,6 @@ func (r *siteRegistry) reloadLocked() {
 		if old, ok := existingSites[meta.ID]; ok && old.dir == absDir &&
 			old.meta.BaseURL == meta.BaseURL &&
 			old.meta.AssetVersion == meta.AssetVersion &&
-			reflect.DeepEqual(old.meta.Data, meta.Data) &&
 			reflect.DeepEqual(old.meta.Databases, meta.Databases) &&
 			reflect.DeepEqual(old.meta.Database, meta.Database) {
 			site = &staticSite{meta: meta, dir: absDir, rt: old.rt}
@@ -245,7 +244,6 @@ func (r *siteRegistry) reloadLocked() {
 				WatchInterval: r.watchInterval,
 				BaseURL:       meta.BaseURL,
 				AssetVersion:  meta.AssetVersion,
-				SiteData:      meta.Data,
 				Databases:     meta.Databases,
 				Database:      meta.Database,
 			})

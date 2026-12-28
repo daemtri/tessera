@@ -1,8 +1,23 @@
 var ORG_JSONLD = '{"@context":"https://schema.org","@type":"Organization","address":{"@type":"PostalAddress","addressCountry":"CN","addressLocality":"贵阳市","addressRegion":"贵州省","streetAddress":"太慈桥街道太慈桥车水路11号中国铁建国际城A2组团地下室负1层24号"},"alternateName":"馨抚科技","description":"立足贵阳南明的企业数字化与品牌服务商，提供软件开发、系统集成、数据服务、信息技术咨询、数字营销、数字文创、企业咨询培训与会展策划服务。","foundingDate":"2026-11-09","identifier":"91520102MAKRN3DA6F","image":"https://guizhouxinfu.com/static/img/og-cover.png","logo":"https://guizhouxinfu.com/static/img/apple-touch-icon.png","name":"贵州馨抚网络科技有限公司贵阳第二分公司","parentOrganization":{"@type":"Organization","name":"贵州馨抚网络科技有限公司"},"url":"https://guizhouxinfu.com/"}';
 
+var siteData = require("./site-data");
+
+function withSiteData(data) {
+  var out = {};
+  var key;
+  for (key in siteData) {
+    if (Object.prototype.hasOwnProperty.call(siteData, key)) out[key] = siteData[key];
+  }
+  for (key in data) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) out[key] = data[key];
+  }
+  return out;
+}
+
 function page(template, data) {
+  var merged = withSiteData(data);
   return function (ctx) {
-    return ctx.render(template, data);
+    return ctx.render(template, merged);
   };
 }
 
@@ -53,13 +68,13 @@ exports.privacy = page("privacy.html", {
 });
 
 exports.notFound = function (ctx) {
-  return ctx.render("404.html", {
+  return ctx.render("404.html", withSiteData({
     Title: "页面未找到 · 馨抚科技",
     Desc: "您访问的页面不存在或已被移动。",
     BodyClass: "page-404",
     Path: "/404",
     Canonical: ""
-  }, 404);
+  }), 404);
 };
 
 exports.sitemap = function (ctx) {

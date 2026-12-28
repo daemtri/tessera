@@ -17,12 +17,6 @@ id = "testsite"
 hosts = ["test.example.com", "WWW.Test.Example.com."]
 base_url = "https://test.example.com"
 default = true
-
-[Company]
-Name = "测试公司"
-
-[[Services]]
-Title = "服务一"
 `
 
 var validTestSiteFiles = map[string]string{
@@ -115,12 +109,8 @@ func TestGenerateSiteOutputs(t *testing.T) {
 	if !versionRe.MatchString(meta.AssetVersion) {
 		t.Fatalf("site.json asset_version = %q", meta.AssetVersion)
 	}
-	if meta.Data["Company"].(map[string]any)["Name"] != "测试公司" {
-		t.Fatalf("site.json data = %#v", meta.Data)
-	}
-	services, ok := meta.Data["Services"].([]any)
-	if !ok || len(services) != 1 || services[0].(map[string]any)["Title"] != "服务一" {
-		t.Fatalf("site.json data.Services = %#v", meta.Data["Services"])
+	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"data"`) {
+		t.Fatal("site.json must not contain content data")
 	}
 
 	// 再次生成会清理旧输出中的额外文件。
@@ -222,6 +212,7 @@ func TestGenerateXinfuSite(t *testing.T) {
 		"index.js",
 		"lib/contact.js",
 		"lib/pages.js",
+		"lib/site-data.js",
 		"templates/layout.html",
 		"templates/home.html",
 		"templates/services.html",
@@ -273,12 +264,17 @@ func TestGenerateXinfuSite(t *testing.T) {
 	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"dsn"`) {
 		t.Fatal("xinfu site.json must not contain DSN value")
 	}
-	company, _ := meta.Data["Company"].(map[string]any)
-	if company["Name"] != "贵州馨抚网络科技有限公司贵阳第二分公司" {
-		t.Fatalf("xinfu site.json data.Company = %#v", company)
+	xinfuJSON := readFile(t, filepath.Join(outDir, "site.json"))
+	if strings.Contains(xinfuJSON, `"data"`) {
+		t.Fatalf("xinfu site.json must not contain content data: %s", xinfuJSON)
 	}
-	if services, ok := meta.Data["Services"].([]any); !ok || len(services) != 6 {
-		t.Fatalf("xinfu site.json data.Services = %#v", meta.Data["Services"])
+	siteDataJS := readFile(t, filepath.Join(outDir, "lib", "site-data.js"))
+	if !strings.Contains(siteDataJS, "module.exports") || !strings.Contains(siteDataJS, "贵州馨抚网络科技有限公司贵阳第二分公司") || !strings.Contains(siteDataJS, "软件定制与系统集成") {
+		t.Fatalf("xinfu lib/site-data.js content missing")
+	}
+	xinfuIndex := readFile(t, filepath.Join(outDir, "index.js"))
+	if !strings.Contains(xinfuIndex, "site-data") && !strings.Contains(readFile(t, filepath.Join(outDir, "lib", "pages.js")), `require("./site-data")`) {
+		t.Fatal("xinfu pages should require site-data module")
 	}
 }
 
@@ -356,11 +352,8 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if meta.Database != nil {
 		t.Fatalf("legacy database field should not be emitted: %#v", meta.Database)
 	}
-	if _, ok := meta.Data["database"]; ok {
-		t.Fatalf("database must not be in site.json data: %#v", meta.Data)
-	}
-	if _, ok := meta.Data["databases"]; ok {
-		t.Fatalf("databases must not be in site.json data: %#v", meta.Data)
+	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"data"`) {
+		t.Fatal("site.json must not contain content data")
 	}
 
 	explicitDir := t.TempDir()
@@ -606,6 +599,18 @@ func TestGenerateSiteInvalid(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("content-data-rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		files := map[string]string{"site.toml": base + "\n[Company]\nName = \"测试公司\"\n"}
+		for k, v := range validTestSiteFiles {
+			files[k] = v
+		}
+		writeFiles(t, dir, files)
+		if err := generateSite(dir, filepath.Join(t.TempDir(), "out")); err == nil {
+			t.Fatal("expected error for top-level content data in site.toml")
+		}
+	})
 
 	t.Run("missing-index", func(t *testing.T) {
 		dir := makeValidTestSite(t)

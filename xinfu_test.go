@@ -26,7 +26,7 @@ func TestXinfuPagesAndRoutes(t *testing.T) {
 	}{
 		{"/", []string{"黔ICP备2026025921号-1", `class="page-home"`, "馨抚科技 · 让技术有温度"}, nil},
 		{"/services", []string{`class="page-services"`, "服务矩阵"}, nil},
-		{"/about", []string{`class="page-about"`, "关于我们"}, nil},
+		{"/about", []string{`class="page-about"`, "关于我们", "91520102MAKRN3DA6F"}, nil},
 		{"/scope", []string{`class="page-scope"`, "经营范围"}, nil},
 		{"/contact", []string{`class="page-contact"`, "提交成功", "1 年", "自动删除", "保存"}, []string{"不会保存", "不保存留言", "仅用于提交时的即时校验", "不会用于后续联系", "会尽快与您联系", "已记录"}},
 		{"/privacy", []string{`class="page-privacy"`, "办公地址", "负责人", "1 年", "到期自动删除", "查阅", "更正", "删除", "保存期限"}, []string{"提交项目咨询或隐私请求", "通过联系页面", "通过本网站", "不会保存", "不保存留言", "仅用于提交时的即时校验"}},
@@ -103,7 +103,7 @@ func TestXinfuPagesAndRoutes(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
 		t.Fatalf("css => %d cache=%q", rec.Code, rec.Header().Get("Cache-Control"))
 	}
-	for _, target := range []string{"/index.js", "/lib/contact.js", "/lib/pages.js", "/templates/home.html", "/templates/privacy.html", "/site.json", "/static/"} {
+	for _, target := range []string{"/index.js", "/lib/contact.js", "/lib/pages.js", "/lib/site-data.js", "/templates/home.html", "/templates/privacy.html", "/site.json", "/static/"} {
 		if rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", target, nil); rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s => %d, want 404", target, rec.Code)
 		}

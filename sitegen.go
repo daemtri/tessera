@@ -39,7 +39,6 @@ type SiteDatabaseConfig struct {
 
 type SiteSource struct {
 	Site      SiteMeta
-	Data      map[string]any
 	Databases map[string]*SiteDatabaseConfig
 }
 
@@ -49,17 +48,11 @@ type SiteRuntimeMeta struct {
 	Default      bool                           `json:"default"`
 	BaseURL      string                         `json:"base_url,omitempty"`
 	AssetVersion string                         `json:"asset_version,omitempty"`
-	Data         map[string]any                 `json:"data,omitempty"`
 	Databases    map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
 	Database     *SiteDatabaseConfig            `json:"database,omitempty"`
 }
 
 var siteIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-
-var reservedPageFields = map[string]bool{
-	"Title": true, "Desc": true, "Path": true, "Canonical": true, "BaseURL": true,
-	"AssetVersion": true, "BodyClass": true, "JSONLD": true, "Year": true, "OGImage": true,
-}
 
 func loadSiteSource(siteDir string) (*SiteSource, error) {
 	tomlPath := filepath.Join(siteDir, "site.toml")
@@ -123,16 +116,16 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	data := make(map[string]any, len(raw))
-	for key, value := range raw {
+	var extra []string
+	for key := range raw {
 		if key == "site" || key == "database" || key == "databases" {
 			continue
 		}
-		if reservedPageFields[key] {
-			return nil, fmt.Errorf("%s 顶层字段 %q 与模板保留字段冲突", tomlPath, key)
-		}
-		data[key] = value
+		extra = append(extra, key)
+	}
+	if len(extra) > 0 {
+		sort.Strings(extra)
+		return nil, fmt.Errorf("%s 不支持顶层站点数据 %q；site.toml 仅用于 Go 站点配置，内容数据请放在站点 JS 模块中（如 lib/site-data.js）", tomlPath, extra[0])
 	}
 
 	return &SiteSource{
@@ -142,7 +135,6 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 			BaseURL: baseURL,
 			Default: defaultSite,
 		},
-		Data:      data,
 		Databases: databases,
 	}, nil
 }
@@ -528,7 +520,6 @@ func generateSite(siteDir, outDir string) error {
 		Default:      src.Site.Default,
 		BaseURL:      src.Site.BaseURL,
 		AssetVersion: assetVersion,
-		Data:         src.Data,
 		Databases:    src.Databases,
 	}, "", "  ")
 	if err != nil {

@@ -2,8 +2,8 @@
 
 贵州馨抚网络科技有限公司贵阳第二分公司企业官网。项目采用**站点 JS 驱动页面渲染 + Go 多站点静态资源托管 + 常驻站点 JS 运行时 + GORM 数据库**架构：
 
-- 每个站点拥有独立源码目录 `sites/<id>/`（`site.toml`、根目录 `index.js`、服务端 JS 模块、`templates/`、`static/`、可选 `public/`），不共享模板；
-- Go **不再在构建期渲染页面模板**，也不再生成 `[[pages]]` 页面、`sitemap.xml`、`robots.txt`；构建器只负责打包/复制 `index.js`、JS 模块、模板、静态资源并生成 `site.json`（含站点数据、资源版本与脱敏数据库配置）；
+- 每个站点拥有独立源码目录 `sites/<id>/`（`site.toml`、根目录 `index.js`、服务端 JS 模块、`templates/`、`static/`、可选 `public/`），不共享模板；`site.toml` **只存 Go 侧站点配置**（`[site]` 与 `[databases.<name>]`），页面内容数据（Company/Services/Interests 等）放在站点 JS 模块 `lib/site-data.js`，由 JS 路由合并后传给 `ctx.render`；
+- Go **不再在构建期渲染页面模板**，也不再生成 `[[pages]]` 页面、`sitemap.xml`、`robots.txt`；构建器只负责打包/复制 `index.js`、JS 模块、模板、静态资源并生成 `site.json`（含站点路由/资源版本/脱敏数据库配置，不含页面内容数据）；
 - 宿主启动时为每个站点加载一次根目录 `index.js` 并保持常驻 goja runtime；由 JS 在加载阶段注册 HTTP 路由、`app.notFound`、定时任务与静态文件目录；
 - 页面（如首页、服务、关于、隐私、404）全部由 `index.js` 注册的路由处理器执行逻辑并调用 Go 提供的模板引擎方法 `ctx.render(templateName, data[, status])` 渲染 `templates/*.html`；
 - 站点可以是纯静态文件（`index.js` 只调用 `app.static`），也可以是带动态路由/定时任务的站点；处理器、notFound 与定时任务支持 `async`/`await` 和 Promise，可访问 GORM 风格的 `app.db`（MySQL/PostgreSQL/SQLite，事务与链式 CRUD）；
@@ -14,7 +14,7 @@
 > - 网站中的企业名称、统一社会信用代码、类型、负责人、成立日期、经营场所与经营范围，均依据用户提供的营业执照（副本）整理。
 > - 服务内容严格对应登记经营范围：**24 项一般项目 + 6 项许可项目**。许可项目仅标注“经相关部门批准后方可开展”，不宣称已取得相应许可。
 > - 营业执照未提供电话、邮箱与网址，因此网站**没有编造**这些信息；联系渠道为“办公地址 + 负责人 + 在线提交表单 + 高德地图搜索链接”。上线前如需补充，请修改站点配置/模板/页面模块后重新生成站点。
-> - ICP 备案号为 **黔ICP备2026025921号-1**（配置于 `sites/guizhouxinfu/site.toml` 的 `[Company].ICP`），在所有页面页脚显示并链接至工信部备案系统 `https://beian.miit.gov.cn/`。
+> - ICP 备案号为 **黔ICP备2026025921号-1**（配置于 `sites/guizhouxinfu/lib/site-data.js` 的 `Company.ICP`），在所有页面页脚显示并链接至工信部备案系统 `https://beian.miit.gov.cn/`。
 > - 网站未虚构客户案例、成立年限、团队规模或资质证书。
 > - 在线表单提交后会把您填写的咨询信息保存到本网站运行服务器上的 SQLite 数据库（`/mnt/app/website/data/contact.db`），仅用于回应咨询与业务沟通；保存期限为 1 年，到期自动删除。联系页与隐私说明已同步披露收集字段、用途、保存期限及查阅/更正/删除权利，详见第 11 节。
 
@@ -22,22 +22,22 @@
 
 ## 1. 功能与技术特点
 
-- **构建器不渲染页面**：`site.toml` 只保留 `[site]` 与顶层数据；`templates/**`、`static/**`、可选 `public/**` 与 JS 模块按约定复制到产物；不再构建期生成页面 HTML、`sitemap.xml`、`robots.txt`。
+- **构建器不渲染页面**：`site.toml` 只保留 Go 侧配置 `[site]` 与可选 `[databases.<name>]`，拒绝顶层内容数据；`templates/**`、`static/**`、可选 `public/**` 与 JS 模块（含 `lib/site-data.js`）按约定复制到产物；不再构建期生成页面 HTML、`sitemap.xml`、`robots.txt`。
 - **常驻站点 JS 运行时**：每站点一个独立 goja runtime + 单事件循环；宿主启动时执行站点根目录 `index.js` 一次；全局变量、模块缓存与内存状态跨请求保留；站点间完全隔离。
 - **JS 注册能力**：
   - 静态目录：`app.static(prefix, dir)`
   - HTTP 路由：`app.get/post/put/patch/delete/head/options/any(path, handler)`
   - 404 兜底：`app.notFound(handler)`
   - 定时任务：`app.every(ms, handler)` 与 5 段 `app.cron("分 时 日 月 周", handler)`
-  - 站点数据/信息：`app.data`（`site.json.data` 的 JS 副本）、`app.baseURL`、`app.assetVersion`
+  - 站点信息：`app.baseURL`、`app.assetVersion`（内容数据通过站点 JS 模块 `require("./lib/site-data")` 使用，不再提供 `app.data`）
   - 数据库：`app.db`（配置了 `[databases.<name>]` 或兼容 `[database]` 的站点存在）
 - **async/await 与 Promise**：路由处理器、`app.notFound`、`app.every`/`app.cron` 回调都可以是 `async` 函数或返回原生 Promise；同一站点 JS 仍在单事件循环串行执行，数据库 I/O 在 Go worker goroutine 中运行，等待期间不会阻塞其他请求；每次处理器/定时任务总超时 2 秒（包含所有 `await` 与数据库查询），超时取消查询并忽略宿主旧结果；热重载/Stop 取消在途宿主操作与数据库查询并等待请求收尾。
 - **GORM 多连接与读写分离**：`site.toml` 用 `[databases.<name>]` 配置多个命名连接（旧 `[database]` 兼容为默认连接），每个连接独立驱动/DSN/连接池与可选 `read_dsn_envs` 只读副本；`app.db` 是可调用函数对象，支持默认连接代理、`app.db("name")`/`app.db.name`、显式 `.read`/`.write` 句柄；读操作（`find/first/count/pluck/raw`）轮询只读池，全部失败回退主库并记录 WARN；写操作与事务始终走主库；支持 MySQL、PostgreSQL、纯 Go SQLite（`CGO_ENABLED=0` 可构建）；DSN 只从环境变量读取，延迟建池，缺 env/连接失败不影响静态页面与其他连接。
-- **运行时模板引擎**：Go 提供 `ctx.render(templateName, data[, status])`，使用 `html/template` 从站点 runtime 的 `templates/` 渲染；自动合并站点数据与 `BaseURL/AssetVersion/Year/Path/Canonical/OGImage` 基础变量；`JSONLD` 自动按安全 JS 注入；支持默认/自定义状态码（200–599）与 HTML 自动转义。
+- **运行时模板引擎**：Go 提供 `ctx.render(templateName, data[, status])`，使用 `html/template` 从站点 runtime 的 `templates/` 渲染；自动合并 `BaseURL/AssetVersion/Year/Path/Canonical/OGImage` 基础变量与处理器传入的 `data`（页面内容数据由 JS 模块合并传入）；`JSONLD` 自动按安全 JS 注入；支持默认/自定义状态码（200–599）与 HTML 自动转义。
 - **相对模块加载**：`require("./lib/contact")` 仅加载站点内相对 `.js` 文件（自动补 `.js` 或目录 `index.js`），支持 CommonJS 语义、模块缓存与循环引用；仅在加载阶段可用；不暴露 `fs`、网络、`process` 或 Node 内置模块。
 - **自动热重载**：每站点后台轮询 `index.js`、依赖模块、`templates/**` 与 `site.json`（默认 1 秒）；变化时构建全新 runtime，成功才替换并停止旧定时任务与旧数据库连接池（先停旧再启新）；失败保留旧 runtime 与旧状态。未知 Host 触发站点目录重扫（默认最多每秒一次），新站点免重启发现。
 - **静态文件安全**：静态目录完全由 JS 注册；`os.OpenRoot` 阻止路径穿越与符号链接逃逸；拒绝目录列表；`site.json`、根 `index.js`、`templates/`、`lib/` 等 `public/` 之外的所有服务端文件永不静态暴露；`/api`、`/api/*` 不进入静态回退。
-- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`/`[databases]` 与根 `index.js`，复制模板/静态/JS 模块并生成 `site.json`（含 `base_url`、`asset_version`、`data` 与脱敏 `databases`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
+- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`（`[site]`/`[databases]`，拒绝内容数据）、根 `index.js`，复制模板/静态/JS 模块（含 `lib/site-data.js`）并生成 `site.json`（含 `base_url`、`asset_version` 与脱敏 `databases`，不含 `data`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
 - **联系表单持久化**：`sites/guizhouxinfu/lib/contact.js` 以 `async` 处理器注册 `POST /api/contact`，校验后写入 SQLite 表 `contact_messages` 并返回 `XF-YYYYMMDD-XXXXXX` 参考编号；16KB 按 UTF-8 字节计算；蜜罐/校验失败不写库；数据库失败返回 500 文案；每日 cron 自动清理超过 1 年的记录；不记录 IP/User-Agent。
 - **安全与性能**：CSP 等安全响应头；文本响应自动 gzip；渲染页面默认 `Cache-Control: no-cache`；带内容指纹的 CSS/JS 长期缓存；HTTP→HTTPS 301/308 重定向（`/api/healthz` 豁免）。
 - **SEO**：页面模板由 JS 传入 `Title/Desc/Canonical/JSONLD` 等；`/sitemap.xml`、`/robots.txt` 由站点 JS 路由动态输出（馨抚站点示例）。
@@ -73,7 +73,7 @@
 ```text
 .
 ├── main.go                      # 入口：参数（含 -generate/-out/-sites-dir）、HTTP 服务、SSL 协程、优雅关闭
-├── sitegen.go                   # 站点打包器：site.toml/[databases] 校验、模板/静态/JS 模块复制、site.json（data/asset_version/databases）
+├── sitegen.go                   # 站点打包器：site.toml/[databases] 校验、模板/静态/JS 模块复制、site.json（asset_version/databases）
 ├── runtime.go                   # 常驻站点 runtime：事件循环、app 注册、路由、ctx/响应、静态目录、定时任务、热重载
 ├── async.go                     # Promise/async 操作生命周期、2 秒超时/取消、DB Promise 桥接、async 上下文跟踪
 ├── db.go                        # 每站点多命名数据库连接管理器、主库/只读连接池、轮询与回退、延迟打开/关闭
@@ -94,11 +94,12 @@
 │   └── fetch-fonts.mjs          # 按站点实际用字抓取并生成字体子集（需 Node 18+ 与外网，仅维护字体时使用）
 ├── sites/
 │   └── guizhouxinfu/            # 独立站点源（不与其他站点共享模板）
-│       ├── site.toml            # [site] 元数据 + [databases.main] + 顶层站点数据（无 [[pages]]）
+│       ├── site.toml            # 仅 Go 配置：[site] 元数据 + [databases.main]（无内容数据）
 │       ├── index.js             # 服务端 JS 唯一入口（站点根目录，必须存在）
 │       ├── lib/
 │       │   ├── contact.js       # 联系表单 async 处理：校验、SQLite 持久化、1 年清理
-│       │   └── pages.js         # 页面/404/sitemap/robots 路由元数据与处理器
+│       │   ├── pages.js         # 页面/404/sitemap/robots 路由元数据与处理器（require site-data）
+│       │   └── site-data.js     # 页面内容数据（Company/Services/Interests 等，JS 模块）
 │       ├── templates/           # 页面模板（layout.html 与各页面 .html）
 │       └── static/              # css/js/fonts/img（生成到 public/static）
 ├── docs/superpowers/            # 设计文档与实现计划
@@ -116,11 +117,12 @@
 ├── data/                          # SSL 状态（ssl-state.json、acme-account.key）与联系表单 SQLite（contact.db、WAL 文件）
 └── sites/
     └── guizhouxinfu/
-        ├── site.json              # id/hosts/default/base_url/asset_version/data/databases(脱敏)
+        ├── site.json              # id/hosts/default/base_url/asset_version/databases(脱敏)
         ├── index.js               # 服务端 JS 入口（永不静态暴露）
         ├── lib/
         │   ├── contact.js         # 服务端模块
-        │   └── pages.js           # 页面路由处理器与元数据
+        │   ├── pages.js           # 页面路由处理器与元数据
+        │   └── site-data.js       # 页面内容数据模块
         ├── templates/             # Go html/template 模板（供 ctx.render 使用，永不静态暴露）
         │   ├── layout.html
         │   ├── home.html
@@ -158,7 +160,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 打开 <http://127.0.0.1:18086>。也可以使用构建产物：
 
 ```powershell
-.\build.ps1 -Version 1.6.0
+.\build.ps1 -Version 1.7.0
 .\dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
 ```
 
@@ -167,14 +169,14 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 ### 4.2 生成器行为
 
 - 输出结构：
-  - `site.json`：`id`、`hosts`、`default`、`base_url`、`asset_version`、`data`（`site.toml` 顶层数据的 JSON，不含数据库配置），配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；
-  - 站点根 `index.js` 与所有服务端 JS 模块（站点源中除 `templates/`、`static/`、`public/` 外的 `.js`，保持相对路径，拒绝符号链接/特殊文件）；
+  - `site.json`：`id`、`hosts`、`default`、`base_url`、`asset_version`，配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；不包含页面内容数据 `data`；
+  - 站点根 `index.js` 与所有服务端 JS 模块（站点源中除 `templates/`、`static/`、`public/` 外的 `.js`，如 `lib/pages.js`、`lib/site-data.js`、`lib/contact.js`，保持相对路径，拒绝符号链接/特殊文件）；
   - `templates/**`：原样复制（可不存在/为空；只允许普通 `.html` 文件，发现非 `.html`/符号链接/特殊文件报错）；
   - `public/**`：源 `static/**` 复制到 `public/static/**`（若存在），可选源 `public/**` 原样复制到 `public/**`（若存在）；两源输出路径冲突报错；
   - 不生成页面 HTML、`sitemap.xml`、`robots.txt`（由站点 JS 路由或源 `public/` 提供）。
 - `asset_version`：完成复制后对 `public/**` 全部文件按相对路径排序计算 SHA-256 前 10 位十六进制，写入 `site.json`；模板通过 `{{.AssetVersion}}` 使用。
-- 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]` 报错并提示改用 JS 路由与模板渲染。
-- 校验：非法/重复 Host、`base_url` 非法或末尾 `/`、保留字段冲突、TOML 未知 `[site]`/`[databases.<name>]` 字段、driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
+- 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]` 或顶层内容数据（如 `Company`/`Services`/`Interests`）报错并提示内容数据放在站点 JS 模块中。
+- 校验：非法/重复 Host、`base_url` 非法或末尾 `/`、顶层内容数据、TOML 未知 `[site]`/`[databases.<name>]` 字段、driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
 - 输出使用临时目录替换旧输出，失败保留旧输出；输出根目录权限 `0755`（Unix）。
 - 生成模式不读取 `config.toml`、不读取环境变量/凭证、不连接数据库、不启动 HTTP、不访问网络。
 
@@ -182,7 +184,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 
 ## 5. 站点源格式 `site.toml`
 
-`site.toml` 包含 `[site]` 元数据、可选的 `[databases.<name>]` 数据库配置与顶层站点数据（供 `app.data` 与模板自动合并使用），不再有 `[[pages]]`：
+`site.toml` **只给 Go 使用**，仅包含 `[site]` 元数据与可选的 `[databases.<name>]` 数据库配置，不再有 `[[pages]]`，也**不承载页面内容数据**：
 
 ```toml
 [site]
@@ -204,27 +206,29 @@ default = true                      # 可选；多连接时指定 app.db 默认�
 # [databases.analytics]             # 其他命名连接
 # driver = "postgres"
 # dsn_env = "ANALYTICS_DB_DSN"
-
-[Company]
-Name = "贵州馨抚网络科技有限公司贵阳第二分公司"
-ICP = "黔ICP备2026025921号-1"
-# ... 其他公司字段
-
-[[Services]]
-ID = "software"
-Title = "软件定制与系统集成"
-# ... Steps、Principles、Values、BrandChars、ScopeGroups 等顶层数据
 ```
+
+页面内容数据（Company、Services、Interests、Principles、Values、BrandChars、ScopeGroups、Steps、ScopeRaw、Licensed、MapURL、GeneralCount、LicensedCount 等）放在站点 JS 模块，例如 `sites/guizhouxinfu/lib/site-data.js`：
+
+```js
+// sites/guizhouxinfu/lib/site-data.js
+module.exports = {
+  Company: { Name: "贵州馨抚网络科技有限公司贵阳第二分公司", ICP: "黔ICP备2026025921号-1", /* ... */ },
+  Services: [/* ... */],
+  Interests: [/* ... */]
+};
+```
+
+`lib/pages.js` 通过 `require("./site-data")` 读取内容数据，并在每个页面（含 404）调用 `ctx.render(template, withSiteData(data), status)` 时合并传入；模板通过 `{{.Company.Name}}`、`{{range .Services}}` 等访问 JS 传入的数据。Go 生成器只复制 JS 模块，不解析/不注入内容数据，也不再提供 `app.data`。
 
 约束说明：
 
-- `[site]` 只允许 `id`、`hosts`、`base_url`、`default`；未知字段报错；出现 `[[pages]]` 报错。
-- `[databases.<name>]` 允许字段：`driver`（必填）、`dsn_env`、`read_dsn_envs`、`default`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 与 `read_dsn_envs` 每项需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，`read_dsn_envs` 非空且不重复；连接名需匹配 `^[a-z][a-z0-9_]{0,31}$` 且不能是保留名（`table/raw/exec/transaction/read/write/connection/name/length/prototype/constructor/call/apply/bind/arguments/caller/toString/valueOf/hasOwnProperty/__proto__`）。`[databases]` 不进入 `app.data`/模板数据。
+- `[site]` 只允许 `id`、`hosts`、`base_url`、`default`；未知字段报错；出现 `[[pages]]` 报错；出现任何顶层内容数据键报错（提示放入站点 JS 模块）。
+- `[databases.<name>]` 允许字段：`driver`（必填）、`dsn_env`、`read_dsn_envs`、`default`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 与 `read_dsn_envs` 每项需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，`read_dsn_envs` 非空且不重复；连接名需匹配 `^[a-z][a-z0-9_]{0,31}$` 且不能是保留名（`table/raw/exec/transaction/read/write/connection/name/length/prototype/constructor/call/apply/bind/arguments/caller/toString/valueOf/hasOwnProperty/__proto__`）。
 - 默认连接：`[database]` 旧格式等价于名为 `default` 的默认连接（允许 `read_dsn_envs`，不允许 `default` 字段），不能与 `[databases]` 同时出现；`[databases]` 仅一个连接且未写 `default` 时自动成为默认（显式 `default = false` 则不自动）；多个 `default=true` 报错；多个连接均未设置 default 时允许存在但无默认连接。
 - `site.json` 输出 `databases` 脱敏映射；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
 - `hosts` 至少一项，必须是不带协议/端口/通配符的合法域名，自动转小写并去末尾 `.`，重复报错。
-- 顶层数据键不能与模板保留字段冲突：`Title, Desc, Path, Canonical, BaseURL, AssetVersion, BodyClass, JSONLD, Year, OGImage`。
-- 页面路由、页面标题/描述/JSON-LD、模板选择全部在站点 JS（如 `lib/pages.js`）中定义；模板通过 `{{.Company.Name}}`、`{{range .Services}}` 等访问站点数据与页面数据。
+- 页面路由、页面标题/描述/JSON-LD、模板选择与内容数据全部在站点 JS（`lib/pages.js`、`lib/site-data.js`）中定义；模板通过 `{{.Company.Name}}`、`{{range .Services}}` 等访问 JS 合并传入的数据。
 
 ---
 
@@ -265,11 +269,11 @@ app.notFound(pages.notFound);
 
 所有注册方法仅在加载阶段可用；加载完成后在处理器或定时任务中再次调用会抛错。
 
-#### `app.data`、`app.baseURL`、`app.assetVersion`
+#### `app.baseURL`、`app.assetVersion`
 
-- `app.data`：`site.json.data` 的 JS 对象副本（来自 `site.toml` 顶层数据）；JS 修改不会回写 Go 模板数据。
 - `app.baseURL`：`site.json.base_url` 字符串。
 - `app.assetVersion`：`site.json.asset_version` 字符串。
+- 不再提供 `app.data`：页面内容数据归站点 JS 模块所有（如 `require("./lib/site-data")`），不再由 `site.toml`/`site.json` 注入。
 
 #### 静态目录：`app.static(prefix, dir)`
 
@@ -338,9 +342,8 @@ app.notFound(pages.notFound);
 - `data` 可选 JS 对象（省略/`undefined`/`null` 视为空对象；非对象返回 500 错误并记录 ERROR）。
 - `status` 可选，默认 200；提供时必须是 `200..599` 整数（如 404 页面传 404）。
 - 模板数据合并顺序（后者覆盖前者）：
-  1. `site.json.data` 站点数据；
-  2. 自动基础变量：`BaseURL`=`site.json.base_url`；`AssetVersion`=`site.json.asset_version`；`Year`=服务器当前年份；`Path`=请求 `ctx.path`；`Canonical`=`BaseURL + Path`（`BaseURL` 为空时为 `Path`）；`OGImage`=`BaseURL + "/static/img/og-cover.png"`（`BaseURL` 为空时为 `/static/img/og-cover.png`）；
-  3. 处理器传入的 `data`。
+  1. 自动基础变量：`BaseURL`=`site.json.base_url`；`AssetVersion`=`site.json.asset_version`；`Year`=服务器当前年份；`Path`=请求 `ctx.path`；`Canonical`=`BaseURL + Path`（`BaseURL` 为空时为 `Path`）；`OGImage`=`BaseURL + "/static/img/og-cover.png"`（`BaseURL` 为空时为 `/static/img/og-cover.png`）；
+  2. 处理器传入的 `data`（站点内容数据由 JS 模块如 `lib/site-data.js` 合并后通过 `data` 传入）。
 - `JSONLD` 字段：若存在且非 null，字符串原样转为 `template.JS`，对象/数组经 JSON 序列化后转为 `template.JS` 注入 `<script type="application/ld+json">`；其他字段保持 `html/template` 自动转义。
 - 默认响应：`Content-Type: text/html; charset=utf-8`、`Cache-Control: no-cache`；模板执行错误记录 ERROR 并返回 500 JSON `接口处理失败`。
 - 模板文件不在静态目录中，不会被静态访问；模板变更由站点 watcher 监视并触发热重载（成功替换，解析失败保留旧 runtime/旧页面）。
@@ -393,7 +396,7 @@ exports.sitemap = function (ctx) {
 - 未知 Host 触发站点目录重扫，最多每 1 秒一次（并发未知 Host 共享一次扫描）：
   - 扫描/加载/停止新站点 runtime 在 registry 写锁外执行，不阻塞已有 Host 的请求；
   - 发现新站点目录时加载其 runtime（成功或失败均建立 Host 映射；失败站点可按文件变化热重载恢复）；
-  - 已存在且 `site.json`（含 `base_url`/`asset_version`/`data`/`databases` 及兼容旧 `database`）与目录未变的站点保留当前 runtime 与内存状态，不会因重扫重置；数据库配置变化会重建 runtime 并使用新连接池；
+  - 已存在且 `site.json`（含 `base_url`/`asset_version`/`databases` 及兼容旧 `database`）与目录未变的站点保留当前 runtime 与内存状态，不会因重扫重置；数据库配置变化会重建 runtime 并使用新连接池；
   - 被删除的站点停止 runtime、定时任务与 watcher 并从映射移除；
   - `site.json` 严格校验：`id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，`hosts` 非空且为合法非通配符域名；重复 `id`/重复 Host/多个 `default=true` 先到生效并记录 ERROR；无效站点记录 ERROR 并跳过，不创建泄漏 runtime；
   - 未匹配 Host 且有默认站点时使用默认站点，否则静态请求 404、`/api/*` 404 JSON。
@@ -454,8 +457,8 @@ const out = await app.db.transaction(async function (tx) {
 ### 7.1 一键构建（推荐）
 
 ```powershell
-# Windows PowerShell（在项目根目录执行；默认版本 1.6.0）
-.\build.ps1 -Version 1.6.0
+# Windows PowerShell（在项目根目录执行；默认版本 1.7.0）
+.\build.ps1 -Version 1.7.0
 ```
 
 脚本会：
@@ -474,11 +477,11 @@ const out = await app.db.transaction(async function (tx) {
 
 ```bash
 # 当前平台二进制
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.6.0" -o xinfu-site .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.7.0" -o xinfu-site .
 
 # Linux amd64 交叉编译
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags "-s -w -X main.version=1.6.0" -o dist/xinfu-site-linux-amd64 .
+  go build -trimpath -ldflags "-s -w -X main.version=1.7.0" -o dist/xinfu-site-linux-amd64 .
 
 # 生成站点
 ./xinfu-site -generate sites/guizhouxinfu -out dist/sites/guizhouxinfu
@@ -573,11 +576,11 @@ default = true
 
 无需修改 Go 二进制：
 
-1. 新建独立目录 `sites/<id>/`：`site.toml`（`[site]` + 可选 `[databases.<name>]` + 顶层数据）、根 `index.js`、可选 JS 模块、可选 `templates/*.html`、可选 `static/**`（→ `public/static/**`）与可选 `public/**`（静态文件）。
+1. 新建独立目录 `sites/<id>/`：`site.toml`（仅 Go 配置：`[site]` + 可选 `[databases.<name>]`）、根 `index.js`、可选 JS 模块（含内容数据模块如 `lib/site-data.js`）、可选 `templates/*.html`、可选 `static/**`（→ `public/static/**`）与可选 `public/**`（静态文件）。
 2. 纯静态站点：`index.js` 只需 `app.static("/", "public");`；动态站点在 `index.js` 注册路由，用 `ctx.render` 渲染模板，可按需注册 `app.every`/`app.cron`/`app.notFound`；需要数据库时在 `site.toml` 添加 `[databases.<name>]`（可按需配置 `read_dsn_envs`），在服务器环境变量中提供主库/只读 DSN，并在 `index.js`/模块中使用 `async`/`await` + `app.db` / `app.db("name")` / `.read` / `.write`。
 3. 生成并上传：
    ```powershell
-   .\build.ps1 -Version 1.6.0
+   .\build.ps1 -Version 1.7.0
    # 或仅生成该站点：
    go run . -generate sites\<id> -out dist\sites\<id>
    ```
@@ -592,10 +595,10 @@ default = true
 ## 10. 站点数据流
 
 ```text
-sites/<id>/site.toml([site]+[databases.<name>]+数据) + templates/ + static/ + public/ + index.js + lib/*.js
+sites/<id>/site.toml([site]+[databases.<name>]) + templates/ + static/ + public/ + index.js + lib/*.js(含 site-data.js)
         │  xinfu-site -generate sites/<id> -out <out>
         ▼
-<out>/site.json{id,hosts,default,base_url,asset_version,data,databases(脱敏)}
+<out>/site.json{id,hosts,default,base_url,asset_version,databases(脱敏)}
       + index.js + JS 模块 + templates/ + public/{static/**, ...}
         │  部署到 <sites-root>/<id>/；主库/只读 DSN 通过环境变量注入（默认 XINFU_DB_DSN 等）
         ▼
@@ -604,8 +607,8 @@ sites/<id>/site.toml([site]+[databases.<name>]+数据) + templates/ + static/ + 
         │  databases 配置仅保存元数据，首次 DB 操作才惰性打开各连接的主库/只读 GORM 池
         ▼
 请求 → Host 匹配站点 → 路由处理器（单事件循环 + goja；同步或 async/Promise）
-        │  ctx.render(template, data[, status]) → Go html/template
-        │  app.data + 自动 BaseURL/AssetVersion/Year/Path/Canonical/OGImage + data
+        │  require("./lib/site-data") 合并内容数据 → ctx.render(template, data[, status]) → Go html/template
+        │  自动 BaseURL/AssetVersion/Year/Path/Canonical/OGImage + JS 传入 data
         │  await app.db... → 读轮询只读池/失败回退主库；写/事务走主库 → 事件循环 resolve/reject Promise
         ▼
 HTML/JSON 响应；未命中路由/静态 → app.notFound → 404.html 或根静态 404.html/纯文本 404
@@ -747,13 +750,13 @@ set -a; . /mnt/app/website/aliyun.env; set +a
 
 部署/升级步骤：
 
-1. 本地执行 `.\build.ps1 -Version 1.6.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含脱敏 `databases.main`，无 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
+1. 本地执行 `.\build.ps1 -Version 1.7.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含脱敏 `databases.main`、无 `data` 与 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`lib/site-data.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
 2. 上传 `dist/xinfu-site-linux-amd64` 与站点包到服务器，替换二进制并将站点产物放到 `/mnt/app/website/sites/<id>/`。
 3. 如首次启用 `[sites]`：在 `/mnt/app/website/config.toml` 增加 `[sites] root = "sites"`（保留原有 `[acme]`、`[alb]`、`[[certificates]]` 不变）。
 4. 配置数据库环境变量：在 `/mnt/app/website/aliyun.env`（0600）添加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（已存在则不重复添加；不要输出/提交文件内容）；若站点配置了 `read_dsn_envs` 或额外命名连接，同时添加对应只读/额外连接 DSN 环境变量；确认 `data/` 目录对运行用户可写（systemd `ReadWritePaths=/mnt/app/website/data`）。
 5. `systemctl restart xinfu-site`，确认服务 active、日志无配置/站点/SSL/JS/模板/数据库错误。
 6. 验证：
-   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.6.0`；
+   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.7.0`；
    - `/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200 动态渲染；`/nope` 为模板渲染的自定义 404；HTTP 返回 301 到 HTTPS；
    - `/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案；
    - `/sitemap.xml` 与 `/robots.txt` 由 JS 路由返回正确内容/Content-Type；
@@ -831,8 +834,9 @@ server {
 
 ## 14. 内容维护
 
-- **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点数据**：编辑 `sites/guizhouxinfu/site.toml`（无 `[[pages]]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点。
+- **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点内容数据**：编辑 `sites/guizhouxinfu/lib/site-data.js`（JS 模块，不再放 `site.toml`）。`site.toml` 只保留 Go 配置（`[site]`、`[databases.*]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点；开发时也可依赖 JS 模块热重载（约 1 秒）。
 - **修改页面文案/结构**：编辑 `sites/guizhouxinfu/templates/*.html`（`layout.html` 为公共片段）；模板在运行时通过 `ctx.render` 渲染，修改模板文件后热重载生效（约 1 秒），生产建议重新生成上传。
+- **修改页面路由/页面数据**：`lib/pages.js` 负责路由处理器、标题/描述/JSON-LD 与 `withSiteData` 合并；页面内容数据统一维护在 `lib/site-data.js`，由 `lib/pages.js` `require("./site-data")` 后在每个 `ctx.render` 调用中传入（含 404 页面）。
 - **修改页面路由/标题/描述/JSON-LD**：编辑 `sites/guizhouxinfu/lib/pages.js`，在 `index.js` 中注册/调整路由；sitemap/robots 也由该模块生成。
 - **修改颜色 / 间距 / 响应式**：`sites/guizhouxinfu/static/css/site.css` 顶部设计令牌（`:root`）。主要色值：松柏绿 `#122C25`、暖纸 `#F4EFE5`、柿子橙 `#E2643C`、珊瑚橙深色文字 `#D65B36` / `#A63F1E`。
 - **修改前端交互/表单校验**：`sites/guizhouxinfu/static/js/site.js`；服务端表单规则与 SQLite 写入/清理在 `sites/guizhouxinfu/lib/contact.js`，两端需保持一致；隐私说明在 `templates/privacy.html`，联系页文案在 `templates/contact.html`，页面 metadata 在 `lib/pages.js`，修改留资/保留策略时需同步更新。
@@ -846,7 +850,7 @@ server {
   node scripts/fetch-fonts.mjs
   ```
 
-  脚本会扫描 `sites/guizhouxinfu/templates/`、`sites/guizhouxinfu/static/js/` 与 `sites/guizhouxinfu/site.toml` 的用字，访问 Google Fonts 下载 woff2 子集并重写 `sites/guizhouxinfu/static/css/fonts.css`。未重新生成时缺失字符会回退到系统宋体/黑体；生成字体会改变静态资源哈希，请随后重新生成站点。
+  脚本会扫描 `sites/guizhouxinfu/templates/`、`sites/guizhouxinfu/static/js/` 与 `sites/guizhouxinfu/lib/` 的用字，访问 Google Fonts 下载 woff2 子集并重写 `sites/guizhouxinfu/static/css/fonts.css`。未重新生成时缺失字符会回退到系统宋体/黑体；生成字体会改变静态资源哈希，请随后重新生成站点。
 - **字体许可**：Noto Serif SC、Noto Sans SC、Instrument Serif 均以 SIL Open Font License 1.1 发布，来自 Google Fonts；仅发布站点所需的字形子集。
 - **素材**：站内所有插画、图标、Logo、favicon 与分享封面均由项目自身生成（SVG / PNG），无外部热链图片。若新增图片，放入 `sites/guizhouxinfu/static/img/` 后重新生成即可。
 
@@ -854,17 +858,20 @@ server {
 
 ## 15. 已验证与未验证
 
-以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.6.0）：
+以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.7.0）：
 
-- `go vet ./...`、`go test ./... -count=1` 通过；`CGO_ENABLED=0 go build ./...` 通过；`build.ps1 -Version 1.6.0` 构建三平台二进制并生成 `dist/sites/guizhouxinfu`（`site.json` 含 `databases.main={driver:"sqlite",dsn_env:"XINFU_DB_DSN",default:true,...}` 且不含 DSN 值，`data` 不含数据库配置）。
+- `go vet ./...`、`go test ./... -count=1` 通过；`CGO_ENABLED=0 go build ./...` 通过；`build.ps1 -Version 1.7.0` 构建三平台二进制并生成 `dist/sites/guizhouxinfu`（`site.json` 仅含 `id/hosts/default/base_url/asset_version/databases`，无 `data`、无 DSN 值；`lib/site-data.js` 随 JS 模块复制）。
+- 内容数据与 Go 解耦测试：`site.toml` 顶层内容数据（如 `[Company]`）被生成器拒绝并提示放入站点 JS 模块；`site.json` 不再包含 `data`；`app.data` 移除（`typeof app.data === "undefined"`）；`lib/pages.js` 通过 `require("./site-data")` 合并内容数据后渲染全部页面/404；`/lib/site-data.js` 静态访问返回 404；Xinfu 页面渲染仍包含公司名称、统一社会信用代码、ICP 等站点数据。
 - 生成器/配置测试：`[databases.<name>]` 多连接/`read_dsn_envs`/`default` 规则、单连接自动默认、显式 `default=false`、多连接无默认、旧 `[database]` 规范化、`[database]` 与 `[databases]` 互斥、非法/保留连接名、重复/非法只读 env、未知字段、`site.json` `databases` 脱敏且不泄露 DSN、`databases` 变化触发 registry 重扫；原有模板/static/public/JS 复制、`[[pages]]` 拒绝、模板安全、asset_version、输出保护测试保持通过。
 - 多数据库/读写分离测试：多个命名 SQLite 文件连接隔离读写、`app.db` 可调用/属性/`app.db("name")`/默认与无默认错误、旧 `site.json.database` 兼容、只读轮询顺序、只读失败尝试下一个、全部只读失败回退主库并记录 WARN（不泄漏参数）、主库失败返回错误、读/写句柄路由与只读写拒绝、事务内读写走主库、超时取消只读重试、Stop/重载关闭全部池；原有 GORM/联系表单测试全部回归通过。
 - 异步运行时测试：async 处理器返回对象/ctx.json/undefined、Promise reject→500 日志（含拒绝原因 toString/Proxy 抛错立即 500/定时任务失败日志）、async notFound（含 HEAD）、2 秒/短超时总超时（含 while 循环）、超时后忽略迟到宿主 DB 结果且下一次请求正常、getter 抛错→500、已结束操作的 DB 调用立即抛 `操作已结束`、共享 Promise 并发请求不串上下文（`AsyncContextTracker`）、async 定时任务成功/拒绝/超时日志后继续调度、Stop/热重载取消在途 async 请求与事务并关闭连接池；原有模板/热重载/超时握手/registry 测试保持通过。
 - GORM/数据库测试（SQLite 真实文件集成 + MySQL/PostgreSQL 驱动选择/无网络打开单元测试）：链式 `where`（字符串/对象）/`select`/`order`/`limit`/`offset`/`find`/`first`/`count`/`pluck`/`create`（单条/数组）/`update`/`delete`/`raw`/`exec`、空结果/字段类型转换/持久化跨 runtime、参数化防注入、非法表名/列名、无 where 的 update/delete 拒绝、空 create 拒绝、`transaction` 提交/同步与异步回调/throw 回滚/DB 错误回滚/嵌套拒绝、并发请求、超时取消事务回滚、迟到大查询不执行 continuation、缺 env/不可写 DSN 时静态路由 200 且 DB Promise reject、加载阶段 DB 调用失败、Stop/重载关闭旧连接池。
 - Xinfu 集成测试：6 页面 200 动态渲染；`/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案，metadata 同步更新；`/nope` 404 模板（HEAD 无 body）；sitemap/robots/静态安全保持。联系表单真实 SQLite 写入：合法提交 200 编号并保存清洗字段/consent/UTC 时间（不存 IP/UA）、8 个方向与仅手机/仅邮箱、蜜罐/422/400/413/405 不写库、并发提交唯一编号、SQLite 写锁导致初始化超时后陈旧 schema Promise 自愈并恢复写入、清理仅删除超过 1 年记录并保留新记录、表缺失时清理不崩溃、数据库失败/缺 env 返回 500 `提交失败，请稍后重试。` 且静态页面正常。
-- 本地端到端冒烟（`dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18088 -sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>`，`XINFU_DB_DSN=file:<temp>/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）：
-  - `/` 200；`/api/healthz` 返回 `version:1.6.0`；`/nope` 404；
-  - `POST /api/contact` 合法请求 200 返回 `{"id":"XF-20261228-43DBDD","ok":true}`，使用 Python `sqlite3` 查询 `<temp>/contact.db` 的 `contact_messages` 查到 1 条记录（reference/name/company/phone/email/interest/consent=1/created_at 与请求一致）；页面/隐私文案与静态安全由上述集成测试覆盖。
+- 本地端到端冒烟（`dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18089 -sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>`，`XINFU_DB_DSN=file:<temp>/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）：
+  - `/`、`/about`、`/contact`、`/privacy` 200 且包含公司名称/ICP 备案号（来自 `lib/site-data.js`）；`/nope` 404 自定义模板；`/api/healthz` 返回 `version:1.7.0`；
+  - `dist/sites/guizhouxinfu/lib/` 含 `contact.js`、`pages.js`、`site-data.js`；`site.json` 无 `data` 字段。
+
+2026-12-28 线上部署验证（v1.7.0）：待执行（部署后在本节记录二进制/站点包 SHA256、页面/404/静态安全/文案、`site-data.js` 静态 404 与线上表单 SQLite 写入验证结果）。
 
 2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.6.0** 并验证：
 

@@ -642,18 +642,17 @@ func TestSiteRegistryRescanRefreshesSiteJSON(t *testing.T) {
 		Hosts:        []string{"a.com"},
 		BaseURL:      "https://old.example",
 		AssetVersion: "v1",
-		Data:         map[string]any{"Company": map[string]any{"Name": "old"}},
 	}, map[string]string{
-		"templates/info.html": `{{.Company.Name}}|{{.AssetVersion}}|{{.BaseURL}}`,
+		"templates/info.html": `{{.AssetVersion}}|{{.BaseURL}}`,
 		"index.js": `
 app.get("/", function (ctx) { return ctx.render("info.html", { Title: "t" }); });
 app.get("/api/data", function () {
-  return { company: app.data.Company.Name, base: app.baseURL, asset: app.assetVersion };
+  return { base: app.baseURL, asset: app.assetVersion };
 });`,
 	})
 	srv := newTestServer(t, root)
 	h := srv.Handler()
-	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "old|v1|https://old.example") {
+	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v1|https://old.example") {
 		t.Fatalf("initial / => %d %q", rec.Code, rec.Body.String())
 	}
 	meta := SiteRuntimeMeta{
@@ -661,7 +660,6 @@ app.get("/api/data", function () {
 		Hosts:        []string{"a.com"},
 		BaseURL:      "https://new.example",
 		AssetVersion: "v2",
-		Data:         map[string]any{"Company": map[string]any{"Name": "new"}},
 	}
 	raw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -675,11 +673,11 @@ app.get("/api/data", function () {
 	srv.registry.mu.Unlock()
 	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil) // trigger rescan
 	rec := doRequest(h, http.MethodGet, "a.com", "/", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "new|v2|https://new.example") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v2|https://new.example") {
 		t.Fatalf("after site.json change / => %d %q", rec.Code, rec.Body.String())
 	}
 	got := decodeServerJSON(t, doRequest(h, http.MethodGet, "a.com", "/api/data", nil))
-	if got["company"] != "new" || got["base"] != "https://new.example" || got["asset"] != "v2" {
+	if got["base"] != "https://new.example" || got["asset"] != "v2" {
 		t.Fatalf("/api/data after site.json change = %#v", got)
 	}
 }

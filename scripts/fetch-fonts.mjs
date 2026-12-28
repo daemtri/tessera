@@ -23,7 +23,7 @@ function walk(dir) {
     else if (/\.(html|js|go)$/.test(name) && !p.includes('node_modules')) sourceFiles.push(p);
   }
 }
-for (const target of ['sites/guizhouxinfu/templates', 'sites/guizhouxinfu/static/js', 'sites/guizhouxinfu/site.toml']) {
+for (const target of ['sites/guizhouxinfu/templates', 'sites/guizhouxinfu/static/js', 'sites/guizhouxinfu/lib']) {
   const p = path.join(root, target);
   if (fs.existsSync(p)) {
     if (fs.statSync(p).isDirectory()) walk(p);

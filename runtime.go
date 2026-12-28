@@ -32,7 +32,6 @@ type runtimeConfig struct {
 	WatchInterval time.Duration
 	BaseURL       string
 	AssetVersion  string
-	SiteData      map[string]any
 	Databases     map[string]*SiteDatabaseConfig
 	Database      *SiteDatabaseConfig
 }
@@ -146,7 +145,6 @@ func (rt *siteRuntime) Load() error {
 		}
 		loadCfg.BaseURL = meta.BaseURL
 		loadCfg.AssetVersion = meta.AssetVersion
-		loadCfg.SiteData = meta.Data
 		loadCfg.Databases = meta.Databases
 		loadCfg.Database = meta.Database
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -414,7 +412,6 @@ type runtimeInstance struct {
 	maxBody      int64
 	baseURL      string
 	assetVersion string
-	siteData     map[string]any
 	vm           *goja.Runtime
 	loader       *moduleLoader
 	tpl          *template.Template
@@ -475,7 +472,6 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		maxBody:      cfg.MaxBody,
 		baseURL:      cfg.BaseURL,
 		assetVersion: cfg.AssetVersion,
-		siteData:     cfg.SiteData,
 		vm:           vm,
 		loader:       loader,
 		tpl:          tpl,
@@ -735,28 +731,10 @@ func (inst *runtimeInstance) installRuntimeConsole() {
 	_ = inst.vm.Set("console", console)
 }
 
-func cloneRuntimeData(data map[string]any) map[string]any {
-	if len(data) == 0 {
-		return map[string]any{}
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		return map[string]any{}
-	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
-		return map[string]any{}
-	}
-	return out
-}
-
 func (inst *runtimeInstance) installRuntimeApp() error {
 	appObj := inst.vm.NewObject()
 	set := func(name string, value any) error {
 		return appObj.Set(name, value)
-	}
-	if err := set("data", inst.vm.ToValue(cloneRuntimeData(inst.siteData))); err != nil {
-		return err
 	}
 	if err := set("baseURL", inst.baseURL); err != nil {
 		return err
@@ -1251,10 +1229,7 @@ func (inst *runtimeInstance) buildContext(rc runtimeRequestContext) (*goja.Objec
 			}
 			passed = m
 		}
-		merged := make(map[string]any, len(inst.siteData)+len(passed)+7)
-		for k, v := range inst.siteData {
-			merged[k] = v
-		}
+		merged := make(map[string]any, len(passed)+6)
 		base := strings.TrimRight(inst.baseURL, "/")
 		canonical := rc.path
 		ogImage := "/static/img/og-cover.png"
