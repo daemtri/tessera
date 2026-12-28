@@ -143,6 +143,9 @@ pub(crate) fn build_request_headers(
 ) -> HeaderMap {
     let mut headers = incoming.clone();
     strip_hop_by_hop(&mut headers, is_upgrade);
+    if cfg.basic_auth.is_some() {
+        headers.remove(header::AUTHORIZATION);
+    }
     apply_forwarded_headers(&mut headers, client_host, peer_ip);
     headers.remove(header::HOST);
     apply_header_rules(&mut headers, &cfg.request_headers);

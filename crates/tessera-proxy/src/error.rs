@@ -59,7 +59,6 @@ pub(crate) fn bad_request_body() -> Response {
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn unauthorized(challenge: &HeaderValue) -> Response {
     let mut response = Response::new(Body::from("Unauthorized"));
     *response.status_mut() = StatusCode::UNAUTHORIZED;

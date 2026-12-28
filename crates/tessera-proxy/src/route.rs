@@ -49,6 +49,11 @@ impl ProxyRoute {
     }
 
     pub async fn handle(self: Arc<Self>, req: Request, peer_ip: Option<IpAddr>) -> Response {
+        if let Some(auth) = &self.config.basic_auth
+            && !crate::auth::is_authorized(auth, req.headers())
+        {
+            return error::unauthorized(&auth.challenge_header());
+        }
         if headers::is_upgrade_request(req.headers()) {
             if !self.config.websocket {
                 return error::upgrade_required();
