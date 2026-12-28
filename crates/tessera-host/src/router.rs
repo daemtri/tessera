@@ -1,11 +1,12 @@
 //! Axum router, host normalization and request handling.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use bytes::Bytes;
@@ -39,6 +40,10 @@ async fn handle_request(State(state): State<HostState>, req: Request) -> Respons
     let uri = req.uri().clone();
     let path = uri.path().to_string();
     let host = extract_host(&req);
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
     let request_id = req
         .extensions()
         .get::<RequestId>()
@@ -46,7 +51,8 @@ async fn handle_request(State(state): State<HostState>, req: Request) -> Respons
         .unwrap_or_default();
     let start = Instant::now();
 
-    let (resp, site) = handle_inner(state, req, host.clone(), method.clone(), uri).await;
+    let (resp, site) =
+        handle_inner(state, req, host.clone(), method.clone(), uri, peer_ip).await;
     let status = resp.status().as_u16();
     tracing::info!(
         request_id = %request_id,
@@ -67,6 +73,7 @@ async fn handle_inner(
     host: String,
     method: Method,
     uri: Uri,
+    peer_ip: Option<IpAddr>,
 ) -> (Response, String) {
     let path = uri.path();
     let is_api = is_api_path(path);
@@ -124,6 +131,11 @@ async fn handle_inner(
 
     if state.registry.is_shutdown() {
         return (unavailable(is_api), site);
+    }
+    if let Some(table) = runtime.proxy_table()
+        && let Some(route) = table.match_request(&method, uri.path())
+    {
+        return (route.handle(req, peer_ip).await, site);
     }
     if let Some(length) = content_length(&req)
         && length > MAX_REQUEST_BODY as u64

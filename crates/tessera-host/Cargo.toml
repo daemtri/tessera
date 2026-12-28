@@ -14,6 +14,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tessera-config = { path = "../tessera-config" }
 tessera-js = { path = "../tessera-js" }
+tessera-proxy = { path = "../tessera-proxy" }
 tessera-runtime = { path = "../tessera-runtime" }
 tessera-template = { path = "../tessera-template" }
 tessera-wasm = { path = "../tessera-wasm" }
@@ -25,6 +26,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tracing-subscriber.workspace = true

@@ -97,6 +97,8 @@ impl Host {
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), HostError> {
+        self.registry
+            .attach_runtime_handle(tokio::runtime::Handle::current());
         let listener = tokio::net::TcpListener::bind(self.config.listen)
             .await
             .map_err(|err| {
@@ -112,9 +114,13 @@ impl Host {
             shutdown.await;
             notify_graceful.notify_one();
         };
-        let serve_fut = axum::serve(listener, self.router())
-            .with_graceful_shutdown(graceful)
-            .into_future();
+        let serve_fut = axum::serve(
+            listener,
+            self.router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(graceful)
+        .into_future();
         tokio::pin!(serve_fut);
 
         let registry = self.registry.clone();

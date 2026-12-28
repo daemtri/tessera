@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tessera_config::{LoadedSite, SiteConfig, SiteEntryKind, load_site_config};
 use tessera_js::{JsConfig, JsDatabaseConfig, spawn_js_runtime};
+use tessera_proxy::ProxyTable;
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tessera_wasm::{WasmConfig, spawn_wasm_runtime};
 
@@ -49,7 +50,20 @@ impl RuntimeLease {
         self.inner.shutdown();
     }
 
+    pub(crate) fn proxy_table(&self) -> Option<Arc<ProxyTable>> {
+        self.inner.proxy_table()
+    }
+
+    pub(crate) fn start_background(&self, handle: &tokio::runtime::Handle) {
+        self.inner.start_background(handle);
+    }
+
+    pub(crate) fn stop_background(&self) {
+        self.inner.stop_background();
+    }
+
     fn retire(&self) {
+        self.inner.stop_background();
         self.shutdown_on_drop.store(true, Ordering::Release);
     }
 }
@@ -97,6 +111,7 @@ pub(crate) struct SiteRegistry {
     /// Site directory -> last logged failure fingerprint.
     failures: Mutex<HashMap<String, String>>,
     last_rescan: Mutex<Option<Instant>>,
+    runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     shutdown: AtomicBool,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
@@ -142,6 +157,7 @@ impl SiteRegistry {
             reload_lock: Mutex::new(()),
             failures: Mutex::new(HashMap::new()),
             last_rescan: Mutex::new(None),
+            runtime_handle: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             shutdown_tx,
         };
@@ -251,7 +267,32 @@ impl SiteRegistry {
             hosts,
             default_slot,
         };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            registry.attach_runtime_handle(handle);
+        }
         Ok(registry)
+    }
+
+    pub(crate) fn attach_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        {
+            let mut guard = lock_mutex(&self.runtime_handle);
+            if guard.is_none() {
+                *guard = Some(handle.clone());
+            }
+        }
+        let slots: Vec<Arc<SiteSlot>> = {
+            let state = read_lock(&self.state);
+            state.slots.values().cloned().collect()
+        };
+        for slot in slots {
+            if let Some(runtime) = &slot.runtime {
+                runtime.start_background(&handle);
+            }
+        }
+    }
+
+    fn current_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        lock_mutex(&self.runtime_handle).clone()
     }
 
     pub(crate) fn resolve(&self, host: &str) -> Option<Arc<SiteSlot>> {
@@ -339,7 +380,12 @@ impl SiteRegistry {
         }
 
         let (runtime, error) = match spawn_slot_runtime(&self.config, &loaded, &id) {
-            Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
+            Ok(runtime) => {
+                if let Some(handle) = self.current_runtime_handle() {
+                    runtime.start_background(&handle);
+                }
+                (Some(Arc::new(RuntimeLease::active(runtime))), None)
+            }
             Err(failure) => {
                 let message = truncate_chars(failure.message(), 300);
                 let fingerprint_input = format!("runtime:{message}");
@@ -471,7 +517,12 @@ impl SiteRegistry {
             }
             let id = loaded.config.id.clone();
             let (runtime, error, success) = match spawn_slot_runtime(&self.config, loaded, &id) {
-                Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None, true),
+                Ok(runtime) => {
+                    if let Some(handle) = self.current_runtime_handle() {
+                        runtime.start_background(&handle);
+                    }
+                    (Some(Arc::new(RuntimeLease::active(runtime))), None, true)
+                }
                 Err(failure) => {
                     let message = truncate_chars(failure.message(), 300);
                     let fingerprint_input = format!("runtime:{message}");
@@ -602,8 +653,11 @@ impl SiteRegistry {
                 continue;
             }
             if Some(key.as_str()) == replacement_key {
-                // Atomic replacement: old runtime drops naturally once all
-                // in-flight requests release their Arc (no forced shutdown).
+                // Atomic replacement: stop old health checks immediately while
+                // old in-flight requests drain with the previous proxy rules.
+                if let Some(runtime) = &old_slot.runtime {
+                    runtime.stop_background();
+                }
                 continue;
             }
             if let Some(runtime) = &old_slot.runtime {
@@ -1069,6 +1123,7 @@ mod tests {
             reload_lock: Mutex::new(()),
             failures: Mutex::new(HashMap::new()),
             last_rescan: Mutex::new(None),
+            runtime_handle: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             shutdown_tx,
         }

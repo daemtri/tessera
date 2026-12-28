@@ -233,7 +233,7 @@ pub(crate) fn stream_response(
                 }
             }
         });
-        return Body::from_stream(stream);
+        return Body::from_stream(stream.fuse());
     }
 
     let state = ResponseStreamState {
@@ -280,5 +280,5 @@ pub(crate) fn stream_response(
             }
         }
     });
-    Body::from_stream(stream)
+    Body::from_stream(stream.fuse())
 }
