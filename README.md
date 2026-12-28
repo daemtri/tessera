@@ -267,6 +267,66 @@ app.notFound(function (ctx) {
 - `app.static(prefix, dir)`：挂载站点内静态目录；仅 `GET`/`HEAD`，支持 clean URL（`<path>`、`<path>/index.html`、`<path>.html`）与 `ETag`/`Last-Modified`/304。
 - `app.every(ms, handler)` 与 `app.cron("分 时 日 月 周", handler)`：5 段本地时间 cron；同站点串行不重叠，单次执行受 `runtime_timeout` 限制。
 - `app.notFound(handler)`：用于非 `/api` 的 `GET`/`HEAD` 未命中请求；未注册时回退根静态挂载（前缀 `/`）的 `404.html`（404、HTML、`Cache-Control: no-cache`，HEAD 无 body），否则纯文本 404。
+- `app.proxy(pattern, config)`：加载阶段注册纯配置反向代理，命中后由宿主直接转发，不执行 JS 路由/静态/notFound，不消耗 `runtime_timeout`，也不受 JS 1 MiB 请求体/16 MiB 响应体限制；`/api/healthz` 与 HTTP→HTTPS 重定向仍由宿主优先处理。
+
+### 反向代理 `app.proxy`
+
+```js
+app.proxy("/api", {
+  match: "prefix",              // exact | prefix | regex，默认 prefix
+  methods: ["GET", "POST"],     // 可选；缺省匹配标准 HTTP 方法
+  upstreams: [
+    "http://127.0.0.1:9001",
+    { url: "http://127.0.0.1:9002/base", weight: 2, backup: false }
+  ],
+  loadBalancer: "weightedRoundRobin", // roundRobin | weightedRoundRobin | leastConn | random
+  healthCheck: {
+    enabled: true,
+    path: "/health",
+    intervalMs: 5000,
+    timeoutMs: 2000,
+    unhealthyAfter: 3,
+    healthyAfter: 2,
+    expectedStatus: [200]
+  },
+  rewrite: {
+    stripPrefix: "/api",
+    pathRegex: "^/v1/(.*)$",
+    replacement: "/$1",
+    addPrefix: "",
+    query: { set: {}, add: {}, remove: ["debug"] }
+  },
+  preserveHost: false,
+  host: "backend.internal",
+  headers: {
+    request: { set: {}, add: {}, remove: [] },
+    response: { set: {}, add: {}, remove: [] }
+  },
+  timeouts: { connectMs: 5000, responseMs: 30000, idleMs: 60000 },
+  retry: { attempts: 1, methods: ["GET", "HEAD", "OPTIONS"], statuses: [502, 503, 504], backoffMs: 0 },
+  tls: {
+    insecureSkipVerify: false,
+    serverName: "",
+    caPem: "",
+    clientCertPem: "",
+    clientKeyPem: ""
+  },
+  websocket: true,
+  streaming: { flushIntervalMs: -1 },
+  compression: { gzip: false },
+  maxBodyBytes: 10 * 1024 * 1024,
+  errorResponse: { status: 502, body: "Bad Gateway", headers: {} }
+});
+```
+
+- `app.proxy` 仅可在加载阶段调用；`pattern` 必须以 `/` 开头且不含 `?`/`#`/NUL；同一站点重复 pattern 报错。配置必须是纯数据对象（支持 `app.settings` 的冻结对象），函数、symbol、bigint、undefined、非有限数字、循环引用、嵌套过深/配置过大均导致加载失败；非法配置（未知字段、非法 URL/正则/Header/TLS PEM 等）直接导致站点加载失败，热重载失败时保留旧代理。
+- 路由匹配：`methods` 缺省只匹配标准方法；`exact` 优先，其次最长 `prefix`（按路径边界，`/api` 不匹配 `/api2`），最后按注册顺序匹配 `regex`。匹配使用百分号解码后的路径，含反斜杠、NUL、`..` 路径段或非法编码时不会转发；代理优先于 JS 路由、静态目录和 `app.notFound`。
+- 路径改写依次执行 `stripPrefix` → `pathRegex`/`replacement` → `addPrefix` → 拼接上游基础路径；查询支持 `remove`/`set`/`add`。请求/响应 Header 支持 `remove`/`set`/`add`，自动移除 hop-by-hop 头及 `Connection` 列出的头、`Proxy-*`，维护 `X-Forwarded-For`/`X-Forwarded-Proto`/`X-Forwarded-Host`，并支持 `preserveHost`/`host` 控制上游 `Host`。
+- 上游可选 `backup` 与 `weight`；健康检查在后台探测并在连续失败/成功后切换主备与熔断；重试支持配置方法、状态码、线性退避，重试时在 `maxBodyBytes` 内缓冲并重放请求体；`connectMs`/`responseMs`/`idleMs` 分别约束建连+TLS、等待响应头、响应体空闲读取。
+- `maxBodyBytes` 默认 10 MiB，超限返回 413 JSON `{"ok":false,"error":"请求内容过大"}`；超时、连接失败、无可用上游等返回 `errorResponse`（默认 502 `Bad Gateway`），可自定义状态码/正文/Header。
+- `tls` 支持自签跳过校验（`insecureSkipVerify`）、自定义根证书（`caPem`）、SNI/校验名覆盖（`serverName`）与 mTLS 客户端证书（`clientCertPem`/`clientKeyPem` 必须成对提供）；PEM 在加载阶段校验，错误与日志不输出私钥/PEM 内容。
+- `websocket` 默认允许 HTTP Upgrade 双向流式隧道，设为 `false` 返回 426；响应体流式转发、不聚合，`streaming.flushIntervalMs` 控制刷新（默认 `-1` 立即刷新，正数按间隔合并，`0` 不启用周期刷新）。`compression.gzip=false` 时删除上游 `Accept-Encoding` 并交给宿主外层 gzip 压缩，`true` 时透传协商并避免双重压缩。
+- 热重载成功时新请求立即使用新代理规则，旧健康检查停止；旧在途代理请求（含 SSE/WebSocket）按旧规则优雅完成，随后释放旧资源；热重载失败保留旧 runtime 与旧代理。代理日志记录站点、pattern、上游 URL、方法、路径与错误摘要，但不记录查询串、请求/响应体、Authorization/Cookie、完整 Header 或 TLS 私钥。
 
 处理器 `ctx` 字段：`method`、`path`、`host`、`headers`、`query`、`body`（JSON 请求体解析结果，否则 `null`）、`bodyText`、`bodyError`。响应方式：
 
@@ -280,7 +340,7 @@ app.notFound(function (ctx) {
 - 支持 `async`/`await`/Promise；未捕获异常返回 500，超时返回 504，站点 worker 在错误后仍可继续处理后续请求。
 - 不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 或 Node 内置模块；`console.log/info/warn/error` 写入宿主结构化日志。
 - 当站点配置了默认数据库且驱动为 `sqlite` 时提供 `app.db`（Turso 引擎）：`app.db.exec(sql, ...args)`、`app.db.table(name).where(clause, ...args).create(rowOrRows)`、`.where(...).delete()`；调用返回 Promise，仅在请求处理器与定时任务中可用，DSN 不会暴露给 JS 或日志。
-- 当前阶段尚未提供 `app.proxy`、内置模块 `require("http" | "hash" | "crypto" | "jwt" | "url")`、MySQL/PostgreSQL 运行时及完整数据库查询能力。
+- 当前阶段尚未提供内置模块 `require("http" | "hash" | "crypto" | "jwt" | "url")`、MySQL/PostgreSQL 运行时及完整数据库查询能力。
 
 ## Wasm 站点运行时
 
@@ -320,7 +380,7 @@ mounts = [
 - 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担，自动 SSL 只负责签发/续期并将证书部署到 ALB 或本地文件。
 - 配置不使用环境变量；日志不记录请求体/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
-- 当前阶段尚未实现：完整 JS 数据库与内置工具库（阶段 2，当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD）、反向代理 `app.proxy`（阶段 3）。
+- 当前阶段尚未实现：完整 JS 数据库与内置工具库（阶段 2，当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD）。
 - 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env` 或 `setTimeout`。
 - `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
 
