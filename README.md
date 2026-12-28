@@ -870,9 +870,15 @@ server {
 - 站点域名/证书生成器测试：`[[site.domains]]` 单/多路由域名、无证书站点、多证书分组、`extra_domains` 通配符、`alb_default`、`certificate` 绑定 SAN 顺序；拒绝旧 `[site].hosts`、空/非法/通配符/重复 host、`base_url` 主机不在 domains、未定义/未绑定证书、非法名称/zone/extra、SAN 超出 zone/超过 100/重复、单站点多个 `alb_default` 等；`site.json` 输出 `hosts` 与展开的 `certificates` 且无 `data`/DSN。
 - 应用配置/站点证书聚合测试：`config.toml` 仅接受 `[sites]/[acme]/[alb]`，出现 `[[certificates]]` 报错提示迁移到 `site.toml`；多站点 `site.json` 聚合为 `SSLCertTarget`、复合标识 `siteID/certName`、listener 有/无默认证书规则、跨站点重复域名/站点 ID/证书名校验、无效/缺失 `site.json` 报错、无证书站点关闭自动 SSL；`resolveSSLConfig` 覆盖显式/自动发现配置、无配置时应用级参数 fallback、无效站点元数据报错。
 - SSL 测试：`SSLCertTarget.ID()`/`CASPrefix()`、状态与 CAS 名使用 `siteID/certName` 与 `siteID-certName-时间戳`、旧裸状态 key 不匹配并触发重签；原有续期、ALB 默认/扩展证书同步、失败重试测试回归通过。
-- 本地端到端冒烟（v1.8.0）：待执行（构建后记录页面/404/`site.json`/静态安全/联系表单 SQLite 结果）。
+- 本地构建/冒烟：`go test ./... -count=1`（`ok xinfu.site 12.645s`）、`go vet ./...`、`CGO_ENABLED=0 go build ./...`、`build.ps1 -Version 1.8.0` 通过；`dist/sites/guizhouxinfu/site.json` 键含 `id/hosts/default/base_url/asset_version/databases/certificates`（`hosts` 两项，`certificates` 为 `website`、zone `guizhouxinfu.com`、domains `["guizhouxinfu.com","www.guizhouxinfu.com","*.guizhouxinfu.com"]`、`alb_default=true`），无 `data` 与 DSN 值；`dist/sites/guizhouxinfu/lib/` 含 `contact.js`、`pages.js`、`site-data.js`。本地临时 SQLite 冒烟（127.0.0.1:18090）：`/api/healthz` 返回 `version:1.8.0`；6 个页面均 200 且包含公司名称/ICP（来自 `lib/site-data.js`）；`/nope`、`/site.json`、`/lib/site-data.js` 均 404；`POST /api/contact` 返回 `XF-20261228-D115FF` 并写入临时 SQLite `contact_messages` 1 行（本地无 AK/SK 时按预期记录跳过自动 SSL 的提示）。
 
-2026-12-28 线上部署验证（v1.8.0）：待执行（部署后记录二进制/站点包 SHA256、`config.toml`/站点配置迁移、页面/404/静态安全/文案、证书与 ALB 默认证书状态、线上表单 SQLite 写入与现有记录保留结果）。
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.8.0** 并验证：
+
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `DB4D8AAB7B0A21A5A93685C7655159CDE18C98A175D9F2D1D626B3160477E454`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `BA75140A0221540CED992D11AF7CB45F2A657A48EED6D1F21E275F8583A33710`）；部署前备份原 `config.toml`、站点目录与 `ssl-state.json` 到 `/mnt/app/website/backups/v1.8.0/`。已将 `/mnt/app/website/config.toml` 的 `[[certificates]]` 移除（仅保留 `[sites]`、`[acme]`、`[alb]`）；`site.json` 含 `hosts` 与 `certificates`（`website`/zone `guizhouxinfu.com`/3 个域名/`alb_default=true`），无 `data` 字段；`lib/site-data.js` 已部署。`ssl-state.json` 原 `wildcard` 状态已备份并迁移为复合标识 `guizhouxinfu/website`（现有证书 SAN `*.guizhouxinfu.com` 已覆盖 `www`，状态域名列表同步为新目标；证书标识保持 `29367949-cn-hangzhou`）；`aliyun.env` 与 `data/contact.db` 保持不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.8.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.8.0`；部署后 `journalctl` 警告级别无记录。
+- 页面与静态安全：`https://guizhouxinfu.com/api/healthz` 200 且返回 `version:1.8.0`；`/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 均 200 且包含公司名称与 ICP 备案号；`/nope` 404 自定义模板；`/lib/site-data.js` 与 `/site.json` 均 404。
+- 线上数据：`/mnt/app/website/data/contact.db` 既有 4 条记录保留；线上 `POST /api/contact` 合法提交返回 200 `{"ok":true,"id":"XF-20261228-D4C873"}`，随后 `contact_messages` 共 5 行，新行 `上线验证`/`v1.8.0验证公司`/`13700137000`/`v18@example.com`/`软件定制与系统集成`/`consent=1`/`2026-12-28T02:09:08.149Z`。
+- 自动 SSL：迁移后的状态被识别为有效，启动未重签或改动 ALB；`ssl-state.json` 为 0600，ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）。
 
 以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.7.0）：
 

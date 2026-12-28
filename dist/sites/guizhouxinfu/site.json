@@ -17,5 +17,17 @@
       "conn_max_lifetime": "30m",
       "conn_max_idle_time": "5m"
     }
-  }
+  },
+  "certificates": [
+    {
+      "name": "website",
+      "zone": "guizhouxinfu.com",
+      "domains": [
+        "guizhouxinfu.com",
+        "www.guizhouxinfu.com",
+        "*.guizhouxinfu.com"
+      ],
+      "alb_default": true
+    }
+  ]
 }
