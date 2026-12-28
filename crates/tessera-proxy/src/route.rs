@@ -12,6 +12,7 @@ use crate::config::ProxyConfig;
 use crate::error;
 use crate::forward;
 use crate::headers;
+use crate::health::HealthManager;
 use crate::upgrade;
 
 pub struct ProxyRoute {
@@ -19,6 +20,7 @@ pub struct ProxyRoute {
     pub(crate) config: ProxyConfig,
     pub(crate) balancer: RouteBalancer,
     pub(crate) client: ProxyClient,
+    pub(crate) health: HealthManager,
 }
 
 impl ProxyRoute {
@@ -30,11 +32,20 @@ impl ProxyRoute {
             config,
             balancer,
             client,
+            health: HealthManager::new(),
         }
     }
 
     pub fn pattern(&self) -> &str {
         &self.config.pattern
+    }
+
+    pub(crate) fn start_health(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        self.health.start(self, handle);
+    }
+
+    pub(crate) fn stop_health(&self) {
+        self.health.stop();
     }
 
     pub async fn handle(self: Arc<Self>, req: Request, peer_ip: Option<IpAddr>) -> Response {

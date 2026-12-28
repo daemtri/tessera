@@ -7,6 +7,7 @@ mod config;
 mod error;
 mod forward;
 mod headers;
+mod health;
 mod path;
 mod route;
 mod table;

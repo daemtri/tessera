@@ -46,6 +46,7 @@ impl ProxyTableBuilder {
 }
 
 pub struct ProxyTable {
+    #[allow(dead_code)]
     pub(crate) site_id: String,
     pub(crate) routes: Vec<Arc<ProxyRoute>>,
 }
@@ -96,9 +97,17 @@ impl ProxyTable {
         best_prefix.or(first_regex).cloned()
     }
 
-    pub fn start_health(&self, _handle: &tokio::runtime::Handle) {}
+    pub fn start_health(&self, handle: &tokio::runtime::Handle) {
+        for route in &self.routes {
+            route.start_health(handle);
+        }
+    }
 
-    pub fn stop_health(&self) {}
+    pub fn stop_health(&self) {
+        for route in &self.routes {
+            route.stop_health();
+        }
+    }
 }
 
 fn method_matches(config: &ProxyConfig, method: &http::Method) -> bool {
