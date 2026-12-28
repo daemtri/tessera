@@ -27,7 +27,13 @@
         "www.guizhouxinfu.com",
         "*.guizhouxinfu.com"
       ],
-      "alb_default": true
+      "dns_provider": "aliyun",
+      "deploy": {
+        "driver": "aliyun-alb",
+        "listener_id": "lsn-5rt44j9d9ib4xkqjse",
+        "region": "cn-hangzhou",
+        "default": true
+      }
     }
   ]
 }

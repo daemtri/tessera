@@ -894,9 +894,15 @@ server {
 - 配置/生成器测试：`config.toml` 仅接受 `[sites]`/`[acme]`（`email`/`directory`），拒绝 `[alb]`、`[[certificates]]`、`[acme].region` 并给迁移提示；证书 `dns_provider`（`aliyun`/`dnspod`）与 `deploy`（`aliyun-alb`/`local`）校验、`site.json` 输出、旧 `alb_default` 拒绝、同 listener 默认证书校验、多证书分组输出测试。
 - DNS provider 测试：阿里云 Alidns 适配、DNSPod TC3-HMAC-SHA256 签名/请求头/请求体/响应解析/NS 查询/错误不泄漏凭证、缺失凭证只影响对应 provider。
 - 部署驱动测试：`local` 固定路径/权限/原子替换/指纹校验/文件缺失触发重签、`aliyun-alb` CAS+ALB 默认/扩展证书与失败重试回归、混合 provider/driver 目标选择、缺少凭证隔离、多 listener 独立默认证书同步测试。
-- 本地构建/冒烟（v1.9.0）：待执行（构建后记录 `site.json` provider/deploy、页面/404/静态安全/联系表单 SQLite 结果）。
+- 本地构建/冒烟（v1.9.0）：`go test ./... -count=1`（`ok xinfu.site 14.328s`）、`go vet ./...`、`CGO_ENABLED=0 go build ./...`、`build.ps1 -Version 1.9.0` 通过；`dist/sites/guizhouxinfu/site.json` 证书包含 `dns_provider:"aliyun"` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`，无 `data`/DSN；本地临时 SQLite 冒烟（127.0.0.1:18091）`/api/healthz` 返回 `1.9.0`，6 个页面 200 且含公司名称/ICP，`/nope`、`/site.json`、`/lib/site-data.js` 404；`POST /api/contact` 返回 `XF-20261228-29668A` 并写入临时 SQLite 1 行；缺少阿里云凭证时仅记录该证书的部署驱动错误，HTTP 服务正常（已由测试覆盖）。
 
-2026-12-28 线上部署验证（v1.9.0）：待执行（部署后记录二进制/站点包 SHA256、`config.toml`/`site.toml` 迁移、页面/404/静态安全、证书状态与 ALB 默认证书、线上表单 SQLite 写入与既有记录保留结果）。
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.9.0** 并验证：
+
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `509ED12434F112F8A75592788873D2462E89ED86E304EE92CE9FCA88CE2DCABB`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `C81ACE239B44CD1B2292D7D6F1DF6287590225563C6BEF3EAE75AD6B90B3C7EF`）；部署前备份配置/站点/状态到 `/mnt/app/website/backups/v1.9.0/`；`config.toml` 已迁移为仅 `[sites]`/`[acme]`（移除 `[alb]` 与 `[acme].region`，ACME 目录/邮箱保留为空默认 Let's Encrypt 生产）；`site.json` 证书含 `dns_provider:"aliyun"` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`；`ssl-state.json`、`aliyun.env`、`data/contact.db` 保持不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.9.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.9.0`；部署后 `journalctl` 警告级别无记录。
+- 页面与静态安全：`https://guizhouxinfu.com/api/healthz` 返回 `version:1.9.0`；6 个页面 200 且包含公司名称/ICP；`/nope` 404 自定义模板；`/lib/site-data.js` 与 `/site.json` 均 404。
+- 线上数据：`/mnt/app/website/data/contact.db` 既有 5 条记录保留；`POST /api/contact` 返回 200 `{"ok":true,"id":"XF-20261228-40E64F"}`，随后 `contact_messages` 共 6 行，新行 `上线验证`/`v1.9.0验证公司`/`13500135000`/`v19@example.com`/`软件定制与系统集成`/`consent=1`/`2026-12-28T02:46:56.656Z`。
+- 自动 SSL：`ssl-state.json` 目标 key `guizhouxinfu/website` 与证书标识 `29367949-cn-hangzhou` 保持；`aliyun` DNS provider 与 `aliyun-alb` 部署驱动识别有效，未重签/改动 ALB；ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）。
 
 以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.8.0）：
 
