@@ -32,7 +32,11 @@ pub(crate) fn is_authorized(config: &BasicAuthConfig, headers: &HeaderMap) -> bo
     let Some((username, password)) = credentials.split_once(':') else {
         return false;
     };
-    if username.is_empty() || password.is_empty() {
+    if username.is_empty()
+        || password.is_empty()
+        || username.contains('\0')
+        || password.contains('\0')
+    {
         return false;
     }
     config.verify(username, password)
@@ -86,6 +90,17 @@ mod tests {
             assert!(
                 !is_authorized(&cfg, &auth_header(&format!("Basic {encoded}"))),
                 "{raw:?} should be rejected"
+            );
+        }
+        for raw in [
+            format!("alice:secret{}", "\0".repeat(256)),
+            format!("alice{}:secret", "\0".repeat(256)),
+            format!("alice:secret{}", "\0".repeat(512)),
+        ] {
+            let encoded = STANDARD.encode(&raw);
+            assert!(
+                !is_authorized(&cfg, &auth_header(&format!("Basic {encoded}"))),
+                "NUL-padded credentials should be rejected"
             );
         }
     }

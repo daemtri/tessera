@@ -43,7 +43,7 @@ app.proxy("/admin", {
 - 用户名不得包含 `:`、CR、LF、NUL 或 ASCII 控制字符（`0x00..=0x1F`、`0x7F`）。
 - 密码不得包含 CR、LF、NUL，允许包含 `:` 与其他 UTF-8 字符。
 - `realm` 可选，默认 `"Restricted"`；提供时必须非空且仅含可安全用于 HTTP quoted-string 的 ASCII 字符，拒绝 `"`、`\`、CR/LF、NUL 及其他控制字符。
-- `basicAuth` 省略或 `undefined` 表示该路由不启用 Basic Auth；若存在则必须严格通过上述校验。
+- `basicAuth` 省略表示该路由不启用 Basic Auth；若显式提供（包括 `undefined`、`null` 或其他非对象值）则按纯配置校验规则报错，必须严格通过上述校验。
 - 配置可来自 `site.toml`/`app.settings` 中的普通对象；加载阶段编译校验，非法配置导致站点加载失败（热重载失败保留旧代理）。
 
 ## 3. 认证与转发行为

@@ -1,6 +1,7 @@
 //! Proxy configuration parsing and validation.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, Method, StatusCode};
@@ -91,15 +92,24 @@ impl Default for HealthCheckConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BasicAuthConfig {
     pub(crate) realm: String,
     pub(crate) users: Vec<(String, String)>,
 }
 
+impl fmt::Debug for BasicAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BasicAuthConfig")
+            .field("realm", &self.realm)
+            .field("users", &"<redacted>")
+            .finish()
+    }
+}
+
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let max = left.len().max(right.len());
-    let mut diff = (left.len() ^ right.len()) as u8;
+    let mut diff = u8::from(left.len() != right.len());
     for index in 0..max {
         let a = *left.get(index).unwrap_or(&0);
         let b = *right.get(index).unwrap_or(&0);
@@ -1710,6 +1720,11 @@ mod tests {
         assert!(!auth.verify("Alice", "secret"));
         assert!(!auth.verify("nobody", "secret"));
         assert!(!auth.verify("alice", ""));
+        let padded_password = format!("secret{}", "\0".repeat(256));
+        let padded_user = format!("alice{}", "\0".repeat(256));
+        assert!(!auth.verify("alice", &padded_password));
+        assert!(!auth.verify(&padded_user, "secret"));
+        assert!(!auth.verify("alice", &format!("secret{}", "\0".repeat(512))));
 
         let custom = ProxyConfig::parse(
             "/api",
@@ -1761,6 +1776,27 @@ mod tests {
                 "case {name}: error leaked password: {err}"
             );
         }
+    }
+
+    #[test]
+    fn basic_auth_debug_is_redacted() {
+        let cfg = ProxyConfig::parse(
+            "/api",
+            json!({
+                "upstreams": ["http://127.0.0.1:9001"],
+                "basicAuth": {
+                    "realm": "Admin Area",
+                    "users": {"alice": "SECRET_BASIC_PW"}
+                }
+            }),
+        )
+        .expect("basic auth config");
+        let debug = format!("{:?}", cfg.basic_auth);
+        let full_debug = format!("{cfg:?}");
+        assert!(debug.contains("<redacted>"), "debug not redacted: {debug}");
+        assert!(!debug.contains("alice"), "username leaked: {debug}");
+        assert!(!debug.contains("SECRET_BASIC_PW"), "password leaked: {debug}");
+        assert!(!full_debug.contains("SECRET_BASIC_PW"));
     }
 
     #[test]
