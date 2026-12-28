@@ -10,6 +10,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
 - **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
+- **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
 - **资源限制**：请求体上限 1 MiB、响应体上限 16 MiB；每个站点的处理器/定时任务/实例调用受 `runtime_timeout`（默认 2s，范围 10ms–10m）约束。
 
@@ -105,11 +106,11 @@ trust_proxy = false    # 保留兼容配置
 root = "sites"         # 站点根目录；相对 config.toml 所在目录
 
 [acme]
-email = ""             # 可选，供后续自动证书阶段使用
+email = ""             # 可选，ACME 账户联系邮箱
 directory = ""         # 留空使用 Let's Encrypt 生产环境
 ```
 
-`[acme]` 当前阶段仅解析与校验并保存，尚未执行证书签发。未知字段或非法值会在启动时报错。
+`[acme]` 供自动 SSL 使用（见“自动 SSL”）：`directory` 为空时使用 Let's Encrypt 生产目录，也可指向 staging/测试目录。非法字段或取值会在启动时报错。
 
 ### 站点配置 `site.toml`
 
@@ -131,9 +132,57 @@ host = "demo.example.com"   # 精确域名，小写，不支持通配符/IP/端�
 
 - 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须在 `domains` 中。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
-- `[certificates.<name>]` 与 `[databases.<name>]` 的配置结构会被解析和校验（如未知字段、范围、重复项）。JS 站点的 `app.db` 当前支持默认数据库为 SQLite（Turso 引擎）的最小 CRUD 能力；证书签发/部署属于后续阶段。
+- `[databases.<name>]` 的配置结构会被解析和校验（如未知字段、范围、重复项）。JS 站点的 `app.db` 当前支持默认数据库为 SQLite（Turso 引擎）的最小 CRUD 能力。
+- `[certificates.<name>]` 配置自动 SSL 证书分组，结构见下方“证书配置”。
 - `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
 - 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
+
+### 证书配置
+
+在站点 `site.toml` 中通过 `[[domains]]` 的 `certificate` 字段绑定证书分组，并声明该分组的 DNS 与部署方式：
+
+```toml
+[[domains]]
+host = "demo.example.com"
+certificate = "website"
+
+[[domains]]
+host = "www.example.com"
+certificate = "website"
+
+[certificates.website]
+zone = "example.com"                # 必填；证书域名所属 DNS 根域
+extra_domains = ["*.example.com"]   # 可选；追加到 SAN，非空且必须在 zone 内
+
+[certificates.website.dns]
+# 凭据只能内联写在 site.toml；不支持环境变量或 CLI 参数
+type = "aliyun"                     # aliyun 或 dnspod
+access_key_id = "<aliyun-ak-id>"             # 占位符，勿提交真实凭据
+access_key_secret = "<aliyun-ak-secret>"     # 占位符
+# DNSPod 写法：
+# type = "dnspod"
+# secret_id = "<dnspod-secret-id>"
+# secret_key = "<dnspod-secret-key>"
+# endpoint = "https://alidns.aliyuncs.com"    # 可选；覆盖默认 API 地址
+# ttl = 600                                   # 可选；60–86400，默认 600
+
+[certificates.website.deploy]
+driver = "aliyun-alb"               # aliyun-alb 或 local
+listener_id = "<alb-listener-id>"   # aliyun-alb 必填
+region = "cn-hangzhou"              # 可选；默认 cn-hangzhou
+default = true                      # 是否设为该 listener 的默认证书
+access_key_id = "<aliyun-ak-id>"             # aliyun-alb 内联凭据（占位符）
+access_key_secret = "<aliyun-ak-secret>"     # 占位符
+
+# local 部署只允许 driver 字段：
+# [certificates.website.deploy]
+# driver = "local"
+```
+
+- 证书名需匹配 `^[a-z][a-z0-9_-]{0,31}$`；每个证书至少绑定一个 `[[domains]]` 域名，SAN 为绑定域名（声明顺序）加 `extra_domains` 去重，且所有域名必须在 `zone` 内。
+- `[certificates.<name>.dns].type`：`aliyun` 使用 `access_key_id`/`access_key_secret`，`dnspod` 使用 `secret_id`/`secret_key`，混用字段会报错；`endpoint` 可为可选 HTTP(S) API 地址，`ttl` 范围 60–86400（默认 600）。凭据缺失仅在需要为该目标签发时报错，不影响其余目标。
+- `[certificates.<name>.deploy]`：`aliyun-alb` 需要 `listener_id` 与内联 `access_key_id`/`access_key_secret`，可选 `region`、`default`（默认 `false`）；`local` 仅允许 `driver = "local"`，出现其他字段会报错。
+- 同一 ALB `listener_id` 在所有站点中必须恰好有一个 `default = true`（`local` 不参与），由 `tessera check` 全局校验。
 
 ## CLI
 
@@ -154,10 +203,13 @@ tessera --version
 | `--base-url <url>` | `server.base_url` | 对外地址 |
 | `--trust-proxy` | `server.trust_proxy` | 保留兼容开关 |
 
-`check` 不启动监听、不访问网络、不执行站点脚本，只校验：
+`serve` 在启动 HTTP 监听的同时，会在后台运行自动 SSL 巡检任务（见“自动 SSL”）；若全局证书配置无效（如某 ALB listener 的默认证书数量不是 1），只记录 ERROR 并跳过自动 SSL，HTTP 服务继续启动。
+
+`check` 不启动监听、不访问网络、不执行站点脚本、不签发证书，只校验：
 
 - `config.toml` 与站点 `site.toml`（字段、范围、入口互斥、`id` 与目录名一致）；
-- 模板文件可解析、JS 语法可编译、Wasm Component 可编译且导出符合 ABI。
+- 模板文件可解析、JS 语法可编译、Wasm Component 可编译且导出符合 ABI；
+- 多站点扫描时额外校验全局证书规则：每个存在 `aliyun-alb` 目标的 ALB listener 必须恰好一个 `default = true`（`local` 不参与）；`--site` 单站点模式只校验站点自身配置，不判断跨站点 listener 规则。
 
 支持 `--config <path>`、`--sites-dir <path>`，以及 `--site <dir>` 校验单个站点。成功输出 `check ok: <n> site(s)`，失败返回非零退出码并给出字段/站点错误路径。
 
@@ -165,6 +217,19 @@ tessera --version
 cargo run -p tessera -- check --site sites\hello
 cargo run -p tessera -- --version
 ```
+
+## 自动 SSL
+
+`tessera serve` 会读取所有站点的 `[certificates.<name>]` 目标并在后台自动维护证书；目标为空时不启动该任务。
+
+- **巡检与续期**：启动后立即巡检一次，之后每 12 小时巡检一次；证书在到期前 30 天内、或配置/状态变化、部署校验失败时自动重新签发。配置变更后需重启生效。
+- **ACME DNS-01**：使用 `[acme].email`（可选）与 `[acme].directory`（为空即 Let's Encrypt 生产目录）创建或复用账户；为每个域名添加 `_acme-challenge` TXT 记录后，向 zone 的权威 NS 逐个查询并取交集等待生效。无论签发成功、失败、超时还是进程关闭，本次添加的 TXT 记录都会在独立超时内清理（清理失败时记录 WARN 并继续）。
+- **账户密钥**：`<data_dir>/acme-account.key` 为 PKCS#8 PEM（ECDSA P-256，权限 `0600`）；已有密钥直接复用并与旧 Go 版格式兼容，存在时永不覆盖，解析失败只报错并跳过签发。
+- **状态文件**：`<data_dir>/ssl-state.json`（v2），按 `<site>/<cert>` 记录域名、证书标识、到期/签发时间及部署信息；兼容旧版缺失字段，文件损坏或版本不符时按空状态重试。
+- **local 部署**：原子写入 `<data_dir>/certs/<site>/<cert>/fullchain.pem`（`0644`）与 `privkey.pem`（`0600`），目录权限 `0700`；只写文件，不触发 Nginx/Caddy reload。
+- **aliyun-alb 部署**：上传证书到 CAS 后同步 ALB listener 的默认证书或 SNI 扩展证书，轮询等待生效，并清理不再被使用的旧 `previous` 证书；CAS 历史证书不删除。
+- **失败隔离**：单个证书/目标失败只记录 ERROR 并在下个巡检周期重试，不影响其他目标，也不退出 HTTP 服务；凭据缺失仅在使用该目标时报错。
+- **全局校验**：所有 `aliyun-alb` 目标按 `listener_id` 分组，每个 listener 必须恰好一个 `default = true`（`local` 不参与）。`tessera check` 离线校验该规则并在失败时返回非零；`serve` 遇到无效全局配置只禁用自动 SSL，HTTP 仍正常提供服务。
 
 ## JS 站点运行时
 
@@ -251,10 +316,10 @@ mounts = [
 
 ## 安全与限制
 
-- 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担。
-- 配置不使用环境变量；日志不记录请求体/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
+- 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担，自动 SSL 只负责签发/续期并将证书部署到 ALB 或本地文件。
+- 配置不使用环境变量；日志不记录请求体/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
-- 当前阶段尚未实现：完整 JS 数据库与内置工具库（阶段 2，当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD）、反向代理 `app.proxy`（阶段 3）、自动 SSL/ACME 签发与部署（阶段 4）。`[certificates.*]` 与 `[acme]` 目前仅完成配置解析与校验。
+- 当前阶段尚未实现：完整 JS 数据库与内置工具库（阶段 2，当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD）、反向代理 `app.proxy`（阶段 3）。
 - 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env` 或 `setTimeout`。
 - `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
 
