@@ -866,7 +866,13 @@ server {
   - `/` 200；`/api/healthz` 返回 `version:1.6.0`；`/nope` 404；
   - `POST /api/contact` 合法请求 200 返回 `{"id":"XF-20261228-43DBDD","ok":true}`，使用 Python `sqlite3` 查询 `<temp>/contact.db` 的 `contact_messages` 查到 1 条记录（reference/name/company/phone/email/interest/consent=1/created_at 与请求一致）；页面/隐私文案与静态安全由上述集成测试覆盖。
 
-2026-12-28 线上部署验证（v1.6.0）：待执行（部署后在本节记录二进制/站点包 SHA256、页面/404/静态安全/文案、线上表单 SQLite 写入与证书/无告警验证结果）。
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.6.0** 并验证：
+
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `7CABD5B95E1CE6C825866FE6ED7A29B7E0FA31F3FC9B6B76BC5E00F6D2CC9B7F`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `0FD93F2CD0F60490B564BF4BD79931412F5131AAD3EFF107FCADCB477718042B`），`site.json` 已迁移为脱敏 `databases.main={driver:"sqlite",dsn_env:"XINFU_DB_DSN",default:true,...}`、无旧 `database` 字段、`data` 不含数据库配置；`config.toml`、`aliyun.env`、`data/` 中 SSL 与 `contact.db` 保持不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.6.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.6.0`；`journalctl` 警告级别无记录。
+- 页面与静态安全：`https://guizhouxinfu.com/api/healthz` 200 `{"ok":true,"service":"xinfu-site","version":"1.6.0",...}`；`/`、`/contact`、`/privacy` 200，`/contact` 含“提交成功”且无旧版不持久化文案；`/nope` 404；`/index.js`、`/site.json`、`/templates/home.html`、`/static/` 均 404。
+- 线上联系表单与 SQLite：`POST /api/contact` 合法 JSON → 200 `{"ok":true,"id":"XF-20261228-34AC3C"}`；Python `sqlite3` 查询 `/mnt/app/website/data/contact.db` 确认 `row_count 4`（原有 3 条记录保留，包括此前测试记录），最新行 `赵六`、`上线验证公司`、`13600136000`、`zhao@example.com`、`数字营销与广告传播`、`consent=1`、`created_at=2026-12-28T01:09:02.754Z`。
+- 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`），证书配置与状态保持有效。
 
 v1.5.0 历史记录：在 ECS + ALB 部署并验证联系表单 SQLite 持久化、隐私文案、1 年清理与最终审查修复；v1.6.0 起支持多命名连接与读写分离并统一为 `[databases.<name>]`。
 
