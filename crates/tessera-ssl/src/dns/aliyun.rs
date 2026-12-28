@@ -18,6 +18,9 @@ use crate::dns::DnsProvider;
 use crate::{SslError, SslTarget};
 
 const ALIDNS_VERSION: &str = "2015-01-09";
+const CAS_VERSION: &str = "2020-04-07";
+const ALB_VERSION: &str = "2020-06-16";
+const MAX_LIST_CERTIFICATES_PAGES: usize = 100;
 const DEFAULT_ALIDNS_ENDPOINT: &str = "https://alidns.aliyuncs.com";
 const DEFAULT_ALB_REGION: &str = "cn-hangzhou";
 const DEFAULT_TTL: u32 = 600;
@@ -51,6 +54,13 @@ impl AliyunEndpoints {
             alb: format!("https://alb.{region}.aliyuncs.com"),
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ListenerCertificate {
+    pub certificate_id: String,
+    pub is_default: bool,
+    pub status: String,
 }
 
 pub(crate) struct AliyunRpcClient {
@@ -279,6 +289,191 @@ impl AliyunRpcClient {
             ));
         }
         Ok(authoritative)
+    }
+
+    pub async fn upload_user_certificate(
+        &self,
+        name: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<String, SslError> {
+        let mut params = BTreeMap::new();
+        params.insert("Name".to_string(), name.to_string());
+        params.insert("Cert".to_string(), cert_pem.to_string());
+        params.insert("Key".to_string(), key_pem.to_string());
+        let response = self
+            .call_rpc(
+                &self.endpoints.cas,
+                CAS_VERSION,
+                "UploadUserCertificate",
+                params,
+            )
+            .await?;
+        let cert_id = match response.get("CertId") {
+            Some(Value::String(cert_id)) if !cert_id.trim().is_empty() => cert_id.trim(),
+            Some(Value::Number(cert_id)) => return Ok(format!("{cert_id}-cn-hangzhou")),
+            _ => {
+                return Err(SslError::Dns(
+                    "aliyun UploadUserCertificate response missing CertId".to_string(),
+                ));
+            }
+        };
+        Ok(format!("{cert_id}-cn-hangzhou"))
+    }
+
+    pub async fn list_listener_certificates(
+        &self,
+        listener_id: &str,
+    ) -> Result<Vec<ListenerCertificate>, SslError> {
+        let mut certificates = Vec::new();
+        let mut next_token: Option<String> = None;
+        for _ in 0..MAX_LIST_CERTIFICATES_PAGES {
+            let mut params = BTreeMap::new();
+            params.insert("ListenerId".to_string(), listener_id.to_string());
+            params.insert("MaxResults".to_string(), "100".to_string());
+            if let Some(token) = next_token.as_deref() {
+                params.insert("NextToken".to_string(), token.to_string());
+            }
+            let response = self
+                .call_rpc(
+                    &self.endpoints.alb,
+                    ALB_VERSION,
+                    "ListListenerCertificates",
+                    params,
+                )
+                .await?;
+            let entries = response
+                .get("Certificates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    SslError::Dns(
+                        "aliyun ListListenerCertificates response missing Certificates".to_string(),
+                    )
+                })?;
+            for entry in entries {
+                let object = entry.as_object().ok_or_else(|| {
+                    SslError::Dns(
+                        "aliyun ListListenerCertificates response has invalid Certificates entry"
+                            .to_string(),
+                    )
+                })?;
+                let certificate_id = match object.get("CertificateId") {
+                    Some(Value::String(id)) if !id.trim().is_empty() => id.trim().to_string(),
+                    _ => {
+                        return Err(SslError::Dns(
+                            "aliyun ListListenerCertificates response missing CertificateId"
+                                .to_string(),
+                        ));
+                    }
+                };
+                let is_default = match object.get("IsDefault") {
+                    None => false,
+                    Some(Value::Bool(is_default)) => *is_default,
+                    Some(_) => {
+                        return Err(SslError::Dns(
+                            "aliyun ListListenerCertificates response has invalid IsDefault"
+                                .to_string(),
+                        ));
+                    }
+                };
+                let status = match object.get("Status") {
+                    None => String::new(),
+                    Some(Value::String(status)) => status.clone(),
+                    Some(_) => {
+                        return Err(SslError::Dns(
+                            "aliyun ListListenerCertificates response has invalid Status"
+                                .to_string(),
+                        ));
+                    }
+                };
+                certificates.push(ListenerCertificate {
+                    certificate_id,
+                    is_default,
+                    status,
+                });
+            }
+            let token = response
+                .get("NextToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if token.is_empty() {
+                return Ok(certificates);
+            }
+            next_token = Some(token.to_string());
+        }
+        Err(SslError::Dns(
+            "aliyun ListListenerCertificates exceeded 100 page limit".to_string(),
+        ))
+    }
+
+    pub async fn update_listener_attribute(
+        &self,
+        listener_id: &str,
+        cert_id: &str,
+    ) -> Result<(), SslError> {
+        let mut params = BTreeMap::new();
+        params.insert("ListenerId".to_string(), listener_id.to_string());
+        params.insert(
+            "Certificates.1.CertificateId".to_string(),
+            cert_id.to_string(),
+        );
+        self.call_rpc(
+            &self.endpoints.alb,
+            ALB_VERSION,
+            "UpdateListenerAttribute",
+            params,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn associate_additional_certificates(
+        &self,
+        listener_id: &str,
+        cert_ids: &[String],
+    ) -> Result<(), SslError> {
+        self.mutate_additional_certificates(
+            listener_id,
+            cert_ids,
+            "AssociateAdditionalCertificatesWithListener",
+        )
+        .await
+    }
+
+    pub async fn dissociate_additional_certificates(
+        &self,
+        listener_id: &str,
+        cert_ids: &[String],
+    ) -> Result<(), SslError> {
+        self.mutate_additional_certificates(
+            listener_id,
+            cert_ids,
+            "DissociateAdditionalCertificatesFromListener",
+        )
+        .await
+    }
+
+    async fn mutate_additional_certificates(
+        &self,
+        listener_id: &str,
+        cert_ids: &[String],
+        action: &str,
+    ) -> Result<(), SslError> {
+        if cert_ids.is_empty() {
+            return Ok(());
+        }
+        let mut params = BTreeMap::new();
+        params.insert("ListenerId".to_string(), listener_id.to_string());
+        for (index, cert_id) in cert_ids.iter().enumerate() {
+            params.insert(
+                format!("Certificates.{}.CertificateId", index + 1),
+                cert_id.clone(),
+            );
+        }
+        self.call_rpc(&self.endpoints.alb, ALB_VERSION, action, params)
+            .await?;
+        Ok(())
     }
 }
 
@@ -933,5 +1128,304 @@ mod tests {
             Ok(_) => panic!("non-aliyun provider must be rejected"),
             Err(other) => panic!("unexpected error variant: {other}"),
         }
+    }
+
+    async fn cas_alb_handler(
+        State(forms): State<CapturedForms>,
+        Form(form): Form<BTreeMap<String, String>>,
+    ) -> Json<Value> {
+        let action = form.get("Action").cloned().unwrap_or_default();
+        forms.lock().unwrap().push(form);
+        let body = match action.as_str() {
+            "UploadUserCertificate" => json!({"RequestId": "r1", "CertId": "123"}),
+            "UpdateListenerAttribute" => json!({"RequestId": "r2"}),
+            "AssociateAdditionalCertificatesWithListener" => json!({"RequestId": "r3"}),
+            "DissociateAdditionalCertificatesFromListener" => json!({"RequestId": "r4"}),
+            _ => json!({"Code": "InvalidAction", "Message": "unknown action"}),
+        };
+        Json(body)
+    }
+
+    async fn list_certs_handler(
+        State(forms): State<CapturedForms>,
+        Form(form): Form<BTreeMap<String, String>>,
+    ) -> Json<Value> {
+        let next_token = form.get("NextToken").cloned();
+        forms.lock().unwrap().push(form);
+        match next_token.as_deref() {
+            None => Json(json!({
+                "RequestId": "r1",
+                "Certificates": [
+                    {"CertificateId": "cert-1", "IsDefault": true, "Status": "Associated"}
+                ],
+                "NextToken": "page-2"
+            })),
+            Some("page-2") => Json(json!({
+                "RequestId": "r2",
+                "Certificates": [
+                    {"CertificateId": "cert-2"}
+                ]
+            })),
+            _ => Json(json!({"Code": "InvalidParameter", "Message": "bad token"})),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_user_certificate_appends_region_suffix_and_sends_cert_pem() {
+        let forms: CapturedForms = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/", post(cas_alb_handler))
+            .with_state(forms.clone());
+        let (base, handle) = spawn_http(router).await;
+        let client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+
+        let cert_id = client
+            .upload_user_certificate("alpha-web-20260102T030405Z", "CERT-PEM", "KEY-PEM")
+            .await
+            .expect("upload should succeed");
+        assert_eq!(cert_id, "123-cn-hangzhou");
+        handle.abort();
+
+        let recorded = forms.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].get("Action").map(String::as_str),
+            Some("UploadUserCertificate")
+        );
+        assert_eq!(
+            recorded[0].get("Version").map(String::as_str),
+            Some("2020-04-07")
+        );
+        assert_eq!(
+            recorded[0].get("Name").map(String::as_str),
+            Some("alpha-web-20260102T030405Z")
+        );
+        assert_eq!(
+            recorded[0].get("Cert").map(String::as_str),
+            Some("CERT-PEM")
+        );
+        assert_eq!(recorded[0].get("Key").map(String::as_str), Some("KEY-PEM"));
+
+        let missing_router =
+            Router::new().route("/", post(|| async { Json(json!({"RequestId": "r1"})) }));
+        let (missing_base, missing_handle) = spawn_http(missing_router).await;
+        let missing_client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&missing_base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+        let err = missing_client
+            .upload_user_certificate("name", "CERT-PEM", "KEY-PEM")
+            .await
+            .expect_err("missing CertId must fail");
+        assert!(err.to_string().contains("CertId"));
+        assert!(!err.to_string().contains("CERT-PEM"));
+        assert!(!err.to_string().contains("KEY-PEM"));
+        missing_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn list_listener_certificates_follows_next_token_and_parses_entries() {
+        let forms: CapturedForms = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/", post(list_certs_handler))
+            .with_state(forms.clone());
+        let (base, handle) = spawn_http(router).await;
+        let client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+
+        let certificates = client
+            .list_listener_certificates("listener-1")
+            .await
+            .expect("list should succeed");
+        handle.abort();
+
+        assert_eq!(certificates.len(), 2);
+        assert_eq!(certificates[0].certificate_id, "cert-1");
+        assert!(certificates[0].is_default);
+        assert_eq!(certificates[0].status, "Associated");
+        assert_eq!(certificates[1].certificate_id, "cert-2");
+        assert!(!certificates[1].is_default);
+        assert_eq!(certificates[1].status, "");
+
+        let recorded = forms.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for form in &recorded {
+            assert_eq!(
+                form.get("Action").map(String::as_str),
+                Some("ListListenerCertificates")
+            );
+            assert_eq!(form.get("Version").map(String::as_str), Some("2020-06-16"));
+            assert_eq!(
+                form.get("ListenerId").map(String::as_str),
+                Some("listener-1")
+            );
+            assert_eq!(form.get("MaxResults").map(String::as_str), Some("100"));
+        }
+        assert!(!recorded[0].contains_key("NextToken"));
+        assert_eq!(
+            recorded[1].get("NextToken").map(String::as_str),
+            Some("page-2")
+        );
+
+        let missing_router =
+            Router::new().route("/", post(|| async { Json(json!({"RequestId": "r1"})) }));
+        let (missing_base, missing_handle) = spawn_http(missing_router).await;
+        let missing_client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&missing_base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+        let err = missing_client
+            .list_listener_certificates("listener-1")
+            .await
+            .expect_err("missing Certificates must fail");
+        assert!(err.to_string().contains("Certificates"));
+        missing_handle.abort();
+
+        let non_array_router = Router::new().route(
+            "/",
+            post(|| async { Json(json!({"Certificates": "oops"})) }),
+        );
+        let (non_array_base, non_array_handle) = spawn_http(non_array_router).await;
+        let non_array_client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&non_array_base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+        let err = non_array_client
+            .list_listener_certificates("listener-1")
+            .await
+            .expect_err("non-array Certificates must fail");
+        assert!(err.to_string().contains("Certificates"));
+        non_array_handle.abort();
+
+        let missing_id_router = Router::new().route(
+            "/",
+            post(|| async { Json(json!({"Certificates": [{"IsDefault": true}]})) }),
+        );
+        let (missing_id_base, missing_id_handle) = spawn_http(missing_id_router).await;
+        let missing_id_client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&missing_id_base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+        let err = missing_id_client
+            .list_listener_certificates("listener-1")
+            .await
+            .expect_err("missing CertificateId must fail");
+        assert!(err.to_string().contains("CertificateId"));
+        missing_id_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn alb_mutation_actions_send_indexed_certificate_params() {
+        let forms: CapturedForms = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/", post(cas_alb_handler))
+            .with_state(forms.clone());
+        let (base, handle) = spawn_http(router).await;
+        let client = AliyunRpcClient::for_test(
+            "test-key",
+            "test-secret",
+            test_endpoints(&base),
+            fixed_timestamp(),
+            "fixed-nonce",
+        );
+
+        client
+            .update_listener_attribute("listener-1", "cert-1")
+            .await
+            .expect("update should succeed");
+        client
+            .associate_additional_certificates(
+                "listener-1",
+                &["cert-1".to_string(), "cert-2".to_string()],
+            )
+            .await
+            .expect("associate should succeed");
+        client
+            .dissociate_additional_certificates("listener-1", &["cert-3".to_string()])
+            .await
+            .expect("dissociate should succeed");
+        client
+            .associate_additional_certificates("listener-1", &[])
+            .await
+            .expect("empty associate should be a no-op");
+        client
+            .dissociate_additional_certificates("listener-1", &[])
+            .await
+            .expect("empty dissociate should be a no-op");
+        handle.abort();
+
+        let recorded = forms.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+
+        assert_eq!(
+            recorded[0].get("Action").map(String::as_str),
+            Some("UpdateListenerAttribute")
+        );
+        assert_eq!(
+            recorded[0].get("Version").map(String::as_str),
+            Some("2020-06-16")
+        );
+        assert_eq!(
+            recorded[0].get("ListenerId").map(String::as_str),
+            Some("listener-1")
+        );
+        assert_eq!(
+            recorded[0]
+                .get("Certificates.1.CertificateId")
+                .map(String::as_str),
+            Some("cert-1")
+        );
+
+        assert_eq!(
+            recorded[1].get("Action").map(String::as_str),
+            Some("AssociateAdditionalCertificatesWithListener")
+        );
+        assert_eq!(
+            recorded[1]
+                .get("Certificates.1.CertificateId")
+                .map(String::as_str),
+            Some("cert-1")
+        );
+        assert_eq!(
+            recorded[1]
+                .get("Certificates.2.CertificateId")
+                .map(String::as_str),
+            Some("cert-2")
+        );
+
+        assert_eq!(
+            recorded[2].get("Action").map(String::as_str),
+            Some("DissociateAdditionalCertificatesFromListener")
+        );
+        assert_eq!(
+            recorded[2]
+                .get("Certificates.1.CertificateId")
+                .map(String::as_str),
+            Some("cert-3")
+        );
+        assert!(!recorded[2].contains_key("Certificates.2.CertificateId"));
     }
 }

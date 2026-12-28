@@ -1,3 +1,4 @@
+mod deploy;
 mod dns;
 mod state;
 mod targets;
