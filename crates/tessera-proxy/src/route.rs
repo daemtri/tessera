@@ -8,16 +8,23 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 
+use crate::balance::RouteBalancer;
 use crate::config::ProxyConfig;
 
 pub struct ProxyRoute {
     pub(crate) site_id: String,
     pub(crate) config: ProxyConfig,
+    pub(crate) balancer: RouteBalancer,
 }
 
 impl ProxyRoute {
     pub(crate) fn new(site_id: String, config: ProxyConfig) -> Self {
-        Self { site_id, config }
+        let balancer = RouteBalancer::new(config.upstreams.clone(), config.load_balancer);
+        Self {
+            site_id,
+            config,
+            balancer,
+        }
     }
 
     pub fn pattern(&self) -> &str {
