@@ -9,6 +9,7 @@ axum.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+notify.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tessera-config = { path = "../tessera-config" }
@@ -23,6 +24,7 @@ tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tracing-subscriber.workspace = true

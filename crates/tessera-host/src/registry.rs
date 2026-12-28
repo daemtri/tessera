@@ -1,14 +1,16 @@
 //! Site discovery, configuration loading and runtime slot registry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use tessera_config::{SiteConfig, SiteEntryKind, load_site_config};
+use tessera_config::{LoadedSite, SiteConfig, SiteEntryKind, load_site_config};
 use tessera_js::{JsConfig, spawn_js_runtime};
-use tessera_runtime::SiteRuntime;
+use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tessera_wasm::{WasmConfig, spawn_wasm_runtime};
 
 use crate::router::normalize_host;
@@ -16,93 +18,156 @@ use crate::{HostConfig, HostError};
 
 pub(crate) const MAX_REQUEST_BODY: usize = 1 << 20;
 pub(crate) const MAX_RESPONSE_BODY: usize = 16 << 20;
+const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Wrapper around a site runtime that supports deferred shutdown when a slot
+/// is removed while requests still hold a reference to it.
+///
+/// Replacement drops the old lease without forcing shutdown; the underlying
+/// worker exits naturally after the last in-flight reference is dropped.
+pub(crate) struct RuntimeLease {
+    inner: Arc<dyn SiteRuntime>,
+    shutdown_on_drop: AtomicBool,
+}
+
+impl RuntimeLease {
+    fn active(inner: Arc<dyn SiteRuntime>) -> Self {
+        Self {
+            inner,
+            shutdown_on_drop: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) async fn handle(
+        &self,
+        req: RuntimeRequest,
+    ) -> Result<RuntimeResponse, RuntimeError> {
+        self.inner.handle(req).await
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+
+    fn retire(&self) {
+        self.shutdown_on_drop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        if self.shutdown_on_drop.load(Ordering::Acquire) {
+            self.inner.shutdown();
+        }
+    }
+}
 
 pub(crate) struct SiteSlot {
     pub(crate) config: SiteConfig,
-    pub(crate) runtime: Option<Arc<dyn SiteRuntime>>,
+    pub(crate) runtime: Option<Arc<RuntimeLease>>,
     /// Last runtime initialization error, retained for diagnostics/reload.
     #[allow(dead_code)]
     pub(crate) error: Option<String>,
 }
 
+#[derive(Default)]
+struct RegistryState {
+    slots: BTreeMap<String, Arc<SiteSlot>>,
+    hosts: HashMap<String, Arc<SiteSlot>>,
+    default_slot: Option<Arc<SiteSlot>>,
+}
+
+struct Assignment {
+    slots: BTreeMap<String, Arc<SiteSlot>>,
+    hosts: HashMap<String, Arc<SiteSlot>>,
+    default_slot: Option<Arc<SiteSlot>>,
+    rejected: HashMap<String, String>,
+}
+
 pub(crate) struct SiteRegistry {
-    pub(crate) hosts: HashMap<String, Arc<SiteSlot>>,
-    pub(crate) default_slot: Option<Arc<SiteSlot>>,
-    pub(crate) slots: Vec<Arc<SiteSlot>>,
-    /// Root directory scanned for site subdirectories (used by reload/rescan).
-    #[allow(dead_code)]
-    pub(crate) sites_root: PathBuf,
+    config: Arc<HostConfig>,
+    state: RwLock<RegistryState>,
+    /// Serializes reload/rescan mutations without blocking request routing.
+    reload_lock: Mutex<()>,
+    /// Site directory -> last logged failure fingerprint.
+    failures: Mutex<HashMap<String, String>>,
+    last_rescan: Mutex<Option<Instant>>,
+    shutdown: AtomicBool,
+}
+
+enum SpawnFailure {
+    Js(String),
+    Wasm(String),
+}
+
+impl SpawnFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Js(message) | Self::Wasm(message) => message,
+        }
+    }
+
+    fn log_start_failure(&self, site: &str) {
+        match self {
+            Self::Js(message) => {
+                tracing::error!(site = %site, error = %message, "failed to start js runtime");
+            }
+            Self::Wasm(message) => {
+                tracing::error!(site = %site, error = %message, "failed to start wasm runtime");
+            }
+        }
+    }
 }
 
 impl SiteRegistry {
-    pub(crate) fn scan(config: &HostConfig) -> Result<Self, HostError> {
-        let entries = std::fs::read_dir(&config.sites_root).map_err(|err| {
+    pub(crate) fn scan(config: &Arc<HostConfig>) -> Result<Self, HostError> {
+        let dirs = list_site_dirs(&config.sites_root).map_err(|err| {
             HostError::Io(format!(
                 "failed to read sites root {}: {err}",
                 config.sites_root.display()
             ))
         })?;
 
-        let mut dirs = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    tracing::error!(
-                        sites_root = %config.sites_root.display(),
-                        error = %err,
-                        "failed to read sites directory entry"
-                    );
-                    continue;
-                }
-            };
-            match entry.file_type() {
-                Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::error!(
-                        path = %entry.path().display(),
-                        error = %err,
-                        "failed to inspect sites directory entry"
-                    );
-                }
-            }
-        }
-        dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-
-        let mut registry = Self {
-            hosts: HashMap::new(),
-            default_slot: None,
-            slots: Vec::new(),
-            sites_root: config.sites_root.clone(),
+        let registry = Self {
+            config: config.clone(),
+            state: RwLock::new(RegistryState::default()),
+            reload_lock: Mutex::new(()),
+            failures: Mutex::new(HashMap::new()),
+            last_rescan: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
         };
+
+        let mut slots = BTreeMap::new();
+        let mut hosts: HashMap<String, Arc<SiteSlot>> = HashMap::new();
+        let mut default_slot: Option<Arc<SiteSlot>> = None;
         let mut seen_ids = HashSet::new();
 
-        for dir in dirs {
-            let dir_name = dir
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-
+        for (dir_name, dir) in dirs {
             let loaded = match load_site_config(&dir) {
                 Ok(loaded) => loaded,
                 Err(err) => {
-                    tracing::error!(
-                        site_dir = %dir_name,
-                        error = %truncate_chars(&err.sanitized(), 300),
-                        "skipping site with invalid config"
-                    );
+                    let summary = truncate_chars(&err.sanitized(), 300);
+                    if registry.record_failure(&dir_name, &format!("config:{summary}")) {
+                        tracing::error!(
+                            site_dir = %dir_name,
+                            error = %summary,
+                            "skipping site with invalid config"
+                        );
+                    }
                     continue;
                 }
             };
 
             let id = loaded.config.id.clone();
             if seen_ids.contains(&id) {
-                tracing::error!(
-                    site = %id,
-                    site_dir = %dir_name,
-                    "skipping site with duplicate id"
-                );
+                let summary = format!("duplicate id {id}");
+                if registry.record_failure(&dir_name, &format!("conflict:{summary}")) {
+                    tracing::error!(
+                        site = %id,
+                        site_dir = %dir_name,
+                        "skipping site with duplicate id"
+                    );
+                }
                 continue;
             }
 
@@ -110,65 +175,558 @@ impl SiteRegistry {
             let mut conflicting_host = None;
             for domain in &loaded.config.domains {
                 let host = normalize_host(&domain.host);
-                if host.is_empty() || registry.hosts.contains_key(&host) {
+                if host.is_empty() || hosts.contains_key(&host) {
                     conflicting_host = Some(host);
                     break;
                 }
                 domain_hosts.push(host);
             }
             if let Some(host) = conflicting_host {
-                tracing::error!(
-                    site = %id,
-                    site_dir = %dir_name,
-                    host = %host,
-                    "skipping site with duplicate or invalid host"
-                );
+                let summary = if host.is_empty() {
+                    "invalid host".to_string()
+                } else {
+                    format!("duplicate host {host}")
+                };
+                if registry.record_failure(&dir_name, &format!("conflict:{summary}")) {
+                    tracing::error!(
+                        site = %id,
+                        site_dir = %dir_name,
+                        host = %host,
+                        "skipping site with duplicate or invalid host"
+                    );
+                }
                 continue;
             }
 
-            if loaded.config.default && registry.default_slot.is_some() {
-                tracing::error!(
-                    site = %id,
-                    site_dir = %dir_name,
-                    "skipping site with extra default=true"
-                );
+            if loaded.config.default && default_slot.is_some() {
+                let summary = "extra default=true".to_string();
+                if registry.record_failure(&dir_name, &format!("conflict:{summary}")) {
+                    tracing::error!(
+                        site = %id,
+                        site_dir = %dir_name,
+                        "skipping site with extra default=true"
+                    );
+                }
                 continue;
             }
 
-            let (runtime, error) = spawn_slot_runtime(config, &loaded, &id);
+            let (runtime, error) = match spawn_slot_runtime(config, &loaded, &id) {
+                Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
+                Err(failure) => {
+                    let message = truncate_chars(failure.message(), 300);
+                    if registry.record_failure(&id, &format!("runtime:{message}")) {
+                        failure.log_start_failure(&id);
+                    }
+                    (None, Some(message))
+                }
+            };
             let slot = Arc::new(SiteSlot {
                 config: loaded.config,
                 runtime,
                 error,
             });
+            let default_site = slot.config.default;
 
             seen_ids.insert(id);
             for host in domain_hosts {
-                registry.hosts.insert(host, slot.clone());
+                hosts.insert(host, slot.clone());
             }
-            if slot.config.default {
-                registry.default_slot = Some(slot.clone());
+            if default_site {
+                default_slot = Some(slot.clone());
             }
-            registry.slots.push(slot);
+            slots.insert(dir_name, slot);
         }
 
+        *write_lock(&registry.state) = RegistryState {
+            slots,
+            hosts,
+            default_slot,
+        };
         Ok(registry)
     }
 
+    pub(crate) fn resolve(&self, host: &str) -> Option<Arc<SiteSlot>> {
+        let state = read_lock(&self.state);
+        if !host.is_empty()
+            && let Some(slot) = state.hosts.get(host)
+        {
+            return Some(slot.clone());
+        }
+        state.default_slot.clone()
+    }
+
+    pub(crate) fn has_host(&self, host: &str) -> bool {
+        if host.is_empty() {
+            return false;
+        }
+        read_lock(&self.state).hosts.contains_key(host)
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
     pub(crate) fn shutdown(&self) {
-        for slot in &self.slots {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slots: Vec<Arc<SiteSlot>> = {
+            let state = read_lock(&self.state);
+            state.slots.values().cloned().collect()
+        };
+        for slot in slots {
             if let Some(runtime) = &slot.runtime {
                 runtime.shutdown();
             }
         }
     }
+
+    /// Rebuild the runtime for one site directory, or remove it when the
+    /// directory or `site.toml` is gone.
+    pub(crate) fn reload_site(&self, site_name: &str) {
+        let _guard = lock_mutex(&self.reload_lock);
+        if self.is_shutdown() {
+            return;
+        }
+        let dir = self.config.sites_root.join(site_name);
+        if !dir.is_dir() || !dir.join("site.toml").is_file() {
+            self.remove_site_locked(site_name);
+            return;
+        }
+
+        let loaded = match load_site_config(&dir) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let summary = truncate_chars(&err.sanitized(), 300);
+                self.log_reload_failure_once(site_name, &format!("config:{summary}"), &summary);
+                return;
+            }
+        };
+        let id = loaded.config.id.clone();
+        let existing = read_lock(&self.state).slots.get(site_name).cloned();
+
+        // Validate acceptance against the current accepted set before spawning.
+        let placeholder = Arc::new(SiteSlot {
+            config: loaded.config.clone(),
+            runtime: None,
+            error: None,
+        });
+        {
+            let mut entries = read_lock(&self.state).slots.clone();
+            entries.insert(site_name.to_string(), placeholder);
+            let assignment = compute_assignment(entries);
+            if !assignment.slots.contains_key(site_name) {
+                let reason = assignment
+                    .rejected
+                    .get(site_name)
+                    .cloned()
+                    .unwrap_or_else(|| "conflict".to_string());
+                let summary = format!("conflict: {reason}");
+                self.log_reload_failure_once(site_name, &summary, &summary);
+                return;
+            }
+        }
+
+        let (runtime, error) = match spawn_slot_runtime(&self.config, &loaded, &id) {
+            Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
+            Err(failure) => {
+                let message = truncate_chars(failure.message(), 300);
+                let fingerprint_input = format!("runtime:{message}");
+                self.log_reload_failure_once(site_name, &fingerprint_input, "runtime start failed");
+                if existing.is_some() {
+                    // Failed reload keeps the previous config and runtime.
+                    return;
+                }
+                (None, Some(message))
+            }
+        };
+
+        if self.is_shutdown() {
+            if let Some(runtime) = runtime {
+                runtime.shutdown();
+            }
+            return;
+        }
+
+        let new_slot = Arc::new(SiteSlot {
+            config: loaded.config,
+            runtime,
+            error,
+        });
+        let success = new_slot.runtime.is_some();
+        let mut entries = read_lock(&self.state).slots.clone();
+        entries.insert(site_name.to_string(), new_slot);
+        let assignment = compute_assignment(entries);
+        if !assignment.slots.contains_key(site_name) {
+            return;
+        }
+        let previous_keys: Vec<String> = read_lock(&self.state).slots.keys().cloned().collect();
+        for (key, reason) in &assignment.rejected {
+            if key != site_name && previous_keys.contains(key) {
+                let summary = format!("conflict: {reason}");
+                self.log_reload_failure_once(key, &summary, &summary);
+            }
+        }
+        let retired = self.apply_assignment(assignment, Some(site_name));
+        if success {
+            self.clear_failure(site_name);
+        }
+        drop(retired);
+    }
+
+    /// Rescan the sites root, adding new/previous-rejected sites and removing
+    /// directories or `site.toml` files that disappeared.
+    pub(crate) fn rescan(&self) {
+        let _guard = lock_mutex(&self.reload_lock);
+        if self.is_shutdown() {
+            return;
+        }
+        let dirs = match list_site_dirs(&self.config.sites_root) {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                tracing::error!(
+                    sites_root = %self.config.sites_root.display(),
+                    error = %err,
+                    "failed to rescan sites root"
+                );
+                return;
+            }
+        };
+        let dir_map: BTreeMap<String, PathBuf> = dirs.into_iter().collect();
+        let current = read_lock(&self.state).slots.clone();
+
+        let mut entries = BTreeMap::new();
+        for (key, slot) in &current {
+            if let Some(dir) = dir_map.get(key)
+                && dir.join("site.toml").is_file()
+            {
+                entries.insert(key.clone(), slot.clone());
+            }
+        }
+
+        let mut candidates: Vec<(String, LoadedSite)> = Vec::new();
+        for (name, dir) in &dir_map {
+            if entries.contains_key(name) || !dir.join("site.toml").is_file() {
+                continue;
+            }
+            match load_site_config(dir) {
+                Ok(loaded) => candidates.push((name.clone(), loaded)),
+                Err(err) => {
+                    let summary = truncate_chars(&err.sanitized(), 300);
+                    if self.record_failure(name, &format!("config:{summary}")) {
+                        tracing::error!(
+                            site_dir = %name,
+                            error = %summary,
+                            "skipping site with invalid config"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut prospective = entries.clone();
+        for (name, loaded) in &candidates {
+            prospective.insert(
+                name.clone(),
+                Arc::new(SiteSlot {
+                    config: loaded.config.clone(),
+                    runtime: None,
+                    error: None,
+                }),
+            );
+        }
+        let assignment = compute_assignment(prospective);
+        for (name, _) in &candidates {
+            if !assignment.slots.contains_key(name) {
+                let reason = assignment
+                    .rejected
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "conflict".to_string());
+                let summary = format!("conflict: {reason}");
+                self.log_reload_failure_once(name, &summary, &summary);
+            }
+        }
+
+        let mut final_entries = assignment.slots.clone();
+        for (name, loaded) in &candidates {
+            if !assignment.slots.contains_key(name) {
+                continue;
+            }
+            let id = loaded.config.id.clone();
+            let (runtime, error, success) = match spawn_slot_runtime(&self.config, loaded, &id) {
+                Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None, true),
+                Err(failure) => {
+                    let message = truncate_chars(failure.message(), 300);
+                    let fingerprint_input = format!("runtime:{message}");
+                    self.log_reload_failure_once(name, &fingerprint_input, "runtime start failed");
+                    (None, Some(message), false)
+                }
+            };
+            if self.is_shutdown() {
+                if let Some(runtime) = runtime {
+                    runtime.shutdown();
+                }
+                return;
+            }
+            if success {
+                self.clear_failure(name);
+            }
+            final_entries.insert(
+                name.clone(),
+                Arc::new(SiteSlot {
+                    config: loaded.config.clone(),
+                    runtime,
+                    error,
+                }),
+            );
+        }
+
+        let final_assignment = compute_assignment(final_entries);
+        for (key, reason) in &final_assignment.rejected {
+            if entries.contains_key(key) {
+                let summary = format!("conflict: {reason}");
+                self.log_reload_failure_once(key, &summary, &summary);
+            }
+        }
+        let retired = self.apply_assignment(final_assignment, None);
+
+        for key in current.keys() {
+            if !dir_map
+                .get(key)
+                .is_some_and(|dir| dir.join("site.toml").is_file())
+            {
+                self.clear_failure(key);
+            }
+        }
+        drop(retired);
+    }
+
+    /// Trigger a rescan at most once per second for unknown-host requests.
+    pub(crate) fn maybe_rescan(&self) -> bool {
+        if self.is_shutdown() {
+            return false;
+        }
+        {
+            let mut last = lock_mutex(&self.last_rescan);
+            let now = Instant::now();
+            if let Some(previous) = *last
+                && now.duration_since(previous) < RESCAN_INTERVAL
+            {
+                return false;
+            }
+            *last = Some(now);
+        }
+        self.rescan();
+        true
+    }
+
+    fn remove_site_locked(&self, site_name: &str) {
+        let removed = {
+            let mut state = write_lock(&self.state);
+            let Some(removed) = state.slots.remove(site_name) else {
+                drop(state);
+                self.clear_failure(site_name);
+                return;
+            };
+            let (hosts, default_slot) = build_routing(&state.slots);
+            state.hosts = hosts;
+            state.default_slot = default_slot;
+            removed
+        };
+        if let Some(runtime) = &removed.runtime {
+            runtime.retire();
+        }
+        drop(removed);
+        self.clear_failure(site_name);
+    }
+
+    fn apply_assignment(
+        &self,
+        assignment: Assignment,
+        replacement_key: Option<&str>,
+    ) -> Vec<Arc<SiteSlot>> {
+        let Assignment {
+            slots: new_slots,
+            hosts,
+            default_slot,
+            ..
+        } = assignment;
+        let old_slots = {
+            let mut state = write_lock(&self.state);
+            let old = std::mem::replace(&mut state.slots, new_slots.clone());
+            state.hosts = hosts;
+            state.default_slot = default_slot;
+            old
+        };
+        let mut retired = Vec::new();
+        for (key, old_slot) in old_slots {
+            if new_slots
+                .get(&key)
+                .is_some_and(|new_slot| Arc::ptr_eq(new_slot, &old_slot))
+            {
+                continue;
+            }
+            if Some(key.as_str()) == replacement_key {
+                // Atomic replacement: old runtime drops naturally once all
+                // in-flight requests release their Arc (no forced shutdown).
+                continue;
+            }
+            if let Some(runtime) = &old_slot.runtime {
+                runtime.retire();
+            }
+            retired.push(old_slot);
+        }
+        retired
+    }
+
+    fn record_failure(&self, site: &str, input: &str) -> bool {
+        let fingerprint = failure_fingerprint(input);
+        let mut failures = lock_mutex(&self.failures);
+        if failures.get(site).is_some_and(|prev| *prev == fingerprint) {
+            return false;
+        }
+        failures.insert(site.to_string(), fingerprint);
+        true
+    }
+
+    fn clear_failure(&self, site: &str) {
+        lock_mutex(&self.failures).remove(site);
+    }
+
+    fn log_reload_failure_once(&self, site: &str, fingerprint_input: &str, summary: &str) {
+        if self.record_failure(site, fingerprint_input) {
+            tracing::error!(
+                site = %site,
+                error = %truncate_chars(summary, 300),
+                "site reload failed"
+            );
+        }
+    }
+}
+
+fn failure_fingerprint(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn compute_assignment(entries: BTreeMap<String, Arc<SiteSlot>>) -> Assignment {
+    let mut slots = BTreeMap::new();
+    let mut hosts: HashMap<String, Arc<SiteSlot>> = HashMap::new();
+    let mut default_slot: Option<Arc<SiteSlot>> = None;
+    let mut rejected = HashMap::new();
+    let mut seen_ids = HashSet::new();
+
+    for (key, slot) in entries {
+        let id = slot.config.id.clone();
+        if seen_ids.contains(&id) {
+            rejected.insert(key, "duplicate id".to_string());
+            continue;
+        }
+        let mut domain_hosts = Vec::with_capacity(slot.config.domains.len());
+        let mut conflict = None;
+        for domain in &slot.config.domains {
+            let host = normalize_host(&domain.host);
+            if host.is_empty() || hosts.contains_key(&host) {
+                conflict = Some(host);
+                break;
+            }
+            domain_hosts.push(host);
+        }
+        if let Some(host) = conflict {
+            if host.is_empty() {
+                rejected.insert(key, "invalid host".to_string());
+            } else {
+                rejected.insert(key, format!("duplicate host {host}"));
+            }
+            continue;
+        }
+        if slot.config.default && default_slot.is_some() {
+            rejected.insert(key, "extra default=true".to_string());
+            continue;
+        }
+        seen_ids.insert(id);
+        for host in domain_hosts {
+            hosts.insert(host, slot.clone());
+        }
+        if slot.config.default {
+            default_slot = Some(slot.clone());
+        }
+        slots.insert(key, slot);
+    }
+
+    Assignment {
+        slots,
+        hosts,
+        default_slot,
+        rejected,
+    }
+}
+
+fn build_routing(
+    slots: &BTreeMap<String, Arc<SiteSlot>>,
+) -> (HashMap<String, Arc<SiteSlot>>, Option<Arc<SiteSlot>>) {
+    let mut hosts = HashMap::new();
+    let mut default_slot = None;
+    for slot in slots.values() {
+        for domain in &slot.config.domains {
+            let host = normalize_host(&domain.host);
+            if !host.is_empty() {
+                hosts.insert(host, slot.clone());
+            }
+        }
+        if slot.config.default {
+            default_slot = Some(slot.clone());
+        }
+    }
+    (hosts, default_slot)
+}
+
+fn list_site_dirs(sites_root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let entries = std::fs::read_dir(sites_root)?;
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::error!(
+                    sites_root = %sites_root.display(),
+                    error = %err,
+                    "failed to read sites directory entry"
+                );
+                continue;
+            }
+        };
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                dirs.push((name, entry.path()));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(
+                    path = %entry.path().display(),
+                    error = %err,
+                    "failed to inspect sites directory entry"
+                );
+            }
+        }
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(dirs)
 }
 
 fn spawn_slot_runtime(
     host_config: &HostConfig,
-    loaded: &tessera_config::LoadedSite,
+    loaded: &LoadedSite,
     id: &str,
-) -> (Option<Arc<dyn SiteRuntime>>, Option<String>) {
+) -> Result<Arc<dyn SiteRuntime>, SpawnFailure> {
     match loaded.entry {
         SiteEntryKind::Js => {
             let asset_version = compute_asset_version(&loaded.dir, id);
@@ -182,14 +740,8 @@ fn spawn_slot_runtime(
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
             };
-            match spawn_js_runtime(js_config) {
-                Ok(runtime) => (Some(runtime), None),
-                Err(err) => {
-                    let message = truncate_chars(&err.to_string(), 300);
-                    tracing::error!(site = %id, error = %message, "failed to start js runtime");
-                    (None, Some(message))
-                }
-            }
+            spawn_js_runtime(js_config)
+                .map_err(|err| SpawnFailure::Js(truncate_chars(&err.to_string(), 300)))
         }
         SiteEntryKind::Wasm => {
             let wasm_config = WasmConfig {
@@ -202,16 +754,22 @@ fn spawn_slot_runtime(
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
             };
-            match spawn_wasm_runtime(wasm_config) {
-                Ok(runtime) => (Some(runtime), None),
-                Err(err) => {
-                    let message = truncate_chars(&err.to_string(), 300);
-                    tracing::error!(site = %id, error = %message, "failed to start wasm runtime");
-                    (None, Some(message))
-                }
-            }
+            spawn_wasm_runtime(wasm_config)
+                .map_err(|err| SpawnFailure::Wasm(truncate_chars(&err.to_string(), 300)))
         }
     }
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|err| err.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|err| err.into_inner())
+}
+
+fn lock_mutex<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 /// Hash all regular files under `public/**` (sorted by relative path) and return
@@ -293,5 +851,342 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
         let mut truncated: String = value.chars().take(max_chars).collect();
         truncated.push_str("...");
         truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+
+    struct FakeRuntime {
+        body: &'static str,
+        shutdown_called: Arc<AtomicBool>,
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SiteRuntime for FakeRuntime {
+        async fn handle(&self, _req: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError> {
+            let started = self.started.lock().unwrap().take();
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            Ok(RuntimeResponse::new(
+                http::StatusCode::OK,
+                bytes::Bytes::from_static(self.body.as_bytes()),
+            ))
+        }
+
+        fn shutdown(&self) {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn test_config(root: &Path, sites: PathBuf) -> Arc<HostConfig> {
+        Arc::new(HostConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_url: None,
+            sites_root: sites,
+            data_dir: root.join("data"),
+            trust_proxy: false,
+            version: "2.0.0".into(),
+            watch_debounce: Duration::from_millis(50),
+        })
+    }
+
+    fn site_slot_config() -> SiteConfig {
+        tessera_config::parse_site_config(
+            "app",
+            "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+            SiteEntryKind::Js,
+        )
+        .unwrap()
+    }
+
+    fn registry_with_slot(
+        config: Arc<HostConfig>,
+        runtime: Option<Arc<RuntimeLease>>,
+    ) -> SiteRegistry {
+        let slot = Arc::new(SiteSlot {
+            config: site_slot_config(),
+            runtime,
+            error: None,
+        });
+        let mut slots = BTreeMap::new();
+        slots.insert("app".to_string(), slot);
+        let (hosts, default_slot) = build_routing(&slots);
+        SiteRegistry {
+            config,
+            state: RwLock::new(RegistryState {
+                slots,
+                hosts,
+                default_slot,
+            }),
+            reload_lock: Mutex::new(()),
+            failures: Mutex::new(HashMap::new()),
+            last_rescan: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    fn replace_test_slot(registry: &SiteRegistry, runtime: Arc<RuntimeLease>) {
+        let new_slot = Arc::new(SiteSlot {
+            config: site_slot_config(),
+            runtime: Some(runtime),
+            error: None,
+        });
+        let mut entries = read_lock(&registry.state).slots.clone();
+        entries.insert("app".to_string(), new_slot);
+        let assignment = compute_assignment(entries);
+        let retired = registry.apply_assignment(assignment, Some("app"));
+        drop(retired);
+    }
+
+    fn http_request() -> Request<axum::body::Body> {
+        Request::builder()
+            .uri("/")
+            .header("host", "app.example.com")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replacement_keeps_old_runtime_alive_until_inflight_finishes() {
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = test_config(root.path(), root.path().join("sites"));
+        let old_shutdown = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let old_inner = Arc::new(FakeRuntime {
+            body: "old",
+            shutdown_called: old_shutdown.clone(),
+            started: Mutex::new(Some(started_tx)),
+            gate: Mutex::new(Some(gate_rx)),
+        });
+        let old_weak = Arc::downgrade(&old_inner);
+        let old_dyn: Arc<dyn SiteRuntime> = old_inner;
+        let old_lease = Arc::new(RuntimeLease::active(old_dyn));
+        let registry = Arc::new(registry_with_slot(config.clone(), Some(old_lease)));
+        let app = crate::router::build_router(config, registry.clone());
+
+        let app_for_req = app.clone();
+        let inflight = tokio::spawn(async move {
+            let resp = app_for_req.oneshot(http_request()).await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            body.to_vec()
+        });
+        started_rx.await.unwrap();
+
+        let new_shutdown = Arc::new(AtomicBool::new(false));
+        let new_inner = Arc::new(FakeRuntime {
+            body: "new",
+            shutdown_called: new_shutdown.clone(),
+            started: Mutex::new(None),
+            gate: Mutex::new(None),
+        });
+        replace_test_slot(
+            &registry,
+            Arc::new(RuntimeLease::active(new_inner as Arc<dyn SiteRuntime>)),
+        );
+
+        assert!(
+            !old_shutdown.load(Ordering::SeqCst),
+            "replacement must not force-shutdown old runtime"
+        );
+        assert!(
+            old_weak.upgrade().is_some(),
+            "old runtime must stay alive while request is in flight"
+        );
+
+        let resp = app.clone().oneshot(http_request()).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"new", "new requests must use new runtime");
+
+        gate_tx.send(()).unwrap();
+        let old_body = inflight.await.unwrap();
+        assert_eq!(
+            old_body, b"old",
+            "in-flight request must finish on old runtime"
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while old_weak.upgrade().is_some() && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            old_weak.upgrade().is_none(),
+            "old runtime must drop after in-flight request finishes"
+        );
+        assert!(
+            !old_shutdown.load(Ordering::SeqCst),
+            "old runtime still must not have been force-shutdown"
+        );
+        assert!(!new_shutdown.load(Ordering::SeqCst));
+        registry.shutdown();
+    }
+
+    #[tokio::test]
+    async fn deletion_lets_inflight_finish_then_shuts_down_old_runtime() {
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = test_config(root.path(), root.path().join("sites"));
+        let old_shutdown = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let old_inner = Arc::new(FakeRuntime {
+            body: "old",
+            shutdown_called: old_shutdown.clone(),
+            started: Mutex::new(Some(started_tx)),
+            gate: Mutex::new(Some(gate_rx)),
+        });
+        let old_weak = Arc::downgrade(&old_inner);
+        let old_dyn: Arc<dyn SiteRuntime> = old_inner;
+        let old_lease = Arc::new(RuntimeLease::active(old_dyn));
+        let registry = Arc::new(registry_with_slot(config.clone(), Some(old_lease)));
+        let app = crate::router::build_router(config, registry.clone());
+
+        let app_for_req = app.clone();
+        let inflight = tokio::spawn(async move {
+            let resp = app_for_req.oneshot(http_request()).await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            body.to_vec()
+        });
+        started_rx.await.unwrap();
+
+        {
+            let _guard = lock_mutex(&registry.reload_lock);
+            registry.remove_site_locked("app");
+        }
+        assert!(
+            !old_shutdown.load(Ordering::SeqCst),
+            "in-flight request must not be cut off by forced shutdown"
+        );
+
+        let resp = app.clone().oneshot(http_request()).await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+
+        gate_tx.send(()).unwrap();
+        let old_body = inflight.await.unwrap();
+        assert_eq!(old_body, b"old");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while old_weak.upgrade().is_some() && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(old_weak.upgrade().is_none());
+        assert!(
+            old_shutdown.load(Ordering::SeqCst),
+            "removed runtime must shut down after last reference drops"
+        );
+        registry.shutdown();
+    }
+
+    #[test]
+    fn reload_failure_logs_once_per_fingerprint_without_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let dir = sites.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_toml = "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n";
+        std::fs::write(dir.join("site.toml"), valid_toml).unwrap();
+        std::fs::write(
+            dir.join("index.js"),
+            br#"app.get("/", function(){ return "v1"; });"#,
+        )
+        .unwrap();
+        let config = test_config(root.path(), sites.clone());
+        let registry = SiteRegistry::scan(&config).unwrap();
+
+        std::fs::write(
+            dir.join("site.toml"),
+            "id = \"app\"\nbase_url = \"https://app.example.com\"\n[[domains]]\nhost = \"app.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
+        )
+        .unwrap();
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_buffer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || SharedWriter(writer_buffer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            registry.reload_site("app");
+            registry.reload_site("app");
+        });
+
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logs.matches("site reload failed").count(),
+            1,
+            "same failure fingerprint should log ERROR once: {logs}"
+        );
+        assert!(!logs.contains("S3CR3T"), "secret leaked into logs: {logs}");
+        assert!(
+            !logs.contains("postgres://user"),
+            "DSN leaked into logs: {logs}"
+        );
+        let slot = registry.resolve("app.example.com").unwrap();
+        assert!(
+            slot.runtime.is_some(),
+            "failed reload must retain old runtime"
+        );
+        registry.shutdown();
+    }
+
+    #[test]
+    fn rescan_is_rate_limited_to_once_per_second() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        std::fs::create_dir_all(&sites).unwrap();
+        let config = test_config(root.path(), sites.clone());
+        let registry = SiteRegistry::scan(&config).unwrap();
+
+        let late = sites.join("late");
+        std::fs::create_dir_all(&late).unwrap();
+        std::fs::write(
+            late.join("site.toml"),
+            "id=\"late\"\nbase_url=\"https://late.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            late.join("index.js"),
+            br#"app.get("/", function(){ return "late"; });"#,
+        )
+        .unwrap();
+
+        assert!(registry.maybe_rescan());
+        assert!(registry.has_host("late.example.com"));
+        assert!(
+            !registry.maybe_rescan(),
+            "second rescan within one second must be skipped"
+        );
+        registry.shutdown();
+    }
+
+    #[derive(Clone)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }

@@ -14,7 +14,7 @@ use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse};
 
 use crate::HostConfig;
 use crate::middleware::{RequestId, request_middleware};
-use crate::registry::{MAX_REQUEST_BODY, MAX_RESPONSE_BODY, SiteRegistry, SiteSlot};
+use crate::registry::{MAX_REQUEST_BODY, MAX_RESPONSE_BODY, SiteRegistry};
 
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -91,13 +91,20 @@ async fn handle_inner(
         if let Ok(location) = HeaderValue::from_str(&redirect_target(&base, &uri)) {
             resp.headers_mut().insert(header::LOCATION, location);
         }
-        let site = resolve_slot(&state.registry, &host)
+        let site = state
+            .registry
+            .resolve(&host)
             .map(|slot| slot.config.id.clone())
             .unwrap_or_else(|| "-".into());
         return (resp, site);
     }
 
-    let Some(slot) = resolve_slot(&state.registry, &host) else {
+    if !host.is_empty() && !state.registry.has_host(&host) {
+        let registry = state.registry.clone();
+        let _ = tokio::task::spawn_blocking(move || registry.maybe_rescan()).await;
+    }
+
+    let Some(slot) = state.registry.resolve(&host) else {
         let resp = if is_api {
             api_error(StatusCode::NOT_FOUND, "接口不存在")
         } else {
@@ -210,15 +217,6 @@ fn content_length(req: &Request) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
-fn resolve_slot(registry: &SiteRegistry, host: &str) -> Option<Arc<SiteSlot>> {
-    if !host.is_empty()
-        && let Some(slot) = registry.hosts.get(host)
-    {
-        return Some(slot.clone());
-    }
-    registry.default_slot.clone()
-}
-
 fn wants_https_redirect(req: &Request) -> bool {
     req.headers()
         .get("x-forwarded-proto")
@@ -241,7 +239,7 @@ fn resolve_https_base(state: &HostState, host: &str) -> Option<String> {
             return Some(base.trim_end_matches('/').to_string());
         }
     }
-    let slot = resolve_slot(&state.registry, host)?;
+    let slot = state.registry.resolve(host)?;
     let base = slot.config.base_url.trim();
     if base.to_ascii_lowercase().starts_with("https://") {
         Some(base.trim_end_matches('/').to_string())
