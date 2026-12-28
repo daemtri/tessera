@@ -22,13 +22,8 @@ func writeSite(t *testing.T, root, id string, meta SiteRuntimeMeta, files map[st
 	if meta.ID == "" {
 		meta.ID = id
 	}
-	b, err := json.Marshal(meta)
-	if err != nil {
-		t.Fatalf("marshal site meta: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "site.json"), b, 0o644); err != nil {
-		t.Fatalf("write site.json: %v", err)
-	}
+	meta = prepareTestSiteMeta(meta, id)
+	writeSiteTOMLMeta(t, dir, meta)
 	all := make(map[string]string, len(files)+1)
 	for k, v := range files {
 		all[k] = v
@@ -221,12 +216,13 @@ func TestSiteServerBlocksServerAndTraversal(t *testing.T) {
 	h := newTestServer(t, root).Handler()
 	for _, target := range []string{
 		"/server/contact.js",
+		"/site.toml",
 		"/site.json",
 		"/index.js",
 		"/lib/contact.js",
-		"/../site.json",
-		"/%2e%2e/site.json",
-		"/..%5Csite.json",
+		"/../site.toml",
+		"/%2e%2e/site.toml",
+		"/..%5Csite.toml",
 		"/static/",
 	} {
 		rec := doRequest(h, http.MethodGet, "a.com", target, nil)
@@ -234,7 +230,7 @@ func TestSiteServerBlocksServerAndTraversal(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s => code %d, want 404 (body %q)", target, rec.Code, body)
 		}
-		for _, leak := range []string{"module.exports", `"hosts"`, "<svg/>"} {
+		for _, leak := range []string{"module.exports", "[site]", "<svg/>"} {
 			if strings.Contains(body, leak) {
 				t.Fatalf("%s leaked %q in body %q", target, leak, body)
 			}
@@ -384,9 +380,8 @@ func TestSiteServerMissingIndexReturns500(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "public"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "site.json"), []byte(`{"id":"broken","hosts":["broken.local"],"default":false}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	meta := prepareTestSiteMeta(SiteRuntimeMeta{ID: "broken", Hosts: []string{"broken.local"}}, "broken")
+	writeSiteTOMLMeta(t, dir, meta)
 	if err := os.WriteFile(filepath.Join(dir, "public", "index.html"), []byte("home"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +480,7 @@ func TestSiteRegistryRescanThrottleAndRemoval(t *testing.T) {
 		t.Fatalf("discover d.com => %d %q", rec.Code, rec.Body.String())
 	}
 	waitFor(t, 2*time.Second, func() bool { return strings.Contains(logBuf.String(), "d-tick") })
-	if err := os.Remove(filepath.Join(root, "site-d", "site.json")); err != nil {
+	if err := os.Remove(filepath.Join(root, "site-d", "site.toml")); err != nil {
 		t.Fatal(err)
 	}
 	fakeNow = fakeNow.Add(2 * time.Hour)
@@ -548,7 +543,7 @@ func TestSiteRegistryDuplicateIDAndInvalidMeta(t *testing.T) {
 			t.Fatalf("skipped site timer %q ran:\n%s", badTick, out)
 		}
 	}
-	for _, wantLog := range []string{"站点 id 重复", "站点 Host 无效", "站点 id 无效"} {
+	for _, wantLog := range []string{"站点 id 重复", "加载站点配置失败"} {
 		if !strings.Contains(out, wantLog) {
 			t.Fatalf("log missing %q:\n%s", wantLog, out)
 		}
@@ -635,14 +630,15 @@ func TestSiteRegistryScanFailureThrottled(t *testing.T) {
 	}
 }
 
-func TestSiteRegistryRescanRefreshesSiteJSON(t *testing.T) {
+func TestSiteRegistryRescanRefreshesSiteConfig(t *testing.T) {
 	root := t.TempDir()
-	writeSite(t, root, "site-a", SiteRuntimeMeta{
-		ID:           "site-a",
-		Hosts:        []string{"a.com"},
-		BaseURL:      "https://old.example",
-		AssetVersion: "v1",
-	}, map[string]string{
+	meta := SiteRuntimeMeta{
+		ID:      "site-a",
+		Hosts:   []string{"a.com", "old.example", "new.example"},
+		BaseURL: "https://old.example",
+	}
+	writeSite(t, root, "site-a", meta, map[string]string{
+		"public/app.txt":      "one",
 		"templates/info.html": `{{.AssetVersion}}|{{.BaseURL}}`,
 		"index.js": `
 app.get("/", function (ctx) { return ctx.render("info.html", { Title: "t" }); });
@@ -652,33 +648,27 @@ app.get("/api/data", function () {
 	})
 	srv := newTestServer(t, root)
 	h := srv.Handler()
-	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v1|https://old.example") {
+	initialAsset := mustLoadSiteMeta(t, filepath.Join(root, "site-a")).AssetVersion
+	if rec := doRequest(h, http.MethodGet, "a.com", "/", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), initialAsset+"|https://old.example") {
 		t.Fatalf("initial / => %d %q", rec.Code, rec.Body.String())
 	}
-	meta := SiteRuntimeMeta{
-		ID:           "site-a",
-		Hosts:        []string{"a.com"},
-		BaseURL:      "https://new.example",
-		AssetVersion: "v2",
-	}
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
+	meta.BaseURL = "https://new.example"
+	if err := os.WriteFile(filepath.Join(root, "site-a", "public", "app.txt"), []byte("two"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "site-a", "site.json"), append(raw, '\n'), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	nextAsset := mustLoadSiteMeta(t, filepath.Join(root, "site-a")).AssetVersion
+	writeSiteTOMLMeta(t, filepath.Join(root, "site-a"), meta)
 	srv.registry.mu.Lock()
 	srv.registry.lastScan = time.Time{}
 	srv.registry.mu.Unlock()
 	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil) // trigger rescan
 	rec := doRequest(h, http.MethodGet, "a.com", "/", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v2|https://new.example") {
-		t.Fatalf("after site.json change / => %d %q", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), nextAsset+"|https://new.example") {
+		t.Fatalf("after site.toml change / => %d %q", rec.Code, rec.Body.String())
 	}
 	got := decodeServerJSON(t, doRequest(h, http.MethodGet, "a.com", "/api/data", nil))
-	if got["base"] != "https://new.example" || got["asset"] != "v2" {
-		t.Fatalf("/api/data after site.json change = %#v", got)
+	if got["base"] != "https://new.example" || got["asset"] != nextAsset {
+		t.Fatalf("/api/data after site.toml change = %#v", got)
 	}
 }
 
@@ -711,7 +701,7 @@ func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
 		t.Fatal("missing initial runtime")
 	}
 
-	// Unchanged site.json keeps the existing runtime and state.
+	// Unchanged site.toml keeps the existing runtime and state.
 	srv.registry.mu.Lock()
 	srv.registry.lastScan = time.Time{}
 	srv.registry.mu.Unlock()
@@ -736,13 +726,7 @@ func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
 			},
 		},
 	}
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "site-a", "site.json"), raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeSiteTOMLMeta(t, filepath.Join(root, "site-a"), meta)
 	srv.registry.mu.Lock()
 	srv.registry.lastScan = time.Time{}
 	srv.registry.mu.Unlock()

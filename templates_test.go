@@ -17,6 +17,7 @@ import (
 
 func TestRenderTemplateMergeAndAutoVars(t *testing.T) {
 	dir := writeRuntimeSite(t, map[string]string{
+		"public/app.txt":      "asset-one",
 		"templates/home.html": `<!doctype html><html><head><title>{{.Title}}</title><meta name="description" content="{{.Desc}}">{{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}</head><body>{{.Company.Name}}|{{.BaseURL}}|{{.AssetVersion}}|{{.Year}}|{{.Path}}|{{.Canonical}}|{{.OGImage}}|{{.Override}}</body></html>`,
 		"index.js": `
 app.get("/", function (ctx) {
@@ -37,8 +38,8 @@ app.get("/api/data", function () {
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
 		c.BaseURL = "https://example.com"
-		c.AssetVersion = "abc1234567"
 	})
+	asset := mustLoadSiteMeta(t, dir).AssetVersion
 
 	rec := runtimeRequest(rt, http.MethodGet, "/", "", "")
 	if rec.Code != http.StatusOK {
@@ -55,7 +56,7 @@ app.get("/api/data", function () {
 		"<title>首页标题</title>",
 		`content="&lt;desc&gt;"`,
 		`<script type="application/ld+json">{"@type":"Organization","name":"X"}</script>`,
-		"测试公司|https://example.com|abc1234567|" + strconv.Itoa(time.Now().Year()) + "|/|https://example.com/|https://example.com/static/img/og-cover.png|passed",
+		"测试公司|https://example.com|" + asset + "|" + strconv.Itoa(time.Now().Year()) + "|/|https://example.com/|https://example.com/static/img/og-cover.png|passed",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("GET / body missing %q:\n%s", want, body)
@@ -63,7 +64,7 @@ app.get("/api/data", function () {
 	}
 
 	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/data", "", ""))
-	if got["hasAppData"] != "undefined" || got["base"] != "https://example.com" || got["asset"] != "abc1234567" {
+	if got["hasAppData"] != "undefined" || got["base"] != "https://example.com" || got["asset"] != asset {
 		t.Fatalf("GET /api/data = %#v", got)
 	}
 
@@ -72,7 +73,7 @@ app.get("/api/data", function () {
 		t.Fatalf("GET /override => %d %q", rec.Code, rec.Body.String())
 	}
 	body = rec.Body.String()
-	if !strings.Contains(body, "<title>覆盖</title>") || !strings.Contains(body, "测试公司|https://example.com|abc1234567|") || !strings.Contains(body, "|/custom||https://example.com/static/img/og-cover.png|") {
+	if !strings.Contains(body, "<title>覆盖</title>") || !strings.Contains(body, "测试公司|https://example.com|"+asset+"|") || !strings.Contains(body, "|/custom||https://example.com/static/img/og-cover.png|") {
 		t.Fatalf("GET /override data/auto merge wrong:\n%s", body)
 	}
 }
@@ -322,9 +323,13 @@ func TestNotFoundHotReload(t *testing.T) {
 	})
 }
 
-func TestRuntimeWatcherRefreshesSiteJSON(t *testing.T) {
+func TestRuntimeWatcherRefreshesSiteConfigAndAssetVersion(t *testing.T) {
+	siteTOML := func(baseURL string) string {
+		return "[site]\nid = \"testsite\"\nbase_url = \"" + baseURL + "\"\n\n[[site.domains]]\nhost = \"test.local\"\n\n[[site.domains]]\nhost = \"old.example\"\n\n[[site.domains]]\nhost = \"new.example\"\n"
+	}
 	dir := writeRuntimeSite(t, map[string]string{
-		"site.json":           `{"id":"testsite","hosts":["test.local"],"base_url":"https://old.example","asset_version":"v1"}`,
+		"site.toml":           siteTOML("https://old.example"),
+		"public/app.txt":      "one",
 		"templates/info.html": `{{.AssetVersion}}|{{.BaseURL}}|{{.Title}}`,
 		"index.js": `
 app.get("/", function (ctx) { return ctx.render("info.html", { Title: "t" }); });
@@ -334,21 +339,27 @@ app.get("/api/data", function () {
 	})
 	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
 		c.WatchInterval = 20 * time.Millisecond
-		c.BaseURL = "https://old.example"
-		c.AssetVersion = "v1"
 	})
 	rt.StartWatcher()
-	if rec := runtimeRequest(rt, http.MethodGet, "/", "", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v1|https://old.example|t") {
+	initialAsset := mustLoadSiteMeta(t, dir).AssetVersion
+	if rec := runtimeRequest(rt, http.MethodGet, "/", "", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), initialAsset+"|https://old.example|t") {
 		t.Fatalf("initial / => %d %q", rec.Code, rec.Body.String())
 	}
-	writeRuntimeFileChanged(t, dir, "site.json", `{"id":"testsite","hosts":["test.local"],"base_url":"https://new.example","asset_version":"v2"}`, 1)
+	writeRuntimeFileChanged(t, dir, "site.toml", siteTOML("https://new.example"), 1)
+	if err := os.WriteFile(filepath.Join(dir, "public", "app.txt"), []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nextAsset := mustLoadSiteMeta(t, dir).AssetVersion
+	if nextAsset == initialAsset {
+		t.Fatalf("asset version did not change: %q", nextAsset)
+	}
 	waitFor(t, 3*time.Second, func() bool {
 		rec := runtimeRequest(rt, http.MethodGet, "/", "", "")
-		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "v2|https://new.example|t")
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), nextAsset+"|https://new.example|t")
 	})
 	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/data", "", ""))
-	if got["base"] != "https://new.example" || got["asset"] != "v2" {
-		t.Fatalf("site.json reload = %#v", got)
+	if got["base"] != "https://new.example" || got["asset"] != nextAsset {
+		t.Fatalf("site.toml reload = %#v", got)
 	}
 }
 

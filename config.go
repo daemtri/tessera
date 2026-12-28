@@ -378,18 +378,11 @@ func loadSiteCertTargets(sitesRoot string) ([]SSLCertTarget, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(sitesRoot, entry.Name(), "site.json"))
+		meta, err := loadSiteRuntimeMeta(filepath.Join(sitesRoot, entry.Name()))
 		if err != nil {
-			return nil, fmt.Errorf("读取站点元数据 %s/site.json 失败: %w", entry.Name(), err)
-		}
-		var meta SiteRuntimeMeta
-		if err := json.Unmarshal(raw, &meta); err != nil {
-			return nil, fmt.Errorf("解析站点元数据 %s/site.json 失败: %w", entry.Name(), err)
+			return nil, fmt.Errorf("加载站点配置 %s/site.toml 失败: %w", entry.Name(), err)
 		}
 		meta.ID = strings.TrimSpace(meta.ID)
-		if meta.ID == "" {
-			meta.ID = entry.Name()
-		}
 		if !siteIDRe.MatchString(meta.ID) {
 			return nil, fmt.Errorf("站点 %s 的 id %q 无效", entry.Name(), meta.ID)
 		}

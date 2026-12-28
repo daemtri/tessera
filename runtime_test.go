@@ -24,7 +24,44 @@ func writeRuntimeSite(t *testing.T, files map[string]string) string {
 
 func writeRuntimeSiteAt(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
+	converted := make(map[string]string, len(files)+1)
+	hasConfig := false
 	for rel, content := range files {
+		if rel == "site.json" {
+			if _, hasTOML := files["site.toml"]; hasTOML {
+				continue
+			}
+			var meta SiteRuntimeMeta
+			if err := json.Unmarshal([]byte(content), &meta); err == nil {
+				if meta.ID == "" {
+					meta.ID = "testsite"
+				}
+				if len(meta.Hosts) == 0 && len(meta.Certificates) == 0 {
+					meta.Hosts = []string{"test.example.com"}
+				}
+				meta = prepareTestSiteMeta(meta, "testsite")
+				converted["site.toml"] = siteMetaTOML(meta)
+			} else {
+				converted["site.toml"] = content
+			}
+			hasConfig = true
+			continue
+		}
+		if rel == "site.toml" {
+			hasConfig = true
+		}
+		converted[rel] = content
+	}
+	if !hasConfig {
+		if _, err := os.Stat(filepath.Join(dir, "site.toml")); os.IsNotExist(err) {
+			converted["site.toml"] = siteMetaTOML(SiteRuntimeMeta{
+				ID:      "testsite",
+				Hosts:   []string{"test.example.com"},
+				BaseURL: "https://test.example.com",
+			})
+		}
+	}
+	for rel, content := range converted {
 		full := filepath.Join(dir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", rel, err)
@@ -32,6 +69,51 @@ func writeRuntimeSiteAt(t *testing.T, dir string, files map[string]string) {
 		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
 			t.Fatalf("write %s: %v", rel, err)
 		}
+	}
+}
+
+func syncTestRuntimeConfigToSiteTOML(t *testing.T, dir string, cfg runtimeConfig) {
+	t.Helper()
+	meta, err := loadSiteRuntimeMeta(dir)
+	if err != nil {
+		return
+	}
+	changed := false
+	if cfg.SiteID != "" && cfg.SiteID != meta.ID {
+		meta.ID = cfg.SiteID
+		changed = true
+	}
+	if cfg.BaseURL != "" && cfg.BaseURL != meta.BaseURL {
+		meta.BaseURL = cfg.BaseURL
+		if host := runtimeBaseURLHost(cfg.BaseURL); host != "" {
+			found := false
+			for _, h := range meta.Hosts {
+				if h == host {
+					found = true
+					break
+				}
+			}
+			if !found {
+				meta.Hosts = append(meta.Hosts, host)
+			}
+		}
+		changed = true
+	}
+	if cfg.Settings != nil {
+		meta.Settings = cfg.Settings
+		changed = true
+	}
+	if cfg.Databases != nil {
+		meta.Databases = cfg.Databases
+		meta.Database = nil
+		changed = true
+	} else if cfg.Database != nil {
+		meta.Database = cfg.Database
+		meta.Databases = nil
+		changed = true
+	}
+	if changed {
+		writeSiteTOMLMeta(t, dir, meta)
 	}
 }
 
@@ -45,6 +127,7 @@ func loadTestRuntime(t *testing.T, dir string, modify ...func(*runtimeConfig)) *
 	for _, fn := range modify {
 		fn(&cfg)
 	}
+	syncTestRuntimeConfigToSiteTOML(t, dir, cfg)
 	rt := newSiteRuntime(cfg)
 	t.Cleanup(rt.Stop)
 	if err := rt.Load(); err != nil {
@@ -625,7 +708,7 @@ app.static("/assets", "extra");`,
 			t.Fatalf("%s body = %#v", target, body)
 		}
 	}
-	for _, target := range []string{"/../site.json", "/%2e%2e/site.json", "/..%5Csite.json", "/a%5Cb", "/%00", "/site.json", "/index.js", "/lib/secret.js"} {
+	for _, target := range []string{"/../site.toml", "/%2e%2e/site.toml", "/..%5Csite.toml", "/a%5Cb", "/%00", "/site.toml", "/index.js", "/lib/secret.js"} {
 		rec = runtimeRequest(rt, http.MethodGet, target, "", "")
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s => %d, want 404 (body %q)", target, rec.Code, rec.Body.String())
@@ -638,7 +721,7 @@ app.static("/assets", "extra");`,
 	}
 
 	// symlink escape within public must be blocked by os.Root (skip if platform can't create symlink)
-	if err := os.Symlink(filepath.Join(dir, "site.json"), filepath.Join(dir, "public", "escape.txt")); err == nil {
+	if err := os.Symlink(filepath.Join(dir, "site.toml"), filepath.Join(dir, "public", "escape.txt")); err == nil {
 		if rec = runtimeRequest(rt, http.MethodGet, "/escape.txt", "", ""); rec.Code != http.StatusNotFound {
 			t.Fatalf("symlink escape => %d, want 404 (body %q)", rec.Code, rec.Body.String())
 		}
@@ -665,7 +748,7 @@ app.static("/assets", "extra");`,
 		"lib/secret.js":     `module.exports = { secret: true };`,
 		"public/index.html": "home",
 	}))
-	for _, target := range []string{"/site.json", "/index.js", "/lib/secret.js"} {
+	for _, target := range []string{"/site.toml", "/index.js", "/lib/secret.js"} {
 		if rec = runtimeRequest(rt3, http.MethodGet, target, "", ""); rec.Code != http.StatusNotFound {
 			t.Fatalf("root-registered %s => %d, want 404", target, rec.Code)
 		}

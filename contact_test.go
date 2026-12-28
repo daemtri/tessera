@@ -23,25 +23,15 @@ func contactTestRoot(t *testing.T) string {
 	if err := generateSite(filepath.Join("sites", "guizhouxinfu"), siteDir); err != nil {
 		t.Fatalf("generateSite xinfu: %v", err)
 	}
-	metaPath := filepath.Join(siteDir, "site.json")
-	raw, err := os.ReadFile(metaPath)
+	meta, err := loadSiteRuntimeMeta(siteDir)
 	if err != nil {
-		t.Fatalf("read generated site.json: %v", err)
-	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		t.Fatalf("parse generated site.json: %v", err)
+		t.Fatalf("load generated site.toml: %v", err)
 	}
 	meta.ID = "xinfu"
 	meta.Hosts = []string{"xinfu.local"}
 	meta.Default = true
-	raw, err = json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal test site.json: %v", err)
-	}
-	if err := os.WriteFile(metaPath, append(raw, '\n'), 0o644); err != nil {
-		t.Fatalf("write test site.json: %v", err)
-	}
+	meta.BaseURL = "https://xinfu.local"
+	writeSiteTOMLMeta(t, siteDir, meta)
 	return root
 }
 

@@ -397,11 +397,7 @@ func TestDBWatcherRefreshesDatabaseConfig(t *testing.T) {
 		Hosts:    []string{"test.example.com"},
 		Database: sqliteDBConfig("XINFU_DB_DSN"),
 	}
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeRuntimeFileChanged(t, dir, "site.json", string(raw), 1)
+	writeRuntimeFileChanged(t, dir, "site.toml", siteMetaTOML(meta), 1)
 	waitFor(t, 3*time.Second, func() bool {
 		rec := runtimeRequest(rt, http.MethodGet, "/api/has", "", "")
 		return rec.Code == http.StatusOK && decodeRuntimeJSON(t, rec)["has"] == true

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,9 +40,9 @@ driver = "local"
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("generateSite inline dns: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
+	meta, err := loadSiteRuntimeMeta(outDir)
+	if err != nil {
+		t.Fatalf("loadSiteRuntimeMeta: %v", err)
 	}
 	want := SSLCertDNS{
 		Type:         "dnspod",
@@ -141,22 +140,29 @@ func TestLoadSiteCertTargetsRejectsExplicitZeroTTL(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	raw := `{
-  "id": "sitea",
-  "hosts": ["example.com"],
-  "certificates": [{
-    "name": "website",
-    "zone": "example.com",
-    "domains": ["example.com"],
-    "dns": {"type": "aliyun", "ttl": 0},
-    "deploy": {"driver": "local"}
-  }]
-}`
-	if err := os.WriteFile(filepath.Join(dir, "site.json"), []byte(raw), 0o644); err != nil {
+	raw := `[site]
+id = "sitea"
+base_url = "https://example.com"
+
+[[site.domains]]
+host = "example.com"
+certificate = "website"
+
+[site.certificates.website]
+zone = "example.com"
+
+[site.certificates.website.dns]
+type = "aliyun"
+ttl = 0
+
+[site.certificates.website.deploy]
+driver = "local"
+`
+	if err := os.WriteFile(filepath.Join(dir, "site.toml"), []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadSiteCertTargets(root); err == nil {
-		t.Fatal("expected explicit ttl=0 in site.json to be rejected")
+		t.Fatal("expected explicit ttl=0 in site.toml to be rejected")
 	}
 }
 

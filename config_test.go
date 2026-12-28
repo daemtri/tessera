@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,11 +20,11 @@ func writeTempConfig(t *testing.T, content string) string {
 
 func writeSiteMetaJSON(t *testing.T, root, dir string, meta SiteRuntimeMeta) {
 	t.Helper()
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal site meta: %v", err)
+	if len(meta.Hosts) == 0 && len(meta.Certificates) == 0 {
+		meta.Hosts = []string{"example.com"}
 	}
-	writeRawSiteJSON(t, root, dir, string(raw))
+	meta = prepareTestSiteMeta(meta, dir)
+	writeSiteTOMLMeta(t, filepath.Join(root, dir), meta)
 }
 
 func writeRawSiteJSON(t *testing.T, root, dir, raw string) {
@@ -34,8 +33,8 @@ func writeRawSiteJSON(t *testing.T, root, dir, raw string) {
 	if err := os.MkdirAll(full, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", dir, err)
 	}
-	if err := os.WriteFile(filepath.Join(full, "site.json"), []byte(raw), 0o644); err != nil {
-		t.Fatalf("write site.json: %v", err)
+	if err := os.WriteFile(filepath.Join(full, "site.toml"), []byte(raw), 0o644); err != nil {
+		t.Fatalf("write site.toml: %v", err)
 	}
 }
 

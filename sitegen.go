@@ -60,17 +60,43 @@ type SiteSource struct {
 	Databases map[string]*SiteDatabaseConfig
 }
 
+// SiteRuntimeMeta is the runtime metadata derived from a site's site.toml
+// (plus the runtime-computed asset version). It is never serialized to disk.
 type SiteRuntimeMeta struct {
-	ID               string                         `json:"id"`
-	Hosts            []string                       `json:"hosts"`
-	Default          bool                           `json:"default"`
-	BaseURL          string                         `json:"base_url,omitempty"`
-	AssetVersion     string                         `json:"asset_version,omitempty"`
-	RuntimeTimeoutMs int64                          `json:"runtime_timeout_ms,omitempty"`
-	Settings         map[string]any                 `json:"settings,omitempty"`
-	Databases        map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
-	Database         *SiteDatabaseConfig            `json:"database,omitempty"`
-	Certificates     []SiteCertificateMeta          `json:"certificates,omitempty"`
+	ID               string
+	Hosts            []string
+	Default          bool
+	BaseURL          string
+	AssetVersion     string
+	RuntimeTimeoutMs int64
+	Settings         map[string]any
+	Databases        map[string]*SiteDatabaseConfig
+	Database         *SiteDatabaseConfig
+	Certificates     []SiteCertificateMeta
+}
+
+// loadSiteRuntimeMeta loads the site's single configuration source site.toml
+// and derives runtime metadata from it.
+func loadSiteRuntimeMeta(siteDir string) (SiteRuntimeMeta, error) {
+	src, err := loadSiteSource(siteDir)
+	if err != nil {
+		return SiteRuntimeMeta{}, err
+	}
+	assetVersion, err := hashPublicDir(filepath.Join(siteDir, "public"))
+	if err != nil {
+		return SiteRuntimeMeta{}, fmt.Errorf("计算站点资源版本失败: %w", err)
+	}
+	return SiteRuntimeMeta{
+		ID:               src.Site.ID,
+		Hosts:            src.Site.Hosts,
+		Default:          src.Site.Default,
+		BaseURL:          src.Site.BaseURL,
+		AssetVersion:     assetVersion,
+		RuntimeTimeoutMs: src.Site.RuntimeTimeoutMs,
+		Settings:         src.Site.Settings,
+		Databases:        src.Databases,
+		Certificates:     src.Site.Certificates,
+	}, nil
 }
 
 var (
@@ -897,8 +923,7 @@ func generateSite(siteDir, outDir string) error {
 		return errors.New("输出目录不能与站点源目录相同或互为父子目录")
 	}
 
-	src, err := loadSiteSource(absSite)
-	if err != nil {
+	if _, err := loadSiteSource(absSite); err != nil {
 		return err
 	}
 	indexInfo, err := os.Stat(filepath.Join(absSite, "index.js"))
@@ -935,33 +960,17 @@ func generateSite(siteDir, outDir string) error {
 	if err := copyTreeTo(filepath.Join(absSite, "public"), publicDir, "", seenPublic); err != nil {
 		return err
 	}
-	assetVersion, err := hashPublicDir(publicDir)
-	if err != nil {
-		return err
-	}
 	if err := copyTemplates(filepath.Join(absSite, "templates"), filepath.Join(stage, "templates")); err != nil {
 		return err
 	}
 	if err := copyJSModules(absSite, stage); err != nil {
 		return err
 	}
-
-	metaBytes, err := json.MarshalIndent(SiteRuntimeMeta{
-		ID:               src.Site.ID,
-		Hosts:            src.Site.Hosts,
-		Default:          src.Site.Default,
-		BaseURL:          src.Site.BaseURL,
-		AssetVersion:     assetVersion,
-		RuntimeTimeoutMs: src.Site.RuntimeTimeoutMs,
-		Settings:         src.Site.Settings,
-		Databases:        src.Databases,
-		Certificates:     src.Site.Certificates,
-	}, "", "  ")
+	siteTOML, err := os.ReadFile(filepath.Join(absSite, "site.toml"))
 	if err != nil {
-		return err
+		return fmt.Errorf("读取站点配置 site.toml 失败: %w", err)
 	}
-	metaBytes = append(metaBytes, '\n')
-	if err := os.WriteFile(filepath.Join(stage, "site.json"), metaBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stage, "site.toml"), siteTOML, 0o644); err != nil {
 		return err
 	}
 
@@ -1037,6 +1046,51 @@ func copyTreeTo(srcDir, dstRoot, prefix string, seen map[string]bool) error {
 		}
 		return os.WriteFile(dst, data, 0o644)
 	})
+}
+
+func runtimePublicListingKey(siteDir string) string {
+	return "<public-list>:" + filepath.Clean(siteDir)
+}
+
+func runtimePublicListingSnapshot(siteDir string) string {
+	dir := filepath.Join(siteDir, "public")
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "missing"
+	}
+	if err != nil {
+		return "error"
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "symlink"
+	}
+	if !info.IsDir() {
+		return "not-directory"
+	}
+	var entries []string
+	walkErr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		entries = append(entries, fmt.Sprintf("%s|%d|%d", filepath.ToSlash(rel), info.ModTime().UnixNano(), info.Size()))
+		return nil
+	})
+	if walkErr != nil {
+		return "error"
+	}
+	sort.Strings(entries)
+	return "list:" + strings.Join(entries, "\x1f")
 }
 
 func hashPublicDir(publicDir string) (string, error) {

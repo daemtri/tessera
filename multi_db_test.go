@@ -220,13 +220,10 @@ app.get("/api/init", async function () {
 	if err := generateSite(siteDir, outDir); err != nil {
 		t.Fatalf("generateSite explicit false: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatal(err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	cfg := meta.Databases["only"]
 	if cfg == nil || cfg.Default {
-		t.Fatalf("generated site.json must keep explicit default=false: %#v", meta.Databases)
+		t.Fatalf("generated site config must keep explicit default=false: %#v", meta.Databases)
 	}
 	h := newTestServer(t, root).Handler()
 	rec := doRequest(h, http.MethodGet, "test.example.com", "/api/init", nil)
@@ -447,6 +444,7 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 	t.Run("replica-query-error-tries-next-replica-and-all-query-errors-fallback", func(t *testing.T) {
 		badQueryDSN := sqliteFileDSN(dir, "bad_query.db")
 		t.Setenv("BAD_QUERY_DSN", badQueryDSN)
+		t.Setenv("BAD_QUERY_DSN_2", badQueryDSN)
 		execSQLiteStatements(t, badQueryDSN, "CREATE TABLE other (id INTEGER PRIMARY KEY)")
 		rt := loadTestRuntime(t, writeRuntimeSite(t, map[string]string{
 			"index.js": `app.get("/api/read", async function () { return { name: (await app.db.table("items").first()).name }; });`,
@@ -467,7 +465,7 @@ func TestDBReadFallbackToPrimary(t *testing.T) {
 		}), func(c *runtimeConfig) {
 			c.Logger = logger
 			c.Databases = map[string]*SiteDatabaseConfig{
-				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_QUERY_DSN", "BAD_QUERY_DSN"}, true),
+				"main": testDBConfig("PRIMARY_DSN", []string{"BAD_QUERY_DSN", "BAD_QUERY_DSN_2"}, true),
 			}
 		})
 		got = decodeRuntimeJSON(t, runtimeRequest(rt2, http.MethodGet, "/api/read", "", ""))

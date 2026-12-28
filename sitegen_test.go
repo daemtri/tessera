@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -77,7 +76,7 @@ func TestGenerateSiteOutputs(t *testing.T) {
 	}
 
 	for _, rel := range []string{
-		"site.json",
+		"site.toml",
 		"index.js",
 		"lib/helper.js",
 		"templates/layout.html",
@@ -101,22 +100,22 @@ func TestGenerateSiteOutputs(t *testing.T) {
 		t.Fatalf("template should be copied raw without rendering:\n%s", tpl)
 	}
 
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	if meta.ID != "testsite" || !meta.Default || len(meta.Hosts) != 2 || meta.Hosts[0] != "test.example.com" || meta.Hosts[1] != "www.test.example.com" {
-		t.Fatalf("site.json meta = %#v", meta)
+		t.Fatalf("generated meta = %#v", meta)
 	}
 	if meta.BaseURL != "https://test.example.com" {
-		t.Fatalf("site.json base_url = %q", meta.BaseURL)
+		t.Fatalf("generated base_url = %q", meta.BaseURL)
 	}
 	versionRe := regexp.MustCompile(`^[0-9a-f]{10}$`)
 	if !versionRe.MatchString(meta.AssetVersion) {
-		t.Fatalf("site.json asset_version = %q", meta.AssetVersion)
+		t.Fatalf("asset_version = %q", meta.AssetVersion)
 	}
-	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"data"`) {
-		t.Fatal("site.json must not contain content data")
+	if readFile(t, filepath.Join(outDir, "site.toml")) != readFile(t, filepath.Join(siteDir, "site.toml")) {
+		t.Fatal("generated site.toml should be a verbatim copy of source site.toml")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "site.json")); !os.IsNotExist(err) {
+		t.Fatalf("site.json should not be generated, err=%v", err)
 	}
 
 	// 再次生成会清理旧输出中的额外文件。
@@ -171,10 +170,7 @@ default = true
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("generateSite with certificates: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	wantHosts := []string{"test.example.com", "www.test.example.com", "plain.example.com"}
 	if !reflect.DeepEqual(meta.Hosts, wantHosts) {
 		t.Fatalf("hosts = %#v, want %#v", meta.Hosts, wantHosts)
@@ -194,9 +190,9 @@ default = true
 	if !reflect.DeepEqual(meta.Certificates, wantCerts) {
 		t.Fatalf("certificates = %#v, want %#v", meta.Certificates, wantCerts)
 	}
-	rawMeta := readFile(t, filepath.Join(outDir, "site.json"))
-	if !strings.Contains(rawMeta, `"dns": {`) || !strings.Contains(rawMeta, `"deploy": {`) {
-		t.Fatalf("site.json missing provider/deploy metadata: %s", rawMeta)
+	rawMeta := readFile(t, filepath.Join(outDir, "site.toml"))
+	if !strings.Contains(rawMeta, "[site.certificates.website.dns]") || !strings.Contains(rawMeta, "[site.certificates.website.deploy]") {
+		t.Fatalf("site.toml missing provider/deploy metadata: %s", rawMeta)
 	}
 
 	plainDir := makeValidTestSite(t)
@@ -204,8 +200,8 @@ default = true
 	if err := generateSite(plainDir, plainOut); err != nil {
 		t.Fatalf("generateSite without certificates: %v", err)
 	}
-	if raw := readFile(t, filepath.Join(plainOut, "site.json")); strings.Contains(raw, `"certificates"`) {
-		t.Fatalf("site without certificates should omit certificates: %s", raw)
+	if plainMeta := mustLoadSiteMeta(t, plainOut); len(plainMeta.Certificates) != 0 {
+		t.Fatalf("site without certificates should have no certificates: %#v", plainMeta.Certificates)
 	}
 }
 
@@ -269,10 +265,7 @@ driver = "local"
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("generateSite multi-cert: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	wantCerts := []SiteCertificateMeta{
 		{
 			Name:    "a",
@@ -299,9 +292,9 @@ driver = "local"
 	if !reflect.DeepEqual(meta.Certificates, wantCerts) {
 		t.Fatalf("certificates = %#v, want %#v", meta.Certificates, wantCerts)
 	}
-	raw := readFile(t, filepath.Join(outDir, "site.json"))
-	if strings.Contains(raw, `"listener_id": ""`) {
-		t.Fatalf("site.json should omit empty deploy fields: %s", raw)
+	raw := readFile(t, filepath.Join(outDir, "site.toml"))
+	if strings.Contains(raw, `listener_id = ""`) {
+		t.Fatalf("site.toml should omit empty deploy fields: %s", raw)
 	}
 }
 
@@ -335,10 +328,7 @@ listener_id = "lsn-shared"
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("generateSite shared-listener non-default cert: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	if len(meta.Certificates) != 1 || meta.Certificates[0].Deploy.Default {
 		t.Fatalf("certificates = %#v", meta.Certificates)
 	}
@@ -441,9 +431,8 @@ func TestGenerateSiteStaticOnly(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outDir, "templates")); !os.IsNotExist(err) {
 		t.Fatalf("templates dir should not exist for static-only site, err=%v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil || meta.AssetVersion == "" {
-		t.Fatalf("site.json = %#v, %v", meta, err)
+	if meta := mustLoadSiteMeta(t, outDir); meta.AssetVersion == "" {
+		t.Fatalf("asset version empty: %#v", meta)
 	}
 }
 
@@ -462,10 +451,7 @@ func TestGenerateSiteNoPublic(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outDir, "templates", "home.html")); err != nil {
 		t.Fatalf("missing template: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	if !regexp.MustCompile(`^[0-9a-f]{10}$`).MatchString(meta.AssetVersion) {
 		t.Fatalf("asset_version = %q", meta.AssetVersion)
 	}
@@ -480,20 +466,14 @@ func TestGenerateSiteAssetVersionChanges(t *testing.T) {
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	var first SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &first); err != nil {
-		t.Fatal(err)
-	}
+	first := mustLoadSiteMeta(t, outDir)
 	if err := os.WriteFile(filepath.Join(dir, "public", "robots.txt"), []byte("changed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("regenerate: %v", err)
 	}
-	var second SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &second); err != nil {
-		t.Fatal(err)
-	}
+	second := mustLoadSiteMeta(t, outDir)
 	if first.AssetVersion == second.AssetVersion {
 		t.Fatalf("asset_version did not change: %q", first.AssetVersion)
 	}
@@ -505,7 +485,7 @@ func TestGenerateXinfuSite(t *testing.T) {
 		t.Fatalf("generateSite xinfu: %v", err)
 	}
 	for _, rel := range []string{
-		"site.json",
+		"site.toml",
 		"index.js",
 		"lib/contact.js",
 		"lib/pages.js",
@@ -541,15 +521,12 @@ func TestGenerateXinfuSite(t *testing.T) {
 	if !strings.Contains(homeTpl, `{{template "head" .}}`) {
 		t.Fatalf("xinfu templates should be copied raw")
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse xinfu site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	if meta.ID != "guizhouxinfu" || !meta.Default || !reflect.DeepEqual(meta.Hosts, []string{"guizhouxinfu.com", "www.guizhouxinfu.com"}) {
-		t.Fatalf("xinfu site.json meta = %#v", meta)
+		t.Fatalf("xinfu generated meta = %#v", meta)
 	}
 	if meta.BaseURL != "https://guizhouxinfu.com" || meta.AssetVersion == "" {
-		t.Fatalf("xinfu site.json base/asset = %#v", meta)
+		t.Fatalf("xinfu base/asset = %#v", meta)
 	}
 	wantCert := SiteCertificateMeta{
 		Name:    "website",
@@ -568,17 +545,14 @@ func TestGenerateXinfuSite(t *testing.T) {
 	}
 	mainDB := meta.Databases["main"]
 	if mainDB == nil || !mainDB.Default || mainDB.Driver != "sqlite" || mainDB.DSNEnv != "XINFU_DB_DSN" {
-		t.Fatalf("xinfu site.json databases = %#v", meta.Databases)
+		t.Fatalf("xinfu databases = %#v", meta.Databases)
 	}
 	if meta.Database != nil {
-		t.Fatalf("xinfu site.json should not emit legacy database: %#v", meta.Database)
+		t.Fatalf("xinfu should not emit legacy database: %#v", meta.Database)
 	}
-	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"dsn"`) {
-		t.Fatal("xinfu site.json must not contain DSN value")
-	}
-	xinfuJSON := readFile(t, filepath.Join(outDir, "site.json"))
-	if strings.Contains(xinfuJSON, `"data"`) {
-		t.Fatalf("xinfu site.json must not contain content data: %s", xinfuJSON)
+	xinfuTOML := readFile(t, filepath.Join(outDir, "site.toml"))
+	if strings.Contains(xinfuTOML, "file:") || strings.Contains(xinfuTOML, "Company") {
+		t.Fatalf("xinfu site.toml must not contain DSN value or content data: %s", xinfuTOML)
 	}
 	siteDataJS := readFile(t, filepath.Join(outDir, "lib", "site-data.js"))
 	if !strings.Contains(siteDataJS, "module.exports") || !strings.Contains(siteDataJS, "贵州馨抚网络科技有限公司贵阳第二分公司") || !strings.Contains(siteDataJS, "软件定制与系统集成") {
@@ -641,10 +615,7 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if err := generateSite(siteDir, outDir); err != nil {
 		t.Fatalf("generateSite: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	dbCfg := meta.Databases["default"]
 	if dbCfg == nil {
 		t.Fatalf("site.json databases = %#v", meta.Databases)
@@ -664,8 +635,8 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if meta.Database != nil {
 		t.Fatalf("legacy database field should not be emitted: %#v", meta.Database)
 	}
-	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"data"`) {
-		t.Fatal("site.json must not contain content data")
+	if strings.Contains(readFile(t, filepath.Join(outDir, "site.toml")), "Company") {
+		t.Fatal("site.toml must not contain content data")
 	}
 
 	explicitDir := t.TempDir()
@@ -679,10 +650,7 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if err := generateSite(explicitDir, explicitOut); err != nil {
 		t.Fatalf("generateSite explicit: %v", err)
 	}
-	var emeta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(explicitOut, "site.json"))), &emeta); err != nil {
-		t.Fatalf("parse explicit site.json: %v", err)
-	}
+	emeta := mustLoadSiteMeta(t, explicitOut)
 	wantExplicit := SiteDatabaseConfig{
 		Driver:          "postgres",
 		DSNEnv:          "OTHER_DSN",
@@ -702,16 +670,13 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if err := generateSite(plainDir, plainOut); err != nil {
 		t.Fatalf("generateSite plain: %v", err)
 	}
-	var pmeta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(plainOut, "site.json"))), &pmeta); err != nil {
-		t.Fatal(err)
-	}
+	pmeta := mustLoadSiteMeta(t, plainOut)
 	if pmeta.Databases != nil || pmeta.Database != nil {
 		t.Fatalf("plain site databases = %#v / %#v, want nil", pmeta.Databases, pmeta.Database)
 	}
-	plainJSON := readFile(t, filepath.Join(plainOut, "site.json"))
-	if strings.Contains(plainJSON, `"database"`) || strings.Contains(plainJSON, `"databases"`) {
-		t.Fatal("plain site.json should omit database/databases")
+	plainTOML := readFile(t, filepath.Join(plainOut, "site.toml"))
+	if strings.Contains(plainTOML, "[database") {
+		t.Fatal("plain site.toml should omit database/databases")
 	}
 }
 
@@ -739,10 +704,7 @@ dsn_env = "ANALYTICS_DSN"
 	if err := generateSite(siteDir, outDir); err != nil {
 		t.Fatalf("generateSite multi: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse multi site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	if len(meta.Databases) != 2 || meta.Database != nil {
 		t.Fatalf("multi databases = %#v legacy=%#v", meta.Databases, meta.Database)
 	}
@@ -756,12 +718,12 @@ dsn_env = "ANALYTICS_DSN"
 	if analytics == nil || analytics.Default || analytics.Driver != "postgres" || analytics.DSNEnv != "ANALYTICS_DSN" {
 		t.Fatalf("analytics config = %#v", analytics)
 	}
-	raw := readFile(t, filepath.Join(outDir, "site.json"))
-	if strings.Contains(raw, `"dsn"`) {
-		t.Fatalf("site.json must not contain dsn value: %s", raw)
+	raw := readFile(t, filepath.Join(outDir, "site.toml"))
+	if strings.Contains(raw, "dsn =") {
+		t.Fatalf("site.toml must not contain dsn value: %s", raw)
 	}
 	if strings.Contains(raw, "sqlite file") || strings.Contains(raw, "postgres://") || strings.Contains(raw, "mysql://") {
-		t.Fatal("site.json must not contain DSN values")
+		t.Fatal("site.toml must not contain DSN values")
 	}
 
 	// Single named connection without default auto-becomes default.
@@ -776,10 +738,7 @@ dsn_env = "ANALYTICS_DSN"
 	if err := generateSite(singleDir, singleOut); err != nil {
 		t.Fatalf("generateSite single: %v", err)
 	}
-	var smeta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(singleOut, "site.json"))), &smeta); err != nil {
-		t.Fatal(err)
-	}
+	smeta := mustLoadSiteMeta(t, singleOut)
 	if smeta.Databases["only"] == nil || !smeta.Databases["only"].Default {
 		t.Fatalf("single named database should auto default: %#v", smeta.Databases)
 	}
@@ -796,10 +755,7 @@ dsn_env = "ANALYTICS_DSN"
 	if err := generateSite(falseDir, falseOut); err != nil {
 		t.Fatalf("generateSite explicit false: %v", err)
 	}
-	var fmeta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(falseOut, "site.json"))), &fmeta); err != nil {
-		t.Fatal(err)
-	}
+	fmeta := mustLoadSiteMeta(t, falseOut)
 	if fmeta.Databases["only"] == nil || fmeta.Databases["only"].Default {
 		t.Fatalf("explicit default=false should be respected: %#v", fmeta.Databases)
 	}
@@ -816,10 +772,7 @@ dsn_env = "ANALYTICS_DSN"
 	if err := generateSite(ndDir, ndOut); err != nil {
 		t.Fatalf("generateSite no-default: %v", err)
 	}
-	var ndmeta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(ndOut, "site.json"))), &ndmeta); err != nil {
-		t.Fatal(err)
-	}
+	ndmeta := mustLoadSiteMeta(t, ndOut)
 	if ndmeta.Databases["a"].Default || ndmeta.Databases["b"].Default {
 		t.Fatalf("multiple no-default configs should not force default: %#v", ndmeta.Databases)
 	}

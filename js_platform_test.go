@@ -37,10 +37,7 @@ nested = { timeoutMs = 3000 }
 	if err := generateSite(dir, outDir); err != nil {
 		t.Fatalf("generateSite: %v", err)
 	}
-	var meta SiteRuntimeMeta
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
-		t.Fatalf("parse site.json: %v", err)
-	}
+	meta := mustLoadSiteMeta(t, outDir)
 	if meta.RuntimeTimeoutMs != 75 {
 		t.Fatalf("runtime_timeout_ms = %d, want 75", meta.RuntimeTimeoutMs)
 	}
@@ -142,17 +139,17 @@ func TestServerRegistryKeepsOldRuntimeOnReloadFailure(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"one"`) {
 		t.Fatalf("failed rebuild lost old settings => %d %q", rec.Code, rec.Body.String())
 	}
-	// Transient malformed site.json should preserve old runtime instead of dropping site.
-	if err := os.WriteFile(filepath.Join(root, "site-a", "site.json"), []byte("{broken"), 0o644); err != nil {
+	// Transient malformed site.toml should preserve old runtime instead of dropping site.
+	if err := os.WriteFile(filepath.Join(root, "site-a", "site.toml"), []byte("[broken"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	triggerRescan()
 	if got := srv.registry.sites["site-a"].rt; got != oldRT {
-		t.Fatal("malformed site.json dropped old runtime")
+		t.Fatal("malformed site.toml dropped old runtime")
 	}
 	rec = doRequest(h, http.MethodGet, "a.com", "/api/settings", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"one"`) {
-		t.Fatalf("malformed site.json lost old service => %d %q", rec.Code, rec.Body.String())
+		t.Fatalf("malformed site.toml lost old service => %d %q", rec.Code, rec.Body.String())
 	}
 }
 

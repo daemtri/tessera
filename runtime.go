@@ -120,14 +120,16 @@ func (rt *siteRuntime) Load() error {
 		templateSnaps[filepath.Clean(p)] = runtimePathSnapshot(p)
 	}
 	templateListing := runtimeTemplateListingSnapshot(rt.realSiteDir)
-	metaPath := filepath.Join(rt.realSiteDir, "site.json")
-	metaSnap := runtimePathSnapshot(metaPath)
+	publicListing := runtimePublicListingSnapshot(rt.realSiteDir)
+	configPath := filepath.Join(rt.realSiteDir, "site.toml")
+	configSnap := runtimePathSnapshot(configPath)
 	indexPath := filepath.Join(rt.realSiteDir, "index.js")
-	baseWatchFiles := append([]string{indexPath, metaPath}, templateFiles...)
+	baseWatchFiles := append([]string{indexPath, configPath}, templateFiles...)
 	baseSnaps := map[string]string{
-		metaPath:                  metaSnap,
+		configPath:                configSnap,
 		filepath.Clean(indexPath): runtimePathSnapshot(indexPath),
 		runtimeTemplateListingKey(rt.realSiteDir): templateListing,
+		runtimePublicListingKey(rt.realSiteDir):   publicListing,
 	}
 	for _, p := range templateFiles {
 		clean := filepath.Clean(p)
@@ -139,23 +141,19 @@ func (rt *siteRuntime) Load() error {
 		return err
 	}
 
-	loadCfg := rt.cfg
-	if raw, err := os.ReadFile(metaPath); err == nil {
-		var meta SiteRuntimeMeta
-		if err := json.Unmarshal(raw, &meta); err != nil {
-			return failWith(fmt.Errorf("解析 site.json: %w", err))
-		}
-		loadCfg.BaseURL = meta.BaseURL
-		loadCfg.AssetVersion = meta.AssetVersion
-		if meta.RuntimeTimeoutMs > 0 {
-			loadCfg.Timeout = time.Duration(meta.RuntimeTimeoutMs) * time.Millisecond
-		}
-		loadCfg.Settings = meta.Settings
-		loadCfg.Databases = meta.Databases
-		loadCfg.Database = meta.Database
-	} else if !errors.Is(err, os.ErrNotExist) {
+	meta, err := loadSiteRuntimeMeta(rt.realSiteDir)
+	if err != nil {
 		return failWith(err)
 	}
+	loadCfg := rt.cfg
+	loadCfg.BaseURL = meta.BaseURL
+	loadCfg.AssetVersion = meta.AssetVersion
+	if meta.RuntimeTimeoutMs > 0 {
+		loadCfg.Timeout = time.Duration(meta.RuntimeTimeoutMs) * time.Millisecond
+	}
+	loadCfg.Settings = meta.Settings
+	loadCfg.Databases = meta.Databases
+	loadCfg.Database = nil
 
 	inst, err := newRuntimeInstance(loadCfg, rt.siteDir, rt.realSiteDir)
 	if err != nil {
@@ -191,7 +189,7 @@ func (rt *siteRuntime) Load() error {
 		rt.setLoadedFingerprint(fingerprintSnapshots(failSnaps))
 		return err
 	}
-	attemptFiles := append(append(inst.loader.watchFiles(), templateFiles...), metaPath)
+	attemptFiles := append(append(inst.loader.watchFiles(), templateFiles...), configPath)
 
 	rt.mu.Lock()
 	if rt.loadingInst == inst {
@@ -214,8 +212,9 @@ func (rt *siteRuntime) Load() error {
 	for k, v := range templateSnaps {
 		snaps[k] = v
 	}
-	snaps[metaPath] = metaSnap
+	snaps[configPath] = configSnap
 	snaps[runtimeTemplateListingKey(rt.realSiteDir)] = templateListing
+	snaps[runtimePublicListingKey(rt.realSiteDir)] = publicListing
 	rt.updateWatched(attemptFiles, true)
 	rt.setLoadedFingerprint(fingerprintSnapshots(snaps))
 	return nil
@@ -278,11 +277,12 @@ func (rt *siteRuntime) watchFingerprint() string {
 		paths = append(paths, p)
 	}
 	rt.watchMu.Unlock()
-	snaps := make(map[string]string, len(paths)+1)
+	snaps := make(map[string]string, len(paths)+2)
 	for _, p := range paths {
 		snaps[p] = runtimePathSnapshot(p)
 	}
 	snaps[runtimeTemplateListingKey(rt.realSiteDir)] = runtimeTemplateListingSnapshot(rt.realSiteDir)
+	snaps[runtimePublicListingKey(rt.realSiteDir)] = runtimePublicListingSnapshot(rt.realSiteDir)
 	return fingerprintSnapshots(snaps)
 }
 
@@ -1532,7 +1532,7 @@ func (inst *runtimeInstance) matchMount(requestPath string) (*staticMount, strin
 
 func (inst *runtimeInstance) isReservedStaticPath(absPath string) bool {
 	clean := filepath.Clean(absPath)
-	if clean == filepath.Join(inst.realSiteDir, "site.json") {
+	if clean == filepath.Join(inst.realSiteDir, "site.toml") || clean == filepath.Join(inst.realSiteDir, "site.json") {
 		return true
 	}
 	if clean == filepath.Join(inst.realSiteDir, "index.js") {

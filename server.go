@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -230,29 +229,10 @@ func (r *siteRegistry) reloadLocked() {
 		}
 		siteDir := filepath.Join(r.root, entry.Name())
 		absDir, absErr := filepath.Abs(siteDir)
-		raw, err := os.ReadFile(filepath.Join(siteDir, "site.json"))
+		meta, err := loadSiteRuntimeMeta(siteDir)
 		if err != nil {
-			r.log.Error("读取站点元数据失败", "site", entry.Name(), "err", err)
+			r.log.Error("加载站点配置失败", "site", entry.Name(), "err", err)
 			if !errors.Is(err, os.ErrNotExist) && absErr == nil {
-				fallbackOld(absDir)
-			}
-			continue
-		}
-		var meta SiteRuntimeMeta
-		if err := json.Unmarshal(raw, &meta); err != nil {
-			r.log.Error("解析站点元数据失败", "site", entry.Name(), "err", err)
-			if absErr == nil {
-				fallbackOld(absDir)
-			}
-			continue
-		}
-		meta.ID = strings.TrimSpace(meta.ID)
-		if meta.ID == "" {
-			meta.ID = entry.Name()
-		}
-		if !siteIDRe.MatchString(meta.ID) {
-			r.log.Error("站点 id 无效", "site", entry.Name(), "id", meta.ID)
-			if absErr == nil {
 				fallbackOld(absDir)
 			}
 			continue

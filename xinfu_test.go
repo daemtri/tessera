@@ -103,7 +103,7 @@ func TestXinfuPagesAndRoutes(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
 		t.Fatalf("css => %d cache=%q", rec.Code, rec.Header().Get("Cache-Control"))
 	}
-	for _, target := range []string{"/index.js", "/lib/contact.js", "/lib/pages.js", "/lib/site-data.js", "/templates/home.html", "/templates/privacy.html", "/site.json", "/static/"} {
+	for _, target := range []string{"/index.js", "/lib/contact.js", "/lib/pages.js", "/lib/site-data.js", "/templates/home.html", "/templates/privacy.html", "/site.toml", "/site.json", "/static/"} {
 		if rec := doRequest(h, http.MethodGet, "guizhouxinfu.com", target, nil); rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s => %d, want 404", target, rec.Code)
 		}
