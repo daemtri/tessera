@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn factory_returns_alb_deployer_and_local_placeholder() {
+    fn factory_returns_alb_and_local_deployers() {
         let factory = DefaultDeployerFactory {
             data_dir: PathBuf::from("data"),
         };
@@ -832,14 +832,10 @@ mod tests {
         drop(deployer);
 
         let local = make_local_target();
-        let err = factory
+        let local_deployer = factory
             .create(&local)
-            .err()
-            .expect("local deployer must not be implemented yet");
-        match err {
-            SslError::Deploy(message) => assert_eq!(message, "local deployer not implemented"),
-            other => panic!("unexpected error variant: {other}"),
-        }
+            .expect("Local target should construct");
+        drop(local_deployer);
 
         let mut missing_creds = make_target("alpha", "web", true);
         missing_creds.deploy = DeployConfig::AliyunAlb {

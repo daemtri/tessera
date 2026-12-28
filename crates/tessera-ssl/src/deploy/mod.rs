@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod aliyun_alb;
+pub(crate) mod local;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -56,7 +57,7 @@ impl DeployerFactory for DefaultDeployerFactory {
             DeployConfig::AliyunAlb { .. } => Ok(Arc::new(
                 aliyun_alb::AliyunAlbDeployer::from_target(target)?,
             )),
-            DeployConfig::Local => Err(SslError::Deploy("local deployer not implemented".into())),
+            DeployConfig::Local => Ok(Arc::new(local::LocalDeployer::new(self.data_dir.clone()))),
         }
     }
 }
