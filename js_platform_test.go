@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,6 +51,58 @@ nested = { timeoutMs = 3000 }
 	}
 	if !reflect.DeepEqual(meta.Settings, wantSettings) {
 		t.Fatalf("settings = %#v, want %#v", meta.Settings, wantSettings)
+	}
+}
+
+func TestServerRegistryRebuildsOnSettingsAndTimeoutChange(t *testing.T) {
+	root := t.TempDir()
+	script := `
+app.get("/settings", function () { return { v: app.settings.v }; });
+app.get("/hang", function () { while (true) {} });
+`
+	meta := SiteRuntimeMeta{
+		ID:       "site-a",
+		Hosts:    []string{"a.com"},
+		Settings: map[string]any{"v": "one"},
+	}
+	writeSite(t, root, "site-a", meta, map[string]string{"index.js": script})
+	srv := newTestServer(t, root)
+	h := srv.Handler()
+	rec := doRequest(h, http.MethodGet, "a.com", "/settings", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"one"`) {
+		t.Fatalf("initial settings => %d %q", rec.Code, rec.Body.String())
+	}
+	oldRT := srv.registry.sites["site-a"].rt
+	if oldRT == nil {
+		t.Fatal("missing runtime")
+	}
+	// Unchanged meta keeps runtime.
+	srv.registry.mu.Lock()
+	srv.registry.lastScan = time.Time{}
+	srv.registry.mu.Unlock()
+	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil)
+	if got := srv.registry.sites["site-a"].rt; got != oldRT {
+		t.Fatal("unchanged settings/timeout should keep runtime")
+	}
+	meta.Settings = map[string]any{"v": "two"}
+	meta.RuntimeTimeoutMs = 50
+	writeSite(t, root, "site-a", meta, map[string]string{"index.js": script})
+	srv.registry.mu.Lock()
+	srv.registry.lastScan = time.Time{}
+	srv.registry.mu.Unlock()
+	_ = doRequest(h, http.MethodGet, "unknown.local", "/", nil)
+	newRT := srv.registry.sites["site-a"].rt
+	if newRT == nil || newRT == oldRT {
+		t.Fatal("changed settings/timeout should recreate runtime")
+	}
+	rec = doRequest(h, http.MethodGet, "a.com", "/settings", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"v":"two"`) {
+		t.Fatalf("reloaded settings => %d %q", rec.Code, rec.Body.String())
+	}
+	start := time.Now()
+	rec = doRequest(h, http.MethodGet, "a.com", "/hang", nil)
+	if rec.Code != http.StatusGatewayTimeout || time.Since(start) > time.Second {
+		t.Fatalf("reloaded timeout => %d elapsed=%v", rec.Code, time.Since(start))
 	}
 }
 

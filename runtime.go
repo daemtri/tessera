@@ -424,6 +424,7 @@ type runtimeInstance struct {
 	routes       map[string]map[string]goja.Callable
 	notFound     goja.Callable
 	mounts       []staticMount
+	proxies      []*proxyRoute
 	timers       []timerSpec
 	loading      bool
 	phase        string
@@ -595,6 +596,7 @@ func (inst *runtimeInstance) stop() {
 		}
 		inst.timersMu.Unlock()
 		close(inst.stopCh)
+		inst.stopProxies()
 		inst.cancelOperations(errRuntimeStopped)
 		inst.vm.Interrupt("stop")
 		select {
@@ -830,6 +832,30 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 	}); err != nil {
 		return err
 	}
+	if err := set("proxy", func(call goja.FunctionCall) goja.Value {
+		inst.requireLoadingPhase()
+		pattern := inst.jsStringArg(call, 0, "pattern")
+		if len(call.Arguments) < 2 || isNilRuntimeJSValue(call.Argument(1)) {
+			panic(inst.vm.NewGoError(errors.New("app.proxy 需要 pattern 与配置对象")))
+		}
+		exported, err := exportJSValue(call.Argument(1))
+		if err != nil {
+			panic(inst.vm.NewGoError(err))
+		}
+		raw, ok := exported.(map[string]any)
+		if !ok {
+			panic(inst.vm.NewGoError(errors.New("app.proxy 配置必须是对象")))
+		}
+		if err := validateProxyConfigValue(raw, "app.proxy 配置"); err != nil {
+			panic(inst.vm.NewGoError(err))
+		}
+		if err := inst.registerProxy(pattern, raw); err != nil {
+			panic(inst.vm.NewGoError(err))
+		}
+		return goja.Undefined()
+	}); err != nil {
+		return err
+	}
 	return inst.vm.Set("app", appObj)
 }
 
@@ -1003,6 +1029,12 @@ func (inst *runtimeInstance) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	if p == "" {
 		p = "/"
+	}
+	if p != "/api/healthz" {
+		if route := inst.matchProxy(r); route != nil {
+			route.ServeHTTP(w, r)
+			return
+		}
 	}
 	if handlers, exists := inst.routes[p]; exists {
 		method := strings.ToUpper(r.Method)
@@ -1591,6 +1623,7 @@ func (inst *runtimeInstance) serveNotFound(w http.ResponseWriter, r *http.Reques
 }
 
 func (inst *runtimeInstance) startTimers() {
+	inst.startProxies()
 	for _, spec := range inst.timers {
 		inst.scheduleTimer(spec)
 	}

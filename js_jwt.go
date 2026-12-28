@@ -151,6 +151,9 @@ func (inst *runtimeInstance) newJWTModule() (goja.Value, error) {
 		var sig []byte
 		switch alg[:2] {
 		case "HS":
+			if strings.Contains(key, "-----BEGIN ") {
+				return "", errors.New("JWT HS 算法密钥不能是 PEM 格式")
+			}
 			rawKey, err := decodeJSData(key, keyEncoding)
 			if err != nil {
 				return "", fmt.Errorf("JWT 密钥无效: %w", err)
@@ -241,7 +244,7 @@ func (inst *runtimeInstance) newJWTModule() (goja.Value, error) {
 			throw(errors.New("JWT 算法无效或不受支持"))
 		}
 		if v, ok := opts["algorithms"]; ok && v != nil {
-			allowed, err := parseJSStringArray(v, "algorithms")
+			allowed, err := parseJSStringArrayOrSingle(v, "algorithms")
 			if err != nil {
 				throw(err)
 			}
@@ -276,6 +279,9 @@ func (inst *runtimeInstance) newJWTModule() (goja.Value, error) {
 		valid := false
 		switch alg[:2] {
 		case "HS":
+			if strings.Contains(key, "-----BEGIN ") {
+				throw(errors.New("JWT HS 算法密钥不能是 PEM 格式"))
+			}
 			rawKey, err := decodeJSData(key, keyEncoding)
 			if err != nil {
 				throw(fmt.Errorf("JWT 密钥无效: %w", err))
@@ -423,6 +429,12 @@ func jwtAudienceMatches(aud any, want any) bool {
 	switch v := want.(type) {
 	case string:
 		return has(got, v)
+	case []string:
+		for _, s := range v {
+			if has(got, s) {
+				return true
+			}
+		}
 	case []any:
 		for _, item := range v {
 			if s, ok := item.(string); ok && has(got, s) {

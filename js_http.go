@@ -116,6 +116,7 @@ func parseHTTPOptions(raw map[string]any, defaultMethod string) (jsHTTPOptions, 
 		Decompress:       true,
 		ResponseEncoding: "utf8",
 	}
+	autoJSONContentType := false
 	for key, val := range raw {
 		switch key {
 		case "method":
@@ -149,9 +150,7 @@ func parseHTTPOptions(raw map[string]any, defaultMethod string) (jsHTTPOptions, 
 					return opts, fmt.Errorf("body 无法 JSON 序列化: %w", err)
 				}
 				opts.Body = encoded
-				if opts.Headers.Get("Content-Type") == "" {
-					opts.Headers.Set("Content-Type", "application/json")
-				}
+				autoJSONContentType = true
 			}
 		case "timeoutMs":
 			n, err := jsInt64Value(val, "timeoutMs")
@@ -167,8 +166,8 @@ func parseHTTPOptions(raw map[string]any, defaultMethod string) (jsHTTPOptions, 
 			opts.FollowRedirects = b
 		case "maxRedirects":
 			n, err := jsInt64Value(val, "maxRedirects")
-			if err != nil || n < 0 || n > 50 {
-				return opts, errors.New("maxRedirects 必须是 0–50 的整数")
+			if err != nil || n < 0 {
+				return opts, errors.New("maxRedirects 必须是非负整数")
 			}
 			opts.MaxRedirects = int(n)
 		case "maxRequestBytes":
@@ -248,6 +247,9 @@ func parseHTTPOptions(raw map[string]any, defaultMethod string) (jsHTTPOptions, 
 			return opts, fmt.Errorf("http 选项包含未知字段 %q", key)
 		}
 	}
+	if autoJSONContentType && opts.Headers.Get("Content-Type") == "" {
+		opts.Headers.Set("Content-Type", "application/json")
+	}
 	if opts.Method == "" || !httpHeaderNameRe.MatchString(opts.Method) {
 		return opts, fmt.Errorf("HTTP 方法 %q 无效", opts.Method)
 	}
@@ -292,24 +294,55 @@ func buildHTTPURL(raw string, query map[string]any) (*url.URL, error) {
 			switch v := val.(type) {
 			case nil:
 				continue
-			case string:
-				q.Set(key, v)
 			case []any:
 				q.Del(key)
 				for _, item := range v {
-					s, ok := item.(string)
+					s, ok := jsHTTPQueryScalar(item)
 					if !ok {
-						return nil, fmt.Errorf("query.%s 数组元素必须是字符串", key)
+						return nil, fmt.Errorf("query.%s 数组元素必须是标量值", key)
 					}
 					q.Add(key, s)
 				}
+			case []string:
+				q.Del(key)
+				for _, s := range v {
+					q.Add(key, s)
+				}
 			default:
-				return nil, fmt.Errorf("query.%s 必须是字符串或字符串数组", key)
+				s, ok := jsHTTPQueryScalar(v)
+				if !ok {
+					return nil, fmt.Errorf("query.%s 必须是标量值或数组", key)
+				}
+				q.Set(key, s)
 			}
 		}
 		u.RawQuery = q.Encode()
 	}
 	return u, nil
+}
+
+func jsHTTPQueryScalar(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case bool:
+		if x {
+			return "true", true
+		}
+		return "false", true
+	case int:
+		return fmt.Sprint(x), true
+	case int32:
+		return fmt.Sprint(x), true
+	case int64:
+		return fmt.Sprint(x), true
+	case float64:
+		return fmt.Sprint(x), true
+	case json.Number:
+		return x.String(), true
+	default:
+		return "", false
+	}
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {
@@ -446,7 +479,7 @@ func (inst *runtimeInstance) newHTTPModule() (goja.Value, error) {
 	throw := func(err error) {
 		panic(inst.vm.NewGoError(err))
 	}
-	makeMethod := func(defaultMethod string) func(goja.FunctionCall) goja.Value {
+	makeMethod := func(defaultMethod string, allowMethodOverride bool) func(goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
 			op := requireHTTPOperation(inst)
 			rawURL := inst.jsStringArg(call, 0, "url")
@@ -458,7 +491,7 @@ func (inst *runtimeInstance) newHTTPModule() (goja.Value, error) {
 			if err != nil {
 				throw(err)
 			}
-			if defaultMethod != http.MethodGet {
+			if !allowMethodOverride {
 				opts.Method = defaultMethod
 			}
 			return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
@@ -466,12 +499,12 @@ func (inst *runtimeInstance) newHTTPModule() (goja.Value, error) {
 			})
 		}
 	}
-	_ = obj.Set("request", makeMethod(http.MethodGet))
-	_ = obj.Set("get", makeMethod(http.MethodGet))
-	_ = obj.Set("head", makeMethod(http.MethodHead))
-	_ = obj.Set("post", makeMethod(http.MethodPost))
-	_ = obj.Set("put", makeMethod(http.MethodPut))
-	_ = obj.Set("patch", makeMethod(http.MethodPatch))
-	_ = obj.Set("delete", makeMethod(http.MethodDelete))
+	_ = obj.Set("request", makeMethod(http.MethodGet, true))
+	_ = obj.Set("get", makeMethod(http.MethodGet, false))
+	_ = obj.Set("head", makeMethod(http.MethodHead, false))
+	_ = obj.Set("post", makeMethod(http.MethodPost, false))
+	_ = obj.Set("put", makeMethod(http.MethodPut, false))
+	_ = obj.Set("patch", makeMethod(http.MethodPatch, false))
+	_ = obj.Set("delete", makeMethod(http.MethodDelete, false))
 	return obj, nil
 }

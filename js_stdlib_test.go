@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -357,6 +358,141 @@ app.get("/hang", async function () {
 	rec := runtimeRequest(rt, http.MethodGet, "/hang", "", "")
 	if rec.Code != http.StatusGatewayTimeout || time.Since(start) > time.Second {
 		t.Fatalf("timeout => %d %q elapsed=%v", rec.Code, rec.Body.String(), time.Since(start))
+	}
+}
+
+func TestHTTPQueryScalarRedirectsAndContentType(t *testing.T) {
+	var mu sync.Mutex
+	var customCTs []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("X-Check-CT") != "" {
+			mu.Lock()
+			customCTs = append(customCTs, r.Header.Get("Content-Type"))
+			mu.Unlock()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"method": r.Method, "query": r.URL.RawQuery, "body": string(body),
+			"ct": r.Header.Get("Content-Type"), "xff": r.Header.Get("X-Forwarded-For"),
+		})
+	})
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusSeeOther} {
+		c := code
+		mux.HandleFunc(fmt.Sprintf("/r%d", c), func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/echo", c)
+		})
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	script := `
+var http = require("http");
+var base = app.settings.baseUrl;
+app.get("/http2", async function () {
+  var g = await http.get(base + "/echo", { query: { n: 2, b: true, a: "x y" }, method: "POST" });
+  var p307 = await http.post(base + "/r307", { body: { x: 1 } });
+  var p308 = await http.post(base + "/r308", { body: { x: 2 } });
+  var p303 = await http.post(base + "/r303", { body: { x: 3 } });
+  var cts = [];
+  for (var i = 0; i < 8; i++) {
+    var r = await http.post(base + "/echo", {
+      headers: { "Content-Type": "application/custom", "X-Check-CT": "1" },
+      body: { i: i }
+    });
+    cts.push(JSON.parse(r.body).ct);
+  }
+  return { g: JSON.parse(g.body), p307: JSON.parse(p307.body), p308: JSON.parse(p308.body), p303: JSON.parse(p303.body), cts: cts };
+});`
+	rt := loadRuntimeWithSettings(t, script, map[string]any{"baseUrl": srv.URL})
+	rec := runtimeRequest(rt, http.MethodGet, "/http2", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("http2 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeRuntimeJSON(t, rec)
+	g := got["g"].(map[string]any)
+	if g["method"] != "GET" || g["query"] != "a=x+y&b=true&n=2" {
+		t.Fatalf("http.get force GET/query = %#v", g)
+	}
+	p307 := got["p307"].(map[string]any)
+	if p307["method"] != "POST" || p307["body"] != `{"x":1}` || p307["ct"] != "application/json" {
+		t.Fatalf("307 redirect = %#v", p307)
+	}
+	p308 := got["p308"].(map[string]any)
+	if p308["method"] != "POST" || p308["body"] != `{"x":2}` {
+		t.Fatalf("308 redirect = %#v", p308)
+	}
+	p303 := got["p303"].(map[string]any)
+	if p303["method"] != "GET" || p303["body"] != "" {
+		t.Fatalf("303 redirect = %#v", p303)
+	}
+	cts := got["cts"].([]any)
+	for _, ct := range cts {
+		if ct != "application/custom" {
+			t.Fatalf("explicit Content-Type overridden: %#v", cts)
+		}
+	}
+}
+
+func TestBuiltinHTTPTLSOptions(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "tls-ok")
+	}))
+	defer up.Close()
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: up.Certificate().Raw}))
+	script := `
+var http = require("http");
+var base = app.settings.baseUrl;
+app.get("/tls", async function () {
+  var rejected = false;
+  try { await http.get(base + "/"); } catch (e) { rejected = true; }
+  var insecure = await http.get(base + "/", { tls: { insecureSkipVerify: true } });
+  var ca = await http.get(base + "/", { tls: { caPem: app.settings.caPem, serverName: "wrong.invalid" } }).then(function(){ return "ok"; }, function(){ return "rejected"; });
+  var caOk = await http.get(base + "/", { tls: { caPem: app.settings.caPem } });
+  return { rejected: rejected, insecure: insecure.body, caMismatch: ca, caOk: caOk.body };
+});`
+	rt := loadRuntimeWithSettings(t, script, map[string]any{"baseUrl": up.URL, "caPem": certPEM})
+	rec := runtimeRequest(rt, http.MethodGet, "/tls", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tls status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeRuntimeJSON(t, rec)
+	if got["rejected"] != true || got["insecure"] != "tls-ok" || got["caMismatch"] != "rejected" || got["caOk"] != "tls-ok" {
+		t.Fatalf("http tls results = %#v", got)
+	}
+}
+
+func TestJWTAlgorithmConfusionRejected(t *testing.T) {
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rsaPubDER, _ := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+	rsaPub := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rsaPubDER}))
+	script := `
+var jwt = require("jwt");
+function attempt() {
+  var token = jwt.sign({ sub: "u" }, "secret-key", { algorithm: "HS256" });
+  try {
+    jwt.verify(token, app.settings.rsaPub, { algorithms: ["HS256"] });
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+function signPem() {
+  try {
+    jwt.sign({ sub: "u" }, app.settings.rsaPub, { algorithm: "HS256" });
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+app.get("/confusion", function () { return { verify: attempt(), sign: signPem() }; });`
+	rt := loadRuntimeWithSettings(t, script, map[string]any{"rsaPub": rsaPub})
+	rec := runtimeRequest(rt, http.MethodGet, "/confusion", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confusion status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeRuntimeJSON(t, rec)
+	if got["verify"] != true || got["sign"] != true {
+		t.Fatalf("algorithm confusion not rejected: %#v", got)
 	}
 }
 

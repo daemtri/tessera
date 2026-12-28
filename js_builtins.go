@@ -154,6 +154,13 @@ func encodeJSData(data []byte, encoding string) (string, error) {
 	}
 }
 
+func parseJSStringArrayOrSingle(v any, name string) ([]string, error) {
+	if s, ok := v.(string); ok {
+		return []string{s}, nil
+	}
+	return parseJSStringArray(v, name)
+}
+
 func parseJSStringArray(v any, name string) ([]string, error) {
 	switch list := v.(type) {
 	case []any:
