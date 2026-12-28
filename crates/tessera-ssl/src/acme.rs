@@ -3,17 +3,22 @@
 #![allow(dead_code)]
 
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt as _, Full};
 use instant_acme::{
-    Account, AuthorizationStatus, ChallengeType, HttpClient, Identifier, Key, NewOrder, Order,
-    OrderStatus, RetryPolicy,
+    Account, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType, Error as AcmeError,
+    HttpClient, Identifier, Key, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::OffsetDateTime;
@@ -374,7 +379,70 @@ fn resolved_directory(cfg: &AcmeIssuerConfig) -> String {
         .to_string()
 }
 
+const ACME_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
 type HttpFactory = Arc<dyn Fn() -> Box<dyn HttpClient> + Send + Sync>;
+
+/// Production ACME HTTP transport backed by reqwest with a bounded total
+/// request timeout (30s by default).
+pub(crate) struct ReqwestAcmeClient {
+    client: reqwest::Client,
+}
+
+impl ReqwestAcmeClient {
+    pub(crate) fn new() -> Result<Self, SslError> {
+        Self::with_timeout(ACME_HTTP_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeout(timeout: Duration) -> Result<Self, SslError> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|err| SslError::Acme(format!("failed to build ACME HTTP client: {err}")))?;
+        Ok(Self { client })
+    }
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> AcmeError {
+    if err.is_timeout() {
+        AcmeError::Other(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "ACME HTTP request timed out",
+        )))
+    } else {
+        AcmeError::Other(Box::new(err))
+    }
+}
+
+impl HttpClient for ReqwestAcmeClient {
+    fn request(
+        &self,
+        req: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, AcmeError>> + Send>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let payload = match body.collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(infallible) => match infallible {},
+            };
+            let mut builder = client
+                .request(parts.method, parts.uri.to_string())
+                .headers(parts.headers);
+            if !payload.is_empty() {
+                builder = builder.body(payload);
+            }
+            let response = builder.send().await.map_err(map_reqwest_error)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await.map_err(map_reqwest_error)?;
+            let mut out = Response::new(Full::new(bytes));
+            *out.status_mut() = status;
+            *out.headers_mut() = headers;
+            Ok(BytesResponse::from(out))
+        })
+    }
+}
 
 pub(crate) struct AcmeIssuer {
     cfg: AcmeIssuerConfig,
@@ -413,7 +481,10 @@ impl AcmeIssuer {
         let directory = resolved_directory(&self.cfg);
         let builder = match &self.http_factory {
             Some(factory) => Account::builder_with_http(factory()),
-            None => Account::builder().map_err(acme_error)?,
+            None => {
+                let client = ReqwestAcmeClient::new()?;
+                Account::builder_with_http(Box::new(client))
+            }
         };
         let (account, _credentials) = builder
             .create_from_key((key, key_der), directory)
@@ -485,7 +556,7 @@ impl AcmeIssuer {
     }
 }
 
-fn acme_error(err: instant_acme::Error) -> SslError {
+fn acme_error(err: AcmeError) -> SslError {
     SslError::Acme(err.to_string())
 }
 
@@ -540,7 +611,10 @@ impl CertificateIssuer for AcmeIssuer {
             return Err(SslError::Cancelled);
         }
 
-        let account = self.build_account().await?;
+        let account = tokio::select! {
+            _ = cancel.cancelled() => return Err(SslError::Cancelled),
+            account = self.build_account() => account?,
+        };
         if let Some(email) = self
             .cfg
             .email
@@ -549,7 +623,12 @@ impl CertificateIssuer for AcmeIssuer {
             .filter(|value| !value.is_empty())
         {
             let contact = format!("mailto:{email}");
-            if let Err(err) = account.update_contacts(&[contact.as_str()]).await {
+            let contacts = [contact.as_str()];
+            let contact_result = tokio::select! {
+                _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                result = account.update_contacts(&contacts) => result,
+            };
+            if let Err(err) = contact_result {
                 tracing::warn!(
                     error = %err,
                     "failed to update ACME account contact; continuing issuance"
@@ -561,16 +640,24 @@ impl CertificateIssuer for AcmeIssuer {
             .iter()
             .map(|domain| Identifier::Dns(domain.clone()))
             .collect();
-        let mut order = account
-            .new_order(&NewOrder::new(&identifiers))
-            .await
-            .map_err(acme_error)?;
+        let new_order = NewOrder::new(&identifiers);
+        let mut order = tokio::select! {
+            _ = cancel.cancelled() => return Err(SslError::Cancelled),
+            order = account.new_order(&new_order) => order.map_err(acme_error)?,
+        };
 
         // First pass: collect DNS-01 TXT records for pending authorizations.
         let mut records: Vec<TxtRecord> = Vec::new();
         {
             let mut authzs = order.authorizations();
-            while let Some(authz) = authzs.next().await {
+            loop {
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                    next = authzs.next() => next,
+                };
+                let Some(authz) = next else {
+                    break;
+                };
                 let mut authz = authz.map_err(acme_error)?;
                 match authz.status {
                     AuthorizationStatus::Valid => continue,
@@ -602,7 +689,15 @@ impl CertificateIssuer for AcmeIssuer {
                     _ = cancel.cancelled() => return Err(SslError::Cancelled),
                     servers = dns.authoritative_servers(zone) => servers?,
                 };
+                if servers.is_empty() {
+                    return Err(SslError::Dns(format!(
+                        "no authoritative nameservers available for zone {zone}"
+                    )));
+                }
+                let wait_deadline = tokio::time::Instant::now() + self.cfg.wait_timeout;
                 for record in &records {
+                    let remaining =
+                        wait_deadline.saturating_duration_since(tokio::time::Instant::now());
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(SslError::Cancelled),
                         waited = wait_for_txt(
@@ -610,7 +705,7 @@ impl CertificateIssuer for AcmeIssuer {
                             &servers,
                             self.txt_lookup.as_ref(),
                             self.cfg.poll_interval,
-                            self.cfg.wait_timeout,
+                            remaining,
                             cancel,
                         ) => waited?,
                     }
@@ -619,7 +714,16 @@ impl CertificateIssuer for AcmeIssuer {
 
             tokio::select! {
                 _ = cancel.cancelled() => Err(SslError::Cancelled),
-                issued = self.verify_finalize(&mut order, cancel) => issued,
+                issued = tokio::time::timeout(
+                    self.cfg.order_timeout,
+                    self.verify_finalize(&mut order, cancel),
+                ) => match issued {
+                    Ok(result) => result,
+                    Err(_elapsed) => Err(SslError::Acme(format!(
+                        "ACME order processing timed out after {:?}",
+                        self.cfg.order_timeout
+                    ))),
+                },
             }
         }
         .await;
@@ -663,7 +767,6 @@ async fn wait_for_txt(
                 if values.iter().any(|value| value == &record.value) {
                     return Ok(());
                 }
-                last_error = None;
             }
             Ok(Err(err)) => {
                 last_error = Some(err.to_string());
@@ -730,6 +833,7 @@ mod tests {
         fail_delete_ids: BTreeSet<String>,
         slow_delete_ids: BTreeSet<String>,
         slow_delete_delay: Option<Duration>,
+        authoritative_servers: Option<Vec<String>>,
     }
 
     #[derive(Default)]
@@ -840,10 +944,16 @@ mod tests {
         }
 
         async fn authoritative_servers(&self, _zone: &str) -> Result<Vec<String>, SslError> {
-            Ok(vec![
-                "ns1.example.com".to_string(),
-                "ns2.example.com".to_string(),
-            ])
+            let configured = self
+                .state
+                .lock()
+                .expect("mock state lock")
+                .config
+                .authoritative_servers
+                .clone();
+            Ok(configured.unwrap_or_else(|| {
+                vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()]
+            }))
         }
     }
 
@@ -853,6 +963,8 @@ mod tests {
         missing: Arc<AtomicBool>,
         fail: Arc<AtomicBool>,
         queries: Arc<Mutex<Vec<(String, String)>>>,
+        created_at: Instant,
+        publish_after: Arc<Mutex<Option<(String, Duration)>>>,
     }
 
     impl FakeTxtLookup {
@@ -862,6 +974,8 @@ mod tests {
                 missing: Arc::new(AtomicBool::new(false)),
                 fail: Arc::new(AtomicBool::new(false)),
                 queries: Arc::new(Mutex::new(Vec::new())),
+                created_at: Instant::now(),
+                publish_after: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -871,6 +985,11 @@ mod tests {
 
         fn set_fail(&self, fail: bool) {
             self.fail.store(fail, Ordering::SeqCst);
+        }
+
+        fn publish_fqdn_after(&self, fqdn: &str, delay: Duration) {
+            *self.publish_after.lock().expect("publish config lock") =
+                Some((fqdn.to_string(), delay));
         }
 
         fn queries(&self) -> Vec<(String, String)> {
@@ -889,6 +1008,16 @@ mod tests {
                 return Err(SslError::Dns("mock TXT lookup failure".to_string()));
             }
             if self.missing.load(Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            let publish = self
+                .publish_after
+                .lock()
+                .expect("publish config lock")
+                .clone();
+            if let Some((publish_fqdn, delay)) = publish
+                && (self.created_at.elapsed() < delay || !fqdn.eq_ignore_ascii_case(&publish_fqdn))
+            {
                 return Ok(Vec::new());
             }
             let state = self.dns.state.lock().expect("mock state lock");
@@ -914,8 +1043,10 @@ mod tests {
         authz: Vec<FakeAuthzSpec>,
         challenge_ready_fails: bool,
         order_invalid: bool,
+        order_never_ready: bool,
         email_update_status: u16,
         order_refresh_delay: Option<Duration>,
+        stall_path: Option<String>,
         cert_pem: String,
     }
 
@@ -973,8 +1104,10 @@ mod tests {
                 .collect(),
             challenge_ready_fails: false,
             order_invalid: false,
+            order_never_ready: false,
             email_update_status: 200,
             order_refresh_delay: None,
+            stall_path: None,
             cert_pem: test_cert_pem(domains),
         }
     }
@@ -1084,6 +1217,13 @@ mod tests {
             Box::pin(async move {
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
+                let stall = {
+                    let guard = state.lock().expect("fake acme lock");
+                    guard.config.stall_path.as_deref() == Some(path.as_str())
+                };
+                if stall {
+                    std::future::pending::<()>().await;
+                }
                 let delay = {
                     let guard = state.lock().expect("fake acme lock");
                     if path == "/order/1" && method == Method::POST {
@@ -1215,6 +1355,8 @@ mod tests {
                             .collect();
                         let (status, cert_url) = if guard.config.order_invalid {
                             ("invalid", None)
+                        } else if guard.config.order_never_ready {
+                            ("pending", None)
                         } else if guard.finalize_called {
                             ("valid", Some(format!("{base}/cert/1")))
                         } else if guard.all_ready() {
@@ -2119,5 +2261,328 @@ mod tests {
         assert!(!issued.key_pem.is_empty());
         assert_eq!(fake.account_update_calls(), 1);
         assert_eq!(dns.delete_calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn issue_returns_cancelled_promptly_during_setup_phases() {
+        for stall_path in ["/directory", "/acct/1", "/new-order", "/authz/1"] {
+            let dir = tempdir().expect("tempdir");
+            let domains = default_domains();
+            let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+            fake.configure(|config| config.stall_path = Some(stall_path.to_string()));
+            let dns = MockDns::new();
+            let lookup = FakeTxtLookup::new(&dns);
+            let mut cfg = acme_test_config(dir.path());
+            cfg.wait_timeout = Duration::from_secs(5);
+            let issuer = test_issuer(cfg, &lookup, &fake);
+            let cancel = CancellationToken::new();
+            let cancel_task = {
+                let token = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    token.cancel();
+                })
+            };
+
+            let started = Instant::now();
+            let result = issuer
+                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .await;
+            let elapsed = started.elapsed();
+            cancel_task.await.expect("cancel task");
+
+            assert!(
+                matches!(result, Err(SslError::Cancelled)),
+                "stall at {stall_path} must be cancelled"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "stall at {stall_path} must cancel promptly, took {elapsed:?}"
+            );
+            assert!(
+                dns.add_calls().is_empty() && dns.delete_calls().is_empty(),
+                "stall at {stall_path} must cancel before adding TXT records"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_order_phase_is_bounded_by_total_order_timeout_and_cleans() {
+        let dir = tempdir().expect("tempdir");
+        let domains = default_domains();
+        let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+        fake.configure(|config| config.order_never_ready = true);
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let mut cfg = acme_test_config(dir.path());
+        cfg.order_timeout = Duration::from_millis(60);
+        cfg.poll_interval = Duration::from_millis(5);
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let started = Instant::now();
+        let err = expect_issue_error(
+            issuer
+                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .await,
+            "never-ready order must time out",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, SslError::Acme(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("timed out"),
+            "order timeout error must mention timeout: {message}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "order timeout must be bounded, took {elapsed:?}"
+        );
+        assert_eq!(dns.add_calls().len(), 3);
+        assert_eq!(dns.delete_calls().len(), 3);
+        assert!(!fake.finalize_called());
+    }
+
+    #[tokio::test]
+    async fn issue_order_timeout_bounds_finalize_and_cleans() {
+        let dir = tempdir().expect("tempdir");
+        let domains = default_domains();
+        let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+        fake.configure(|config| config.stall_path = Some("/finalize/1".to_string()));
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let mut cfg = acme_test_config(dir.path());
+        cfg.order_timeout = Duration::from_millis(60);
+        cfg.poll_interval = Duration::from_millis(5);
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let started = Instant::now();
+        let err = expect_issue_error(
+            issuer
+                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .await,
+            "stalled finalize must time out",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, SslError::Acme(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("timed out"),
+            "finalize timeout error must mention timeout: {message}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "finalize timeout must be bounded, took {elapsed:?}"
+        );
+        assert_eq!(dns.add_calls().len(), 3);
+        assert_eq!(dns.delete_calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn issue_txt_wait_uses_one_total_deadline_across_records() {
+        let dir = tempdir().expect("tempdir");
+        let domains = default_domains();
+        let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        lookup.publish_fqdn_after(
+            "_acme-challenge.guizhouxinfu.com",
+            Duration::from_millis(120),
+        );
+        let mut cfg = acme_test_config(dir.path());
+        cfg.wait_timeout = Duration::from_millis(200);
+        cfg.poll_interval = Duration::from_millis(10);
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let started = Instant::now();
+        let err = expect_issue_error(
+            issuer
+                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .await,
+            "missing second record must time out",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, SslError::Acme(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("_acme-challenge.www.guizhouxinfu.com")
+                && message.contains("timed out"),
+            "timeout must name the remaining FQDN: {message}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "total TXT wait must be bounded by one wait_timeout, took {elapsed:?}"
+        );
+        assert_eq!(dns.delete_calls().len(), 3);
+        assert!(!fake.finalize_called());
+    }
+
+    #[tokio::test]
+    async fn issue_fails_fast_on_empty_authoritative_servers_and_cleans() {
+        let dir = tempdir().expect("tempdir");
+        let domains = default_domains();
+        let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+        let dns = MockDns::new();
+        dns.configure(|config| config.authoritative_servers = Some(Vec::new()));
+        let lookup = FakeTxtLookup::new(&dns);
+        let mut cfg = acme_test_config(dir.path());
+        cfg.wait_timeout = Duration::from_secs(5);
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let started = Instant::now();
+        let err = expect_issue_error(
+            issuer
+                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .await,
+            "empty authoritative servers must fail",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, SslError::Dns(_)));
+        assert!(err.to_string().contains("authoritative nameservers"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "empty server list must fail fast, took {elapsed:?}"
+        );
+        assert_eq!(dns.add_calls().len(), 3);
+        assert_eq!(dns.delete_calls().len(), 3);
+        assert!(!fake.finalize_called());
+    }
+
+    #[tokio::test]
+    async fn wait_for_txt_preserves_last_lookup_error_after_missing_results() {
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        lookup.set_fail(true);
+        let toggle_task = {
+            let lookup = lookup.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                lookup.set_fail(false);
+            })
+        };
+        let cancel = CancellationToken::new();
+        let record = TxtRecord {
+            rr: "_acme-challenge".to_string(),
+            fqdn: "_acme-challenge.guizhouxinfu.com".to_string(),
+            value: "expected-value".to_string(),
+        };
+        let err = wait_for_txt(
+            &record,
+            &["ns1.example.com".to_string()],
+            &lookup,
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+            &cancel,
+        )
+        .await
+        .expect_err("missing value must time out");
+        toggle_task.await.expect("toggle task");
+        let message = err.to_string();
+        assert!(
+            message.contains("mock TXT lookup failure"),
+            "last lookup error must be preserved across later missing results: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reqwest_acme_client_forwards_requests_and_enforces_timeout() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::routing::{get, post};
+
+        assert_eq!(ACME_HTTP_TIMEOUT, Duration::from_secs(30));
+
+        let captured_body: Arc<Mutex<Option<Bytes>>> = Arc::new(Mutex::new(None));
+        let captured_for_handler = captured_body.clone();
+        let router = Router::new()
+            .route(
+                "/echo",
+                post(move |body: Bytes| {
+                    let captured = captured_for_handler.clone();
+                    async move {
+                        *captured.lock().expect("capture lock") = Some(body);
+                        let mut response = Response::new(Body::from(r#"{"ok":true}"#));
+                        *response.status_mut() = StatusCode::CREATED;
+                        response
+                            .headers_mut()
+                            .insert("Replay-Nonce", "nonce-1".parse().expect("valid header"));
+                        response.headers_mut().insert(
+                            header::LOCATION,
+                            "https://acme.test/acct/1".parse().expect("valid header"),
+                        );
+                        response
+                    }
+                }),
+            )
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    "late"
+                }),
+            );
+        let (base, handle) = crate::test_support::spawn_http(router).await;
+        let client = ReqwestAcmeClient::with_timeout(Duration::from_millis(80)).expect("client");
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{base}/echo"))
+            .header(header::CONTENT_TYPE, "application/jose+json")
+            .body(BodyWrapper::from(b"{\"protected\":\"x\"}".to_vec()))
+            .expect("request");
+        let mut response = client.request(request).await.expect("echo response");
+        assert_eq!(response.parts.status, StatusCode::CREATED);
+        assert_eq!(
+            response
+                .parts
+                .headers
+                .get("Replay-Nonce")
+                .and_then(|value| value.to_str().ok()),
+            Some("nonce-1")
+        );
+        assert_eq!(
+            response
+                .parts
+                .headers
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://acme.test/acct/1")
+        );
+        let body = response.body.into_bytes().await.expect("response body");
+        assert_eq!(&body[..], br#"{"ok":true}"#);
+        assert_eq!(
+            captured_body.lock().expect("capture lock").as_deref(),
+            Some(&b"{\"protected\":\"x\"}"[..])
+        );
+
+        let slow_request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{base}/slow"))
+            .body(BodyWrapper::<Bytes>::default())
+            .expect("request");
+        let started = Instant::now();
+        let err = client
+            .request(slow_request)
+            .await
+            .err()
+            .expect("slow request must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "request timeout must fire promptly, took {elapsed:?}"
+        );
+        let message = err.to_string().to_lowercase();
+        assert!(
+            message.contains("timed out") || message.contains("timeout"),
+            "timeout error should mention timeout: {message}"
+        );
+        handle.abort();
     }
 }
