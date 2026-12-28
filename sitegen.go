@@ -19,11 +19,19 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+type SiteCertificateMeta struct {
+	Name       string   `json:"name"`
+	Zone       string   `json:"zone"`
+	Domains    []string `json:"domains"`
+	ALBDefault bool     `json:"alb_default,omitempty"`
+}
+
 type SiteMeta struct {
-	ID      string   `toml:"id"`
-	Hosts   []string `toml:"hosts"`
-	BaseURL string   `toml:"base_url"`
-	Default bool     `toml:"default"`
+	ID           string                `toml:"id"`
+	Hosts        []string              `toml:"hosts"`
+	BaseURL      string                `toml:"base_url"`
+	Default      bool                  `toml:"default"`
+	Certificates []SiteCertificateMeta `toml:"-"`
 }
 
 type SiteDatabaseConfig struct {
@@ -50,9 +58,243 @@ type SiteRuntimeMeta struct {
 	AssetVersion string                         `json:"asset_version,omitempty"`
 	Databases    map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
 	Database     *SiteDatabaseConfig            `json:"database,omitempty"`
+	Certificates []SiteCertificateMeta          `json:"certificates,omitempty"`
 }
 
-var siteIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+var (
+	siteIDRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	siteCertNameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+)
+
+type siteDomainSource struct {
+	Host        string
+	Certificate string
+}
+
+type siteCertSource struct {
+	Name         string
+	Zone         string
+	ExtraDomains []string
+	ALBDefault   bool
+}
+
+func rawTableArray(m map[string]any, key string) ([]map[string]any, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil, fmt.Errorf("缺少 %s", key)
+	}
+	switch list := v.(type) {
+	case []map[string]any:
+		return list, nil
+	case []any:
+		out := make([]map[string]any, 0, len(list))
+		for _, item := range list {
+			table, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s 必须是表数组", key)
+			}
+			out = append(out, table)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%s 必须是表数组", key)
+	}
+}
+
+func parseSiteDomains(tomlPath string, siteRaw map[string]any) ([]siteDomainSource, []string, map[string]bool, error) {
+	tables, err := rawTableArray(siteRaw, "domains")
+	if err != nil || len(tables) == 0 {
+		return nil, nil, nil, fmt.Errorf("%s [site].domains 必须是非空表数组", tomlPath)
+	}
+	domains := make([]siteDomainSource, 0, len(tables))
+	hosts := make([]string, 0, len(tables))
+	seenHosts := make(map[string]bool, len(tables))
+	for idx, table := range tables {
+		keys := make([]string, 0, len(table))
+		for key := range table {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if key != "host" && key != "certificate" {
+				return nil, nil, nil, fmt.Errorf("%s [site].domains[%d] 包含未知字段 %q", tomlPath, idx+1, key)
+			}
+		}
+		hostRaw, err := rawString(table, "host", true)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("%s [site].domains[%d].%v", tomlPath, idx+1, err)
+		}
+		host := strings.TrimSpace(hostRaw)
+		if strings.Contains(host, "*") {
+			return nil, nil, nil, fmt.Errorf("%s [site].domains[%d].host %q 不允许通配符", tomlPath, idx+1, hostRaw)
+		}
+		if strings.ContainsAny(host, ":/\\*?[]@") || strings.Contains(host, "://") {
+			return nil, nil, nil, fmt.Errorf("%s [site].domains[%d].host %q 无效", tomlPath, idx+1, hostRaw)
+		}
+		normalized, err := normalizeCertDomain(host)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("%s [site].domains[%d].host %q 无效: %w", tomlPath, idx+1, hostRaw, err)
+		}
+		if seenHosts[normalized] {
+			return nil, nil, nil, fmt.Errorf("%s [site].domains 中域名 %q 重复", tomlPath, normalized)
+		}
+		seenHosts[normalized] = true
+		certName := ""
+		if _, exists := table["certificate"]; exists {
+			certName, err = rawString(table, "certificate", true)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("%s [site].domains[%d].%v", tomlPath, idx+1, err)
+			}
+		}
+		domains = append(domains, siteDomainSource{Host: normalized, Certificate: certName})
+		hosts = append(hosts, normalized)
+	}
+	return domains, hosts, seenHosts, nil
+}
+
+func parseSiteCertificates(tomlPath string, siteRaw map[string]any) (map[string]*siteCertSource, error) {
+	rawCerts, exists := siteRaw["certificates"]
+	if !exists || rawCerts == nil {
+		return map[string]*siteCertSource{}, nil
+	}
+	certMap, ok := rawCerts.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s [site.certificates] 必须是表", tomlPath)
+	}
+	names := make([]string, 0, len(certMap))
+	for name := range certMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make(map[string]*siteCertSource, len(certMap))
+	for _, name := range names {
+		if !siteCertNameRe.MatchString(name) {
+			return nil, fmt.Errorf("%s [site.certificates] 分组名 %q 无效（需匹配 %s）", tomlPath, name, siteCertNameRe.String())
+		}
+		table, ok := certMap[name].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s [site.certificates.%s] 必须是表", tomlPath, name)
+		}
+		keys := make([]string, 0, len(table))
+		for key := range table {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if key != "zone" && key != "extra_domains" && key != "alb_default" {
+				return nil, fmt.Errorf("%s [site.certificates.%s] 包含未知字段 %q", tomlPath, name, key)
+			}
+		}
+		zoneRaw, err := rawString(table, "zone", true)
+		if err != nil {
+			return nil, fmt.Errorf("%s [site.certificates.%s].%v", tomlPath, name, err)
+		}
+		zone, err := normalizeZone(zoneRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%s [site.certificates.%s].zone %q 无效: %w", tomlPath, name, zoneRaw, err)
+		}
+		var extras []string
+		if _, hasExtras := table["extra_domains"]; hasExtras {
+			rawExtras, err := rawStrings(table, "extra_domains")
+			if err != nil {
+				return nil, fmt.Errorf("%s [site.certificates.%s].%v", tomlPath, name, err)
+			}
+			if len(rawExtras) == 0 {
+				return nil, fmt.Errorf("%s [site.certificates.%s].extra_domains 不能为空数组", tomlPath, name)
+			}
+			seenExtras := make(map[string]bool, len(rawExtras))
+			extras = make([]string, 0, len(rawExtras))
+			for _, rawExtra := range rawExtras {
+				extra, err := normalizeCertDomain(rawExtra)
+				if err != nil {
+					return nil, fmt.Errorf("%s [site.certificates.%s].extra_domains 中的 %q 无效: %w", tomlPath, name, rawExtra, err)
+				}
+				if seenExtras[extra] {
+					return nil, fmt.Errorf("%s [site.certificates.%s].extra_domains 中域名 %q 重复", tomlPath, name, extra)
+				}
+				seenExtras[extra] = true
+				if !certDomainInZone(extra, zone) {
+					return nil, fmt.Errorf("%s [site.certificates.%s] 的域名 %q 不在 zone %q 内", tomlPath, name, extra, zone)
+				}
+				extras = append(extras, extra)
+			}
+		}
+		albDefault, err := rawBool(table, "alb_default")
+		if err != nil {
+			return nil, fmt.Errorf("%s [site.certificates.%s].%v", tomlPath, name, err)
+		}
+		out[name] = &siteCertSource{Name: name, Zone: zone, ExtraDomains: extras, ALBDefault: albDefault}
+	}
+	return out, nil
+}
+
+func certDomainInZone(domain, zone string) bool {
+	base := strings.TrimPrefix(domain, "*.")
+	return base == zone || strings.HasSuffix(base, "."+zone)
+}
+
+func buildSiteCertificates(tomlPath string, domains []siteDomainSource, certSources map[string]*siteCertSource) ([]SiteCertificateMeta, error) {
+	bound := make(map[string][]string, len(certSources))
+	for _, domain := range domains {
+		if domain.Certificate == "" {
+			continue
+		}
+		if _, ok := certSources[domain.Certificate]; !ok {
+			return nil, fmt.Errorf("%s [site].domains 引用了未定义的证书分组 %q", tomlPath, domain.Certificate)
+		}
+		bound[domain.Certificate] = append(bound[domain.Certificate], domain.Host)
+	}
+	names := make([]string, 0, len(certSources))
+	for name := range certSources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	seenCertDomains := map[string]string{}
+	defaults := 0
+	out := make([]SiteCertificateMeta, 0, len(names))
+	for _, name := range names {
+		src := certSources[name]
+		hosts := bound[name]
+		if len(hosts) == 0 {
+			return nil, fmt.Errorf("%s [site.certificates.%s] 未关联任何 [[site.domains]]", tomlPath, name)
+		}
+		total := len(hosts) + len(src.ExtraDomains)
+		if total > maxCertDomains {
+			return nil, fmt.Errorf("%s [site.certificates.%s] 的域名数 %d 超过上限 %d", tomlPath, name, total, maxCertDomains)
+		}
+		sans := make([]string, 0, total)
+		for _, host := range hosts {
+			if !certDomainInZone(host, src.Zone) {
+				return nil, fmt.Errorf("%s [site.certificates.%s] 的域名 %q 不在 zone %q 内", tomlPath, name, host, src.Zone)
+			}
+			if prev, exists := seenCertDomains[host]; exists {
+				return nil, fmt.Errorf("%s 域名 %q 同时在证书分组 %q 与 %q 中配置", tomlPath, host, prev, name)
+			}
+			seenCertDomains[host] = name
+			sans = append(sans, host)
+		}
+		for _, extra := range src.ExtraDomains {
+			if prev, exists := seenCertDomains[extra]; exists {
+				return nil, fmt.Errorf("%s 域名 %q 同时在证书分组 %q 与 %q 中配置", tomlPath, extra, prev, name)
+			}
+			seenCertDomains[extra] = name
+			sans = append(sans, extra)
+		}
+		if src.ALBDefault {
+			defaults++
+			if defaults > 1 {
+				return nil, fmt.Errorf("%s 每个站点最多只能有一个证书分组设置 alb_default = true", tomlPath)
+			}
+		}
+		out = append(out, SiteCertificateMeta{
+			Name:       src.Name,
+			Zone:       src.Zone,
+			Domains:    sans,
+			ALBDefault: src.ALBDefault,
+		})
+	}
+	return out, nil
+}
 
 func loadSiteSource(siteDir string) (*SiteSource, error) {
 	tomlPath := filepath.Join(siteDir, "site.toml")
@@ -65,9 +307,12 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s 缺少 [site] 配置", tomlPath)
 	}
+	if _, exists := siteRaw["hosts"]; exists {
+		return nil, fmt.Errorf("%s [site].hosts 已移除；请改用 [[site.domains]] 配置路由域名及可选证书", tomlPath)
+	}
 	for key := range siteRaw {
 		switch key {
-		case "id", "hosts", "base_url", "default":
+		case "id", "base_url", "default", "domains", "certificates":
 		default:
 			return nil, fmt.Errorf("%s [site] 包含未知字段 %q", tomlPath, key)
 		}
@@ -76,26 +321,9 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	if err != nil || !siteIDRe.MatchString(id) {
 		return nil, fmt.Errorf("%s [site].id 无效（需匹配 %s）", tomlPath, siteIDRe.String())
 	}
-	hostsRaw, err := rawStrings(siteRaw, "hosts")
-	if err != nil || len(hostsRaw) == 0 {
-		return nil, fmt.Errorf("%s [site].hosts 必须是非空字符串数组", tomlPath)
-	}
-	hosts := make([]string, 0, len(hostsRaw))
-	seenHosts := map[string]bool{}
-	for _, rawHost := range hostsRaw {
-		host := strings.TrimSpace(rawHost)
-		if strings.ContainsAny(host, ":/\\*?[]@") || strings.Contains(host, "://") {
-			return nil, fmt.Errorf("%s [site].hosts 中的 %q 无效", tomlPath, rawHost)
-		}
-		normalized, err := normalizeCertDomain(host)
-		if err != nil {
-			return nil, fmt.Errorf("%s [site].hosts 中的 %q 无效: %w", tomlPath, rawHost, err)
-		}
-		if seenHosts[normalized] {
-			return nil, fmt.Errorf("%s [site].hosts 中 %q 重复", tomlPath, normalized)
-		}
-		seenHosts[normalized] = true
-		hosts = append(hosts, normalized)
+	domains, hosts, seenHosts, err := parseSiteDomains(tomlPath, siteRaw)
+	if err != nil {
+		return nil, err
 	}
 	baseURL, err := rawString(siteRaw, "base_url", true)
 	if err != nil {
@@ -104,9 +332,25 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	if err := validateBaseURL(baseURL); err != nil {
 		return nil, fmt.Errorf("%s [site].base_url %q 无效: %w", tomlPath, baseURL, err)
 	}
+	parsedBase, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("%s [site].base_url %q 无效: %w", tomlPath, baseURL, err)
+	}
+	baseHost := strings.TrimSuffix(strings.ToLower(parsedBase.Hostname()), ".")
+	if !seenHosts[baseHost] {
+		return nil, fmt.Errorf("%s [site].base_url 的主机 %q 不在 [site].domains 中", tomlPath, parsedBase.Hostname())
+	}
 	defaultSite, err := rawBool(siteRaw, "default")
 	if err != nil {
 		return nil, fmt.Errorf("%s [site].default 必须是布尔值", tomlPath)
+	}
+	certSources, err := parseSiteCertificates(tomlPath, siteRaw)
+	if err != nil {
+		return nil, err
+	}
+	certificates, err := buildSiteCertificates(tomlPath, domains, certSources)
+	if err != nil {
+		return nil, err
 	}
 	if _, exists := raw["pages"]; exists {
 		return nil, fmt.Errorf("%s 不再支持 [[pages]]；请在站点 index.js 中注册路由并渲染模板", tomlPath)
@@ -130,10 +374,11 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 
 	return &SiteSource{
 		Site: SiteMeta{
-			ID:      id,
-			Hosts:   hosts,
-			BaseURL: baseURL,
-			Default: defaultSite,
+			ID:           id,
+			Hosts:        hosts,
+			BaseURL:      baseURL,
+			Default:      defaultSite,
+			Certificates: certificates,
 		},
 		Databases: databases,
 	}, nil
@@ -521,6 +766,7 @@ func generateSite(siteDir, outDir string) error {
 		BaseURL:      src.Site.BaseURL,
 		AssetVersion: assetVersion,
 		Databases:    src.Databases,
+		Certificates: src.Site.Certificates,
 	}, "", "  ")
 	if err != nil {
 		return err

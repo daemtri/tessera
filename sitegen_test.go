@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -14,9 +15,14 @@ import (
 const validTestSiteTOML = `
 [site]
 id = "testsite"
-hosts = ["test.example.com", "WWW.Test.Example.com."]
 base_url = "https://test.example.com"
 default = true
+
+[[site.domains]]
+host = "test.example.com"
+
+[[site.domains]]
+host = "WWW.Test.Example.com."
 `
 
 var validTestSiteFiles = map[string]string{
@@ -122,6 +128,122 @@ func TestGenerateSiteOutputs(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "public", "stale.txt")); !os.IsNotExist(err) {
 		t.Fatalf("stale file not removed, err=%v", err)
+	}
+}
+
+func TestGenerateSiteDomainsAndCertificates(t *testing.T) {
+	certTOML := `
+[site]
+id = "testsite"
+base_url = "https://TEST.Example.com.:8443"
+default = true
+
+[[site.domains]]
+host = "test.example.com"
+certificate = "website"
+
+[[site.domains]]
+host = "WWW.Test.Example.com."
+certificate = "website"
+
+[[site.domains]]
+host = "plain.example.com"
+
+[site.certificates.website]
+zone = "test.example.com"
+extra_domains = ["*.test.example.com"]
+alb_default = true
+`
+	dir := t.TempDir()
+	files := map[string]string{"site.toml": certTOML}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, dir, files)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(dir, outDir); err != nil {
+		t.Fatalf("generateSite with certificates: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
+		t.Fatalf("parse site.json: %v", err)
+	}
+	wantHosts := []string{"test.example.com", "www.test.example.com", "plain.example.com"}
+	if !reflect.DeepEqual(meta.Hosts, wantHosts) {
+		t.Fatalf("hosts = %#v, want %#v", meta.Hosts, wantHosts)
+	}
+	wantCerts := []SiteCertificateMeta{{
+		Name:       "website",
+		Zone:       "test.example.com",
+		Domains:    []string{"test.example.com", "www.test.example.com", "*.test.example.com"},
+		ALBDefault: true,
+	}}
+	if !reflect.DeepEqual(meta.Certificates, wantCerts) {
+		t.Fatalf("certificates = %#v, want %#v", meta.Certificates, wantCerts)
+	}
+
+	plainDir := makeValidTestSite(t)
+	plainOut := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(plainDir, plainOut); err != nil {
+		t.Fatalf("generateSite without certificates: %v", err)
+	}
+	if raw := readFile(t, filepath.Join(plainOut, "site.json")); strings.Contains(raw, `"certificates"`) {
+		t.Fatalf("site without certificates should omit certificates: %s", raw)
+	}
+}
+
+func TestGenerateSiteDomainAndCertificateInvalid(t *testing.T) {
+	baseSite := func(domains, certs string) string {
+		return "[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n" + domains + "\n" + certs
+	}
+	manyExtras := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		manyExtras = append(manyExtras, `"d`+strconv.Itoa(i)+`.test.example.com"`)
+	}
+	cases := []struct {
+		name string
+		toml string
+	}{
+		{"legacy-hosts", "[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
+		{"empty-domains", baseSite("domains = []\n", "")},
+		{"non-array-domains", baseSite("domains = \"test.example.com\"\n", "")},
+		{"missing-host", baseSite("[[site.domains]]\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\n")},
+		{"empty-host", baseSite("[[site.domains]]\nhost = \"\"\n", "")},
+		{"non-string-host", baseSite("[[site.domains]]\nhost = 123\n", "")},
+		{"wildcard-host", baseSite("[[site.domains]]\nhost = \"*.test.example.com\"\n", "")},
+		{"scheme-host", baseSite("[[site.domains]]\nhost = \"https://test.example.com\"\n", "")},
+		{"port-host", baseSite("[[site.domains]]\nhost = \"test.example.com:8443\"\n", "")},
+		{"ip-host", baseSite("[[site.domains]]\nhost = \"1.2.3.4\"\n", "")},
+		{"duplicate-host", baseSite("[[site.domains]]\nhost = \"test.example.com\"\n[[site.domains]]\nhost = \"TEST.example.com.\"\n", "")},
+		{"base-url-host-mismatch", "[site]\nid = \"testsite\"\nbase_url = \"https://other.example.com\"\n[[site.domains]]\nhost = \"test.example.com\"\n"},
+		{"unknown-domain-key", baseSite("[[site.domains]]\nhost = \"test.example.com\"\nfoo = 1\n", "")},
+		{"unknown-cert-ref", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"missing\"\n", "")},
+		{"unused-certificate", baseSite("[[site.domains]]\nhost = \"test.example.com\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\n")},
+		{"invalid-cert-name", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"Bad\"\n", "[site.certificates.Bad]\nzone = \"test.example.com\"\n")},
+		{"missing-zone", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nextra_domains = [\"*.test.example.com\"]\n")},
+		{"wildcard-zone", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"*.test.example.com\"\n")},
+		{"extra-non-array", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = \"*.test.example.com\"\n")},
+		{"extra-empty", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = []\n")},
+		{"extra-duplicates-bound", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = [\"test.example.com\"]\n")},
+		{"extra-outside-zone", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = [\"*.other.example.com\"]\n")},
+		{"extra-duplicate", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = [\"*.test.example.com\", \"*.test.example.com\"]\n")},
+		{"too-many-sans", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nextra_domains = ["+strings.Join(manyExtras, ", ")+"]\n")},
+		{"duplicate-domain-across-certs", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\nextra_domains = [\"b.test.example.com\"]\n[site.certificates.b]\nzone = \"test.example.com\"\n")},
+		{"non-bool-alb-default", baseSite("[[site.domains]]\nhost = \"test.example.com\"\ncertificate = \"website\"\n", "[site.certificates.website]\nzone = \"test.example.com\"\nalb_default = \"yes\"\n")},
+		{"two-alb-defaults", baseSite("[[site.domains]]\nhost = \"a.test.example.com\"\ncertificate = \"a\"\n[[site.domains]]\nhost = \"b.test.example.com\"\ncertificate = \"b\"\n", "[site.certificates.a]\nzone = \"test.example.com\"\nalb_default = true\n[site.certificates.b]\nzone = \"test.example.com\"\nalb_default = true\n")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := map[string]string{"site.toml": tc.toml}
+			for k, v := range validTestSiteFiles {
+				files[k] = v
+			}
+			writeFiles(t, dir, files)
+			if err := generateSite(dir, filepath.Join(t.TempDir(), "out")); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
 	}
 }
 
@@ -248,11 +370,20 @@ func TestGenerateXinfuSite(t *testing.T) {
 	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
 		t.Fatalf("parse xinfu site.json: %v", err)
 	}
-	if meta.ID != "guizhouxinfu" || !meta.Default || len(meta.Hosts) != 2 {
+	if meta.ID != "guizhouxinfu" || !meta.Default || !reflect.DeepEqual(meta.Hosts, []string{"guizhouxinfu.com", "www.guizhouxinfu.com"}) {
 		t.Fatalf("xinfu site.json meta = %#v", meta)
 	}
 	if meta.BaseURL != "https://guizhouxinfu.com" || meta.AssetVersion == "" {
 		t.Fatalf("xinfu site.json base/asset = %#v", meta)
+	}
+	wantCert := SiteCertificateMeta{
+		Name:       "website",
+		Zone:       "guizhouxinfu.com",
+		Domains:    []string{"guizhouxinfu.com", "www.guizhouxinfu.com", "*.guizhouxinfu.com"},
+		ALBDefault: true,
+	}
+	if !reflect.DeepEqual(meta.Certificates, []SiteCertificateMeta{wantCert}) {
+		t.Fatalf("xinfu certificates = %#v, want %#v", meta.Certificates, []SiteCertificateMeta{wantCert})
 	}
 	mainDB := meta.Databases["main"]
 	if mainDB == nil || !mainDB.Default || mainDB.Driver != "sqlite" || mainDB.DSNEnv != "XINFU_DB_DSN" {
@@ -528,11 +659,11 @@ func TestGenerateSiteDatabaseInvalid(t *testing.T) {
 		{"bad-duration", base + "\n[database]\ndriver = \"sqlite\"\nconn_max_lifetime = \"30\"\n"},
 		{"negative-duration", base + "\n[database]\ndriver = \"sqlite\"\nconn_max_idle_time = \"-1m\"\n"},
 		{"unknown-key", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"file:test.db\"\n"},
-		{"non-table", "database = \"x\"\n\n[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
+		{"non-table", "database = \"x\"\n\n[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n[[site.domains]]\nhost = \"test.example.com\"\n"},
 		{"wrong-type-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = \"10\"\n"},
 		{"legacy-default-field", base + "\n[database]\ndriver = \"sqlite\"\ndefault = true\n"},
 		{"both-formats", base + "\n[database]\ndriver = \"sqlite\"\n[databases.main]\ndriver = \"sqlite\"\n"},
-		{"databases-non-table", "databases = \"x\"\n\n[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
+		{"databases-non-table", "databases = \"x\"\n\n[site]\nid = \"testsite\"\nbase_url = \"https://test.example.com\"\n[[site.domains]]\nhost = \"test.example.com\"\n"},
 		{"databases-empty", base + "\n[databases]\n"},
 		{"bad-name", base + "\n[databases.bad-name]\ndriver = \"sqlite\"\n"},
 		{"reserved-name", base + "\n[databases.table]\ndriver = \"sqlite\"\n"},
@@ -575,11 +706,6 @@ func TestGenerateSiteInvalid(t *testing.T) {
 		toml string
 	}{
 		{"invalid-id", strings.Replace(base, `id = "testsite"`, `id = "Bad ID"`, 1)},
-		{"empty-hosts", strings.Replace(base, `hosts = ["test.example.com", "WWW.Test.Example.com."]`, `hosts = []`, 1)},
-		{"host-scheme", strings.Replace(base, `hosts = ["test.example.com", "WWW.Test.Example.com."]`, `hosts = ["https://test.example.com"]`, 1)},
-		{"host-port", strings.Replace(base, `hosts = ["test.example.com", "WWW.Test.Example.com."]`, `hosts = ["test.example.com:8080"]`, 1)},
-		{"host-wildcard", strings.Replace(base, `hosts = ["test.example.com", "WWW.Test.Example.com."]`, `hosts = ["*.example.com"]`, 1)},
-		{"host-duplicate", strings.Replace(base, `hosts = ["test.example.com", "WWW.Test.Example.com."]`, `hosts = ["test.example.com", "TEST.example.com"]`, 1)},
 		{"base-url-scheme", strings.Replace(base, `base_url = "https://test.example.com"`, `base_url = "ftp://test.example.com"`, 1)},
 		{"base-url-trailing-slash", strings.Replace(base, `base_url = "https://test.example.com"`, `base_url = "https://test.example.com/"`, 1)},
 		{"reserved-data-key", base + "\nTitle = \"conflict\"\n"},
