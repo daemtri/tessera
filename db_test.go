@@ -652,11 +652,13 @@ app.get("/api/count", async function () { return { n: await app.db.table("items"
 	if inst.db == nil {
 		t.Fatal("missing runtime db")
 	}
-	inst.db.mu.Lock()
-	closed := inst.db.closed
-	inst.db.mu.Unlock()
-	if !closed {
+	if !inst.db.closed.Load() {
 		t.Fatal("runtime db was not closed on Stop")
+	}
+	for name, conn := range inst.db.conns {
+		if !conn.closed.Load() {
+			t.Fatalf("connection %s was not closed on Stop", name)
+		}
 	}
 }
 
@@ -787,11 +789,8 @@ app.get("/api/v", async function () {
 	if newInst.db == oldDB {
 		t.Fatal("reload should create a new runtime database handle")
 	}
-	oldDB.mu.Lock()
-	closed := oldDB.closed
-	oldDB.mu.Unlock()
-	if !closed {
-		t.Fatal("old runtime database pool was not closed after reload")
+	if !oldDB.closed.Load() {
+		t.Fatal("old runtime database manager was not closed after reload")
 	}
 }
 
@@ -814,15 +813,22 @@ func TestDBDriversSelection(t *testing.T) {
 				t.Fatalf("dialector name = %q, want %q", dial.Name(), tc.name)
 			}
 			t.Setenv("TEST_DB_DSN_"+strings.ToUpper(tc.driver), tc.dsn)
-			rd := newRuntimeDB(&SiteDatabaseConfig{
-				Driver:          tc.driver,
-				DSNEnv:          "TEST_DB_DSN_" + strings.ToUpper(tc.driver),
-				MaxOpenConns:    2,
-				MaxIdleConns:    1,
-				ConnMaxLifetime: "1m",
-				ConnMaxIdleTime: "30s",
+			rd := newRuntimeDatabases(map[string]*SiteDatabaseConfig{
+				"default": {
+					Driver:          tc.driver,
+					DSNEnv:          "TEST_DB_DSN_" + strings.ToUpper(tc.driver),
+					Default:         true,
+					MaxOpenConns:    2,
+					MaxIdleConns:    1,
+					ConnMaxLifetime: "1m",
+					ConnMaxIdleTime: "30s",
+				},
 			}, "testsite", slog.Default())
-			db, err := rd.open()
+			conn, ok := rd.connection("default")
+			if !ok {
+				t.Fatal("missing default connection")
+			}
+			db, err := conn.openPool(conn.writePool)
 			if err != nil {
 				t.Fatalf("open(%s) should not require a live server: %v", tc.driver, err)
 			}

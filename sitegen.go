@@ -206,7 +206,11 @@ func parseSiteDatabases(tomlPath string, raw map[string]any) (map[string]*SiteDa
 		return nil, fmt.Errorf("%s [databases] 最多只能有一个 default = true", tomlPath)
 	}
 	if len(out) == 1 && defaultCount == 0 {
-		out[names[0]].Default = true
+		if rawCfg, ok := dbMap[names[0]].(map[string]any); ok {
+			if _, hasDefault := rawCfg["default"]; !hasDefault {
+				out[names[0]].Default = true
+			}
+		}
 	}
 	return out, nil
 }

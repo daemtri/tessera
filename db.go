@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/glebarez/sqlite"
@@ -18,26 +20,48 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-type runtimeDB struct {
-	cfg    SiteDatabaseConfig
-	siteID string
-	log    *slog.Logger
-	mu     sync.Mutex
-	db     *gorm.DB
-	closed bool
+type runtimeDatabases struct {
+	siteID      string
+	log         *slog.Logger
+	conns       map[string]*dbConnection
+	defaultName string
+	namesList   []string
+	closed      atomic.Bool
 }
 
-func newRuntimeDB(cfg *SiteDatabaseConfig, siteID string, log *slog.Logger) *runtimeDB {
-	if cfg == nil {
-		return nil
-	}
-	if log == nil {
-		log = slog.Default()
-	}
+type dbPool struct {
+	envName string
+	mu      sync.Mutex
+	db      *gorm.DB
+}
+
+type dbConnection struct {
+	name      string
+	cfg       SiteDatabaseConfig
+	siteID    string
+	log       *slog.Logger
+	closed    atomic.Bool
+	writePool *dbPool
+	readPools []*dbPool
+	nextRead  atomic.Uint64
+}
+
+func normalizeSiteDatabaseConfig(cfg *SiteDatabaseConfig) SiteDatabaseConfig {
 	c := *cfg
 	c.Driver = strings.ToLower(strings.TrimSpace(c.Driver))
 	if strings.TrimSpace(c.DSNEnv) == "" {
 		c.DSNEnv = "XINFU_DB_DSN"
+	}
+	c.DSNEnv = strings.TrimSpace(c.DSNEnv)
+	if len(c.ReadDSNEnvs) > 0 {
+		envs := make([]string, 0, len(c.ReadDSNEnvs))
+		for _, env := range c.ReadDSNEnvs {
+			env = strings.TrimSpace(env)
+			if env != "" {
+				envs = append(envs, env)
+			}
+		}
+		c.ReadDSNEnvs = envs
 	}
 	if c.MaxOpenConns <= 0 {
 		c.MaxOpenConns = 10
@@ -45,13 +69,95 @@ func newRuntimeDB(cfg *SiteDatabaseConfig, siteID string, log *slog.Logger) *run
 	if c.MaxIdleConns < 0 {
 		c.MaxIdleConns = 0
 	}
+	if c.MaxIdleConns > c.MaxOpenConns {
+		c.MaxIdleConns = c.MaxOpenConns
+	}
 	if strings.TrimSpace(c.ConnMaxLifetime) == "" {
 		c.ConnMaxLifetime = "30m"
 	}
 	if strings.TrimSpace(c.ConnMaxIdleTime) == "" {
 		c.ConnMaxIdleTime = "5m"
 	}
-	return &runtimeDB{cfg: c, siteID: siteID, log: log}
+	return c
+}
+
+func newRuntimeDatabases(cfgs map[string]*SiteDatabaseConfig, siteID string, log *slog.Logger) *runtimeDatabases {
+	if len(cfgs) == 0 {
+		return nil
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	names := make([]string, 0, len(cfgs))
+	for name := range cfgs {
+		if cfgs[name] != nil {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	m := &runtimeDatabases{
+		siteID:    siteID,
+		log:       log,
+		conns:     make(map[string]*dbConnection, len(names)),
+		namesList: names,
+	}
+	for _, name := range names {
+		cfg := normalizeSiteDatabaseConfig(cfgs[name])
+		conn := &dbConnection{
+			name:      name,
+			cfg:       cfg,
+			siteID:    siteID,
+			log:       log,
+			writePool: &dbPool{envName: cfg.DSNEnv},
+		}
+		for _, env := range cfg.ReadDSNEnvs {
+			conn.readPools = append(conn.readPools, &dbPool{envName: env})
+		}
+		m.conns[name] = conn
+		if cfg.Default && m.defaultName == "" {
+			m.defaultName = name
+		}
+	}
+	if m.defaultName == "" && len(names) == 1 {
+		m.defaultName = names[0]
+	}
+	return m
+}
+
+func (m *runtimeDatabases) names() []string {
+	if m == nil {
+		return nil
+	}
+	out := make([]string, len(m.namesList))
+	copy(out, m.namesList)
+	return out
+}
+
+func (m *runtimeDatabases) connection(name string) (*dbConnection, bool) {
+	if m == nil {
+		return nil, false
+	}
+	c, ok := m.conns[name]
+	return c, ok
+}
+
+func (m *runtimeDatabases) defaultConnection() (*dbConnection, bool) {
+	if m == nil || m.defaultName == "" {
+		return nil, false
+	}
+	return m.connection(m.defaultName)
+}
+
+func (m *runtimeDatabases) close() {
+	if m == nil || m.closed.Swap(true) {
+		return
+	}
+	for _, c := range m.conns {
+		c.close()
+	}
 }
 
 func newDBDialector(driver, dsn string) (gorm.Dialector, error) {
@@ -67,20 +173,23 @@ func newDBDialector(driver, dsn string) (gorm.Dialector, error) {
 	}
 }
 
-func (d *runtimeDB) open() (*gorm.DB, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
+func (c *dbConnection) openPool(p *dbPool) (*gorm.DB, error) {
+	if c.closed.Load() {
 		return nil, errors.New("数据库已关闭")
 	}
-	if d.db != nil {
-		return d.db, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c.closed.Load() {
+		return nil, errors.New("数据库已关闭")
 	}
-	dsn := strings.TrimSpace(os.Getenv(d.cfg.DSNEnv))
+	if p.db != nil {
+		return p.db, nil
+	}
+	dsn := strings.TrimSpace(os.Getenv(p.envName))
 	if dsn == "" {
-		return nil, fmt.Errorf("数据库 DSN 环境变量 %s 未设置", d.cfg.DSNEnv)
+		return nil, fmt.Errorf("数据库 DSN 环境变量 %s 未设置", p.envName)
 	}
-	dialector, err := newDBDialector(d.cfg.Driver, dsn)
+	dialector, err := newDBDialector(c.cfg.Driver, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -95,11 +204,11 @@ func (d *runtimeDB) open() (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("获取数据库连接池失败: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(d.cfg.MaxOpenConns)
-	sqlDB.SetMaxIdleConns(d.cfg.MaxIdleConns)
-	sqlDB.SetConnMaxLifetime(parseDBDuration(d.cfg.ConnMaxLifetime, 30*time.Minute))
-	sqlDB.SetConnMaxIdleTime(parseDBDuration(d.cfg.ConnMaxIdleTime, 5*time.Minute))
-	d.db = gdb
+	sqlDB.SetMaxOpenConns(c.cfg.MaxOpenConns)
+	sqlDB.SetMaxIdleConns(c.cfg.MaxIdleConns)
+	sqlDB.SetConnMaxLifetime(parseDBDuration(c.cfg.ConnMaxLifetime, 30*time.Minute))
+	sqlDB.SetConnMaxIdleTime(parseDBDuration(c.cfg.ConnMaxIdleTime, 5*time.Minute))
+	p.db = gdb
 	return gdb, nil
 }
 
@@ -111,27 +220,90 @@ func parseDBDuration(raw string, def time.Duration) time.Duration {
 	return d
 }
 
-func (d *runtimeDB) close() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return
-	}
-	d.closed = true
-	if d.db != nil {
-		if sqlDB, err := d.db.DB(); err == nil && sqlDB != nil {
+func (c *dbConnection) closePool(p *dbPool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.db != nil {
+		if sqlDB, err := p.db.DB(); err == nil && sqlDB != nil {
 			_ = sqlDB.Close()
 		}
-		d.db = nil
+		p.db = nil
 	}
 }
 
-func (d *runtimeDB) withContext(ctx context.Context) (*gorm.DB, error) {
-	gdb, err := d.open()
+func (c *dbConnection) close() {
+	if c.closed.Swap(true) {
+		return
+	}
+	c.closePool(c.writePool)
+	for _, p := range c.readPools {
+		c.closePool(p)
+	}
+}
+
+func (c *dbConnection) writeContext(ctx context.Context) (*gorm.DB, error) {
+	gdb, err := c.openPool(c.writePool)
 	if err != nil {
 		return nil, err
 	}
 	return gdb.WithContext(ctx), nil
+}
+
+func (c *dbConnection) readContext(ctx context.Context, p *dbPool) (*gorm.DB, error) {
+	gdb, err := c.openPool(p)
+	if err != nil {
+		return nil, err
+	}
+	return gdb.WithContext(ctx), nil
+}
+
+func (c *dbConnection) runWrite(ctx context.Context, fn func(*gorm.DB) (any, error)) (any, error) {
+	base, err := c.writeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return fn(base)
+}
+
+func (c *dbConnection) runRead(ctx context.Context, fn func(*gorm.DB) (any, error)) (any, error) {
+	if len(c.readPools) == 0 {
+		return c.runWrite(ctx, fn)
+	}
+	n := len(c.readPools)
+	start := int((c.nextRead.Add(1) - 1) % uint64(n))
+	var lastErr error
+	for i := 0; i < n; i++ {
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		p := c.readPools[(start+i)%n]
+		base, err := c.readContext(ctx, p)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		res, err := fn(base)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+	}
+	if err := ctx.Err(); err != nil {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("只读连接均不可用")
+	}
+	if c.log != nil {
+		c.log.Warn("只读数据库连接失败，回退主库", "site", c.siteID, "connection", c.name, "err", lastErr)
+	}
+	return c.runWrite(ctx, fn)
 }
 
 type dbWhere struct {

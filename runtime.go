@@ -444,27 +444,19 @@ type runtimeInstance struct {
 	opsMu        sync.Mutex
 	ops          map[*runtimeOperation]struct{}
 	awaitPromise goja.Callable
-	db           *runtimeDB
+	db           *runtimeDatabases
 }
 
-func defaultRuntimeDatabaseConfig(cfg runtimeConfig) *SiteDatabaseConfig {
+func normalizeRuntimeDatabases(cfg runtimeConfig) map[string]*SiteDatabaseConfig {
 	if len(cfg.Databases) > 0 {
-		names := make([]string, 0, len(cfg.Databases))
-		for name := range cfg.Databases {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			if cfg.Databases[name] != nil && cfg.Databases[name].Default {
-				return cfg.Databases[name]
-			}
-		}
-		if len(names) == 1 {
-			return cfg.Databases[names[0]]
-		}
-		return nil
+		return cfg.Databases
 	}
-	return cfg.Database
+	if cfg.Database != nil {
+		cp := *cfg.Database
+		cp.Default = true
+		return map[string]*SiteDatabaseConfig{"default": &cp}
+	}
+	return nil
 }
 
 func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtimeInstance, error) {
@@ -493,7 +485,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		doneCh:       make(chan struct{}),
 		timerCancels: make(map[uint64]*time.Timer),
 		ops:          make(map[*runtimeOperation]struct{}),
-		db:           newRuntimeDB(defaultRuntimeDatabaseConfig(cfg), cfg.SiteID, cfg.Logger),
+		db:           newRuntimeDatabases(normalizeRuntimeDatabases(cfg), cfg.SiteID, cfg.Logger),
 	}
 	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.vm.SetAsyncContextTracker(&runtimeAsyncContextTracker{inst: inst})

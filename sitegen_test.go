@@ -482,6 +482,26 @@ dsn_env = "ANALYTICS_DSN"
 		t.Fatalf("single named database should auto default: %#v", smeta.Databases)
 	}
 
+	// Explicit default=false on a single connection is respected (no default shorthand).
+	falseTOML := validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndefault = false\n"
+	falseDir := t.TempDir()
+	ffiles := map[string]string{"site.toml": falseTOML}
+	for k, v := range validTestSiteFiles {
+		ffiles[k] = v
+	}
+	writeFiles(t, falseDir, ffiles)
+	falseOut := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(falseDir, falseOut); err != nil {
+		t.Fatalf("generateSite explicit false: %v", err)
+	}
+	var fmeta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(falseOut, "site.json"))), &fmeta); err != nil {
+		t.Fatal(err)
+	}
+	if fmeta.Databases["only"] == nil || fmeta.Databases["only"].Default {
+		t.Fatalf("explicit default=false should be respected: %#v", fmeta.Databases)
+	}
+
 	// Multiple named connections without default are allowed (no shorthand default).
 	noDefaultTOML := validTestSiteTOML + "\n[databases.a]\ndriver = \"sqlite\"\ndsn_env = \"A_DSN\"\n[databases.b]\ndriver = \"sqlite\"\ndsn_env = \"B_DSN\"\n"
 	ndDir := t.TempDir()

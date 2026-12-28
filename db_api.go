@@ -18,6 +18,14 @@ var (
 	dbColumnRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
+type dbRoute int
+
+const (
+	dbRouteAuto dbRoute = iota
+	dbRouteRead
+	dbRouteWrite
+)
+
 func (inst *runtimeInstance) installRuntimeDB() error {
 	if inst.db == nil {
 		return nil
@@ -27,7 +35,82 @@ func (inst *runtimeInstance) installRuntimeDB() error {
 	if !ok || appObj == nil {
 		return errors.New("app 对象未初始化")
 	}
-	return appObj.Set("db", inst.newDBRootObject())
+	connsObj := inst.vm.NewObject()
+	connObjs := make(map[string]*goja.Object)
+	for _, name := range inst.db.names() {
+		conn, ok := inst.db.connection(name)
+		if !ok {
+			continue
+		}
+		obj := inst.newDBConnectionObject(name, conn)
+		connObjs[name] = obj
+		if err := connsObj.Set(name, obj); err != nil {
+			return err
+		}
+	}
+	var defaultObj *goja.Object
+	if def, ok := inst.db.defaultConnection(); ok {
+		defaultObj = connObjs[def.name]
+	}
+	dbVal, err := inst.newCallableDBApp(defaultObj, connsObj)
+	if err != nil {
+		return err
+	}
+	return appObj.Set("db", dbVal)
+}
+
+func (inst *runtimeInstance) newCallableDBApp(defaultConn *goja.Object, connsObj *goja.Object) (goja.Value, error) {
+	factoryVal, err := inst.vm.RunString(`(function (defaultConn, conns) {
+  function requireDefault() {
+    if (!defaultConn) {
+      throw new Error("未配置默认数据库连接，请使用 app.db(\"名称\") 或 app.db.<名称> 访问");
+    }
+    return defaultConn;
+  }
+  function db(name) {
+    if (arguments.length === 0 || name === undefined || name === null) {
+      return requireDefault();
+    }
+    var key = String(name);
+    if (!Object.prototype.hasOwnProperty.call(conns, key)) {
+      throw new Error("数据库连接不存在: " + key);
+    }
+    return conns[key];
+  }
+  ["table", "raw", "exec", "transaction"].forEach(function (method) {
+    db[method] = function () {
+      var target = requireDefault();
+      return target[method].apply(target, arguments);
+    };
+  });
+  Object.defineProperty(db, "read", {
+    enumerable: true,
+    get: function () { return requireDefault().read; }
+  });
+  Object.defineProperty(db, "write", {
+    enumerable: true,
+    get: function () { return requireDefault().write; }
+  });
+  Object.keys(conns).forEach(function (name) {
+    Object.defineProperty(db, name, {
+      enumerable: true,
+      get: function () { return conns[name]; }
+    });
+  });
+  return db;
+})`)
+	if err != nil {
+		return nil, err
+	}
+	factory, ok := goja.AssertFunction(factoryVal)
+	if !ok {
+		return nil, errors.New("初始化 app.db 失败")
+	}
+	var defaultVal goja.Value = goja.Null()
+	if defaultConn != nil {
+		defaultVal = defaultConn
+	}
+	return factory(goja.Undefined(), defaultVal, connsObj)
 }
 
 func (inst *runtimeInstance) requireCurrentOperation() *runtimeOperation {
@@ -151,11 +234,16 @@ func dbNonNegativeInt(call goja.FunctionCall, idx int, name string) (int, error)
 	return int(n), nil
 }
 
-func (inst *runtimeInstance) newDBRootObject() *goja.Object {
-	return inst.newDBRootWithBase(nil, true)
+func (inst *runtimeInstance) newDBConnectionObject(name string, conn *dbConnection) *goja.Object {
+	obj := inst.newDBEndpointObject(name, dbRouteAuto, nil, true)
+	readObj := inst.newDBEndpointObject(name, dbRouteRead, nil, false)
+	writeObj := inst.newDBEndpointObject(name, dbRouteWrite, nil, true)
+	_ = obj.Set("read", readObj)
+	_ = obj.Set("write", writeObj)
+	return obj
 }
 
-func (inst *runtimeInstance) newDBRootWithBase(tx *gorm.DB, allowTransaction bool) *goja.Object {
+func (inst *runtimeInstance) newDBEndpointObject(connName string, route dbRoute, tx *gorm.DB, allowTransaction bool) *goja.Object {
 	obj := inst.vm.NewObject()
 	_ = obj.Set("table", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 1 {
@@ -169,7 +257,7 @@ func (inst *runtimeInstance) newDBRootWithBase(tx *gorm.DB, allowTransaction boo
 		if !dbIdentifierRe.MatchString(name) {
 			panic(inst.vm.NewGoError(fmt.Errorf("表名 %q 无效", name)))
 		}
-		return inst.newDBQueryBuilder(dbChain{table: name}, tx)
+		return inst.newDBQueryBuilder(dbChain{table: name}, tx, connName, route)
 	})
 	_ = obj.Set("raw", func(call goja.FunctionCall) goja.Value {
 		op := inst.requireCurrentOperation()
@@ -188,38 +276,36 @@ func (inst *runtimeInstance) newDBRootWithBase(tx *gorm.DB, allowTransaction boo
 			return inst.rejectedDBPromise(err)
 		}
 		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbRaw(base, sqlText, args)
+			return inst.dbRunEndpoint(ctx, tx, connName, route, true, func(base *gorm.DB) (any, error) {
+				return dbRaw(base, sqlText, args)
+			})
 		})
 	})
-	_ = obj.Set("exec", func(call goja.FunctionCall) goja.Value {
-		op := inst.requireCurrentOperation()
-		if len(call.Arguments) < 1 {
-			return inst.rejectedDBPromise(errors.New("exec 需要 SQL 字符串"))
-		}
-		sqlText, err := dbExportString(call.Argument(0), "sql")
-		if err != nil || strings.TrimSpace(sqlText) == "" {
-			if err == nil {
-				err = errors.New("exec 需要非空 SQL 字符串")
+	if route != dbRouteRead {
+		_ = obj.Set("exec", func(call goja.FunctionCall) goja.Value {
+			op := inst.requireCurrentOperation()
+			if len(call.Arguments) < 1 {
+				return inst.rejectedDBPromise(errors.New("exec 需要 SQL 字符串"))
 			}
-			return inst.rejectedDBPromise(err)
-		}
-		args, err := dbExportArgs(call, 1)
-		if err != nil {
-			return inst.rejectedDBPromise(err)
-		}
-		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
+			sqlText, err := dbExportString(call.Argument(0), "sql")
+			if err != nil || strings.TrimSpace(sqlText) == "" {
+				if err == nil {
+					err = errors.New("exec 需要非空 SQL 字符串")
+				}
+				return inst.rejectedDBPromise(err)
+			}
+			args, err := dbExportArgs(call, 1)
 			if err != nil {
-				return nil, err
+				return inst.rejectedDBPromise(err)
 			}
-			return dbExec(base, sqlText, args)
+			return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
+				return inst.dbRunEndpoint(ctx, tx, connName, route, false, func(base *gorm.DB) (any, error) {
+					return dbExec(base, sqlText, args)
+				})
+			})
 		})
-	})
-	if allowTransaction {
+	}
+	if allowTransaction && route != dbRouteRead {
 		_ = obj.Set("transaction", func(call goja.FunctionCall) goja.Value {
 			op := inst.requireCurrentOperation()
 			if len(call.Arguments) < 1 {
@@ -232,16 +318,16 @@ func (inst *runtimeInstance) newDBRootWithBase(tx *gorm.DB, allowTransaction boo
 			if !op.inTx.CompareAndSwap(false, true) {
 				return inst.rejectedDBPromise(errors.New("不支持嵌套事务"))
 			}
-			return inst.startTransactionPromise(op, callback)
+			return inst.startTransactionPromise(op, connName, callback)
 		})
 	}
 	return obj
 }
 
-func (inst *runtimeInstance) startTransactionPromise(op *runtimeOperation, callback goja.Callable) goja.Value {
+func (inst *runtimeInstance) startTransactionPromise(op *runtimeOperation, connName string, callback goja.Callable) goja.Value {
 	promise, resolve, reject := inst.vm.NewPromise()
 	go func() {
-		base, err := inst.dbBase(op.ctx, nil)
+		base, err := inst.dbWriteBase(op.ctx, connName)
 		if err != nil {
 			inst.finishTransactionStartError(op, reject, err)
 			return
@@ -259,7 +345,7 @@ func (inst *runtimeInstance) startTransactionPromise(op *runtimeOperation, callb
 			return
 		}
 		if !inst.postRuntimeJob(op.ctx, func() {
-			inst.runTransactionCallback(op, tx, callback, resolve, reject)
+			inst.runTransactionCallback(op, tx, connName, callback, resolve, reject)
 		}) {
 			go func() {
 				_ = tx.Rollback().Error
@@ -291,7 +377,7 @@ func (inst *runtimeInstance) finishTransactionStartError(op *runtimeOperation, r
 	})
 }
 
-func (inst *runtimeInstance) runTransactionCallback(op *runtimeOperation, tx *gorm.DB, callback goja.Callable, resolve, reject func(interface{}) error) {
+func (inst *runtimeInstance) runTransactionCallback(op *runtimeOperation, tx *gorm.DB, connName string, callback goja.Callable, resolve, reject func(interface{}) error) {
 	if op.isDone() {
 		go func() {
 			_ = tx.Rollback().Error
@@ -299,7 +385,7 @@ func (inst *runtimeInstance) runTransactionCallback(op *runtimeOperation, tx *go
 		}()
 		return
 	}
-	txObj := inst.newDBRootWithBase(tx, false)
+	txObj := inst.newDBEndpointObject(connName, dbRouteWrite, tx, false)
 	_, err := inst.runOperationJS(op, func() (goja.Value, error) {
 		value, err := callback(goja.Undefined(), txObj)
 		if err != nil {
@@ -436,7 +522,7 @@ func (inst *runtimeInstance) rollbackTransaction(op *runtimeOperation, tx *gorm.
 	}()
 }
 
-func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja.Object {
+func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB, connName string, route dbRoute) *goja.Object {
 	obj := inst.vm.NewObject()
 	_ = obj.Set("where", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 1 {
@@ -459,7 +545,7 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 			if len(cond) > 0 {
 				nc.wheres = append(nc.wheres, dbWhere{cond: cond})
 			}
-			return inst.newDBQueryBuilder(nc, tx)
+			return inst.newDBQueryBuilder(nc, tx, connName, route)
 		}
 		query, ok := exported.(string)
 		if !ok {
@@ -474,7 +560,7 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 			panic(inst.vm.NewGoError(err))
 		}
 		nc.wheres = append(nc.wheres, dbWhere{clause: query, args: args})
-		return inst.newDBQueryBuilder(nc, tx)
+		return inst.newDBQueryBuilder(nc, tx, connName, route)
 	})
 	_ = obj.Set("select", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 1 {
@@ -494,7 +580,7 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 		}
 		nc := chain.clone()
 		nc.selects = append(nc.selects, cols...)
-		return inst.newDBQueryBuilder(nc, tx)
+		return inst.newDBQueryBuilder(nc, tx, connName, route)
 	})
 	_ = obj.Set("order", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 1 {
@@ -510,7 +596,7 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 		}
 		nc := chain.clone()
 		nc.orders = append(nc.orders, expr)
-		return inst.newDBQueryBuilder(nc, tx)
+		return inst.newDBQueryBuilder(nc, tx, connName, route)
 	})
 	_ = obj.Set("limit", func(call goja.FunctionCall) goja.Value {
 		n, err := dbNonNegativeInt(call, 0, "limit")
@@ -520,7 +606,7 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 		nc := chain.clone()
 		v := n
 		nc.limit = &v
-		return inst.newDBQueryBuilder(nc, tx)
+		return inst.newDBQueryBuilder(nc, tx, connName, route)
 	})
 	_ = obj.Set("offset", func(call goja.FunctionCall) goja.Value {
 		n, err := dbNonNegativeInt(call, 0, "offset")
@@ -530,38 +616,21 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 		nc := chain.clone()
 		v := n
 		nc.offset = &v
-		return inst.newDBQueryBuilder(nc, tx)
+		return inst.newDBQueryBuilder(nc, tx, connName, route)
 	})
-	_ = obj.Set("find", func(call goja.FunctionCall) goja.Value {
-		op := inst.requireCurrentOperation()
-		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbFind(base, chain)
-		})
-	})
-	_ = obj.Set("first", func(call goja.FunctionCall) goja.Value {
-		op := inst.requireCurrentOperation()
-		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbFirst(base, chain)
-		})
-	})
-	_ = obj.Set("count", func(call goja.FunctionCall) goja.Value {
-		op := inst.requireCurrentOperation()
-		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbCount(base, chain)
-		})
-	})
+	readTerminal := func(fn func(*gorm.DB, dbChain) (any, error)) func(goja.FunctionCall) goja.Value {
+		return func(call goja.FunctionCall) goja.Value {
+			op := inst.requireCurrentOperation()
+			return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
+				return inst.dbRunEndpoint(ctx, tx, connName, route, true, func(base *gorm.DB) (any, error) {
+					return fn(base, chain)
+				})
+			})
+		}
+	}
+	_ = obj.Set("find", readTerminal(func(base *gorm.DB, ch dbChain) (any, error) { return dbFind(base, ch) }))
+	_ = obj.Set("first", readTerminal(func(base *gorm.DB, ch dbChain) (any, error) { return dbFirst(base, ch) }))
+	_ = obj.Set("count", readTerminal(func(base *gorm.DB, ch dbChain) (any, error) { return dbCount(base, ch) }))
 	_ = obj.Set("pluck", func(call goja.FunctionCall) goja.Value {
 		op := inst.requireCurrentOperation()
 		if len(call.Arguments) < 1 {
@@ -576,15 +645,16 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 			return inst.rejectedDBPromise(fmt.Errorf("列名 %q 无效", column))
 		}
 		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbPluck(base, chain, column)
+			return inst.dbRunEndpoint(ctx, tx, connName, route, true, func(base *gorm.DB) (any, error) {
+				return dbPluck(base, chain, column)
+			})
 		})
 	})
 	_ = obj.Set("create", func(call goja.FunctionCall) goja.Value {
 		op := inst.requireCurrentOperation()
+		if tx == nil && route == dbRouteRead {
+			return inst.rejectedDBPromise(errors.New("只读连接不支持写操作"))
+		}
 		if len(call.Arguments) < 1 {
 			return inst.rejectedDBPromise(errors.New("create 需要对象或对象数组"))
 		}
@@ -593,15 +663,16 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 			return inst.rejectedDBPromise(err)
 		}
 		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbCreate(base, chain, records)
+			return inst.dbRunEndpoint(ctx, tx, connName, route, false, func(base *gorm.DB) (any, error) {
+				return dbCreate(base, chain, records)
+			})
 		})
 	})
 	_ = obj.Set("update", func(call goja.FunctionCall) goja.Value {
 		op := inst.requireCurrentOperation()
+		if tx == nil && route == dbRouteRead {
+			return inst.rejectedDBPromise(errors.New("只读连接不支持写操作"))
+		}
 		if len(call.Arguments) < 1 {
 			return inst.rejectedDBPromise(errors.New("update 需要对象"))
 		}
@@ -613,32 +684,58 @@ func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja
 			return inst.rejectedDBPromise(errors.New("update 内容不能为空"))
 		}
 		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbUpdate(base, chain, values)
+			return inst.dbRunEndpoint(ctx, tx, connName, route, false, func(base *gorm.DB) (any, error) {
+				return dbUpdate(base, chain, values)
+			})
 		})
 	})
 	_ = obj.Set("delete", func(call goja.FunctionCall) goja.Value {
 		op := inst.requireCurrentOperation()
+		if tx == nil && route == dbRouteRead {
+			return inst.rejectedDBPromise(errors.New("只读连接不支持写操作"))
+		}
 		return inst.startDBPromise(op, func(ctx context.Context) (any, error) {
-			base, err := inst.dbBase(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			return dbDelete(base, chain)
+			return inst.dbRunEndpoint(ctx, tx, connName, route, false, func(base *gorm.DB) (any, error) {
+				return dbDelete(base, chain)
+			})
 		})
 	})
 	return obj
 }
 
-func (inst *runtimeInstance) dbBase(ctx context.Context, tx *gorm.DB) (*gorm.DB, error) {
+func (inst *runtimeInstance) dbRunEndpoint(ctx context.Context, tx *gorm.DB, connName string, route dbRoute, readOp bool, fn func(*gorm.DB) (any, error)) (any, error) {
 	if tx != nil {
-		return tx.WithContext(ctx), nil
+		return fn(tx.WithContext(ctx))
 	}
 	if inst.db == nil {
 		return nil, errors.New("站点未配置数据库")
 	}
-	return inst.db.withContext(ctx)
+	conn, ok := inst.db.connection(connName)
+	if !ok {
+		return nil, fmt.Errorf("数据库连接不存在: %s", connName)
+	}
+	useRead := false
+	switch route {
+	case dbRouteWrite:
+		useRead = false
+	case dbRouteRead:
+		useRead = true
+	default:
+		useRead = readOp
+	}
+	if useRead {
+		return conn.runRead(ctx, fn)
+	}
+	return conn.runWrite(ctx, fn)
+}
+
+func (inst *runtimeInstance) dbWriteBase(ctx context.Context, connName string) (*gorm.DB, error) {
+	if inst.db == nil {
+		return nil, errors.New("站点未配置数据库")
+	}
+	conn, ok := inst.db.connection(connName)
+	if !ok {
+		return nil, fmt.Errorf("数据库连接不存在: %s", connName)
+	}
+	return conn.writeContext(ctx)
 }
