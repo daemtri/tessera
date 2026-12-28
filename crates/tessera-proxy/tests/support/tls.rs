@@ -15,6 +15,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rustls::RootCertStore;
+#[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::server::WebPkiClientVerifier;
@@ -107,6 +108,7 @@ fn parse_key(pem: &str) -> PrivateKeyDer<'static> {
         .unwrap()
 }
 
+#[allow(deprecated)]
 fn build_server_config(
     cert_pem: &str,
     key_pem: &str,

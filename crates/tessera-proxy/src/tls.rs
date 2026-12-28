@@ -26,6 +26,7 @@ impl fmt::Debug for TlsRuntime {
 }
 
 impl TlsRuntime {
+    #[allow(deprecated)]
     pub(crate) fn compile(
         insecure_skip_verify: bool,
         server_name: &str,
