@@ -481,7 +481,7 @@ func TestGenerateSiteAssetVersionChanges(t *testing.T) {
 	}
 }
 
-func TestGenerateXinfuSite(t *testing.T) {
+func TestGenerateExampleSite(t *testing.T) {
 	outDir := filepath.Join(t.TempDir(), "xinfu")
 	if err := generateSite(filepath.Join("sites", "guizhouxinfu"), outDir); err != nil {
 		t.Fatalf("generateSite xinfu: %v", err)
@@ -554,7 +554,7 @@ func TestGenerateXinfuSite(t *testing.T) {
 	}
 	xinfuTOML := readFile(t, filepath.Join(outDir, "site.toml"))
 	if strings.Contains(xinfuTOML, "file:") || strings.Contains(xinfuTOML, "Company") {
-		t.Fatalf("xinfu site.toml must not contain DSN value or content data: %s", xinfuTOML)
+		t.Fatalf("example site.toml must not contain DSN value or content data: %s", xinfuTOML)
 	}
 	siteDataJS := readFile(t, filepath.Join(outDir, "lib", "site-data.js"))
 	if !strings.Contains(siteDataJS, "module.exports") || !strings.Contains(siteDataJS, "贵州馨抚网络科技有限公司贵阳第二分公司") || !strings.Contains(siteDataJS, "软件定制与系统集成") {
@@ -851,7 +851,7 @@ func TestGenerateSiteDatabaseInvalid(t *testing.T) {
 	}{
 		{"unknown-driver", base + "\n[database]\ndriver = \"oracle\"\n"},
 		{"missing-driver", base + "\n[database]\ndsn = \"file:a.db\"\n"},
-		{"legacy-dsn-env", base + "\n[database]\ndriver = \"sqlite\"\ndsn_env = \"XINFU_DB_DSN\"\n"},
+		{"legacy-dsn-env", base + "\n[database]\ndriver = \"sqlite\"\ndsn_env = \"LEGACY_DB_DSN\"\n"},
 		{"legacy-read-dsn-envs", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = [\"READ_DSN\"]\n"},
 		{"empty-dsn", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"\"\n"},
 		{"newline-dsn", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"bad\\nvalue\"\n"},

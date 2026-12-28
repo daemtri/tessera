@@ -14,7 +14,7 @@
 
 - Keep `go.mod` `go 1.24.0`; do not upgrade to dependencies requiring Go 1.25+. Build must succeed with `CGO_ENABLED=0`.
 - Handler/notFound/timer total timeout remains exactly 2 seconds (default `runtimeConfig.Timeout`), including all `await`s and DB queries; JS execution slices remain interruptible via goja `vm.Interrupt` with the existing handshake.
-- DSN is read only from the env var named by `[database].dsn_env` (default `XINFU_DB_DSN`); never write DSN values to `site.toml` output, `site.json`, HTML, or logs. GORM logs are silent.
+- DSN is read only from the env var named by `[database].dsn_env` (default `LEGACY_DB_DSN`); never write DSN values to `site.toml` output, `site.json`, HTML, or logs. GORM logs are silent.
 - `[database]` is not part of template data/`site.json.data`. All generated `site.json` fields remain sanitized.
 - `app.db` exists only when `[database]` is configured; terminal DB operations are allowed only inside request/notFound/timer handlers, not during `index.js` load.
 - `update`/`delete` must reject when no `where` condition was set. Parameter values always use GORM bound parameters or map conditions; only table/column identifier validation is used for identifiers.
@@ -53,11 +53,11 @@
   }
   ```
   `SiteSource.Database *SiteDatabaseConfig`; `SiteRuntimeMeta.Database *SiteDatabaseConfig` (JSON key `database`, `omitempty`); `runtimeConfig.Database *SiteDatabaseConfig`.
-- `loadSiteSource(siteDir)` parses optional `raw["database"]` separately from `Data`, applies defaults (`dsn_env=XINFU_DB_DSN`, `max_open_conns=10`, `max_idle_conns=5`, `conn_max_lifetime=30m`, `conn_max_idle_time=5m`), validates driver (`mysql|postgres|sqlite`, case-insensitive normalized lowercase), env regex `^[A-Za-z_][A-Za-z0-9_]*$`, pool/duration constraints, rejects unknown keys. `database` must not be in `SiteSource.Data`. Generate writes `database` into `site.json` only when configured.
+- `loadSiteSource(siteDir)` parses optional `raw["database"]` separately from `Data`, applies defaults (`dsn_env=LEGACY_DB_DSN`, `max_open_conns=10`, `max_idle_conns=5`, `conn_max_lifetime=30m`, `conn_max_idle_time=5m`), validates driver (`mysql|postgres|sqlite`, case-insensitive normalized lowercase), env regex `^[A-Za-z_][A-Za-z0-9_]*$`, pool/duration constraints, rejects unknown keys. `database` must not be in `SiteSource.Data`. Generate writes `database` into `site.json` only when configured.
 - `server.go` passes `meta.Database` into `runtimeConfig` and includes `reflect.DeepEqual(old.meta.Database, meta.Database)` in the runtime-reuse condition; `runtime.go` adds the field to `runtimeConfig` (no DB behavior yet). `siteRuntime.Load()` copies `meta.Database` into `loadCfg.Database` when reading `site.json` (so watcher/`site.json` changes also propagate the sanitized database config).
 
 - [ ] **Step 1: Write failing generator/config tests** in `sitegen_test.go`:
-  - `TestGenerateSiteDatabaseConfig`: site with `[database] driver="sqlite"` → generated `site.json` has `database={driver:sqlite, dsn_env:XINFU_DB_DSN, max_open_conns:10, max_idle_conns:5, conn_max_lifetime:"30m", conn_max_idle_time:"5m"}` and `data` has no `"database"` key.
+  - `TestGenerateSiteDatabaseConfig`: site with `[database] driver="sqlite"` → generated `site.json` has `database={driver:sqlite, dsn_env:LEGACY_DB_DSN, max_open_conns:10, max_idle_conns:5, conn_max_lifetime:"30m", conn_max_idle_time:"5m"}` and `data` has no `"database"` key.
   - explicit values test (`driver="PostgreSQL"`, `dsn_env="OTHER_DSN"`, `max_open_conns=4`, `max_idle_conns=2`, `conn_max_lifetime="1h"`, `conn_max_idle_time="2m"`) round-trips normalized lowercase driver.
   - table-driven invalid cases: unknown driver, missing driver, bad `dsn_env` (`"1BAD"`), `max_open_conns=0`, `max_idle_conns=-1`, `max_idle_conns > max_open_conns`, bad duration `"30"`, negative duration `"-1m"`, unknown database key `dsn` or `foo`, non-table `database = "x"`; each `generateSite` returns error.
   - site without `[database]` still generates and `database` field is absent.
@@ -152,10 +152,10 @@
 
 - [ ] **Step 1: Add dependencies with Go 1.24 compatibility** using `go get gorm.io/gorm@v1.31.2 gorm.io/driver/mysql@v1.6.0 gorm.io/driver/postgres@v1.6.0 github.com/glebarez/sqlite@v1.11.0`; verify `go.mod` still says `go 1.24.0` (downgrade/add compatible versions if `go mod tidy` tries to raise it).
 - [ ] **Step 2: Write failing tests** in `db_test.go`:
-  - Helper `newSQLiteTestSite(t, js string)` writes site with `site.json` `database` config `{driver:"sqlite", dsn_env:"XINFU_DB_DSN", ...}` and `t.Setenv("XINFU_DB_DSN", sqliteDSN(filepath.Join(t.TempDir(),"test.db")))`; `sqliteDSN` returns `file:<slash path>?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`; runtime loaded with short/long timeout as needed. Add helper `queryRowsDirect(t, dsn, sql)` using `database/sql` or a test route to verify DB state.
+  - Helper `newSQLiteTestSite(t, js string)` writes site with `site.json` `database` config `{driver:"sqlite", dsn_env:"LEGACY_DB_DSN", ...}` and `t.Setenv("LEGACY_DB_DSN", sqliteDSN(filepath.Join(t.TempDir(),"test.db")))`; `sqliteDSN` returns `file:<slash path>?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`; runtime loaded with short/long timeout as needed. Add helper `queryRowsDirect(t, dsn, sql)` using `database/sql` or a test route to verify DB state.
   - `TestDBChainQueriesAndWrites`: setup route creates table `items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, active INTEGER, created_at TEXT)` via `await app.db.exec(...)`; route executes `create` single and array, `find` with where string args/object, select/order/limit/offset, `first` (found/null), `count`, `pluck("name")`, `update` with where, `delete` with where, `raw` select; assert JSON shapes/types/values and direct DB rows. Also verify persistence across a fresh runtime with same DSN.
   - `TestDBWhereParameterizationAndSafety`: inject `"' OR 1=1 --"` as where arg → no rows and table unchanged; object condition with injection string → no rows; invalid table `"items; DROP TABLE items"` and `pluck("bad col")` reject with error; `update`/`delete` without where reject; `create({})`/`create([])` reject; `where` empty object ignored (find returns all).
-  - `TestDBMissingEnvAndUnavailable`: runtime with database config but empty `XINFU_DB_DSN`; `/api/plain` static/sync route returns 200; async DB route catching error returns 200 `{caught:true}` or unhandled returns 500; unwritable SQLite DSN path (directory or invalid) returns error but site page still 200; ensure no file created when env missing.
+  - `TestDBMissingEnvAndUnavailable`: runtime with database config but empty `LEGACY_DB_DSN`; `/api/plain` static/sync route returns 200; async DB route catching error returns 200 `{caught:true}` or unhandled returns 500; unwritable SQLite DSN path (directory or invalid) returns error but site page still 200; ensure no file created when env missing.
   - `TestDBDisabled`: site without `database` config: route checking `typeof app.db === "undefined"` returns true; no app.db object. Site with database config calling `app.db.exec(...)` at top level of `index.js` fails to load (load phase restriction) and logs/500 does not hang.
   - `TestDBWatcherRefreshesDatabaseConfig`: runtime watcher enabled; route checks whether `app.db` exists / can query; rewrite `site.json` to add/change `database` config (same DSN env); wait for watcher reload; verify new runtime has updated `app.db` behavior. Also verify registry rescan in Task 1 covers runtime pointer refresh.
   - `TestDBDriversSelection`: unit-test `runtimeDB` dialector selection for mysql/postgres/sqlite without real servers (construct dialector or call helper `newDialector`; invalid driver error), and `open()` with valid-format fake MySQL/Postgres DSNs does not require a live server? If driver parse needs network-free open, verify it returns without network or returns driver error cleanly; do not hang. Test `[database]` config validation already in Task 1.
@@ -208,7 +208,7 @@
   ```toml
   [database]
   driver = "sqlite"
-  dsn_env = "XINFU_DB_DSN"
+  dsn_env = "LEGACY_DB_DSN"
   ```
 - `contact.js`:
   - exported `post` becomes `async function (ctx)`; preserves request validation order/statuses/error messages and honeypot behavior (honeypot returns 200 new id without DB call); validation returns cleaned values used for insert; before insert lazily ensure schema via cached Promise: `CREATE TABLE IF NOT EXISTS contact_messages (...)` using portable SQLite columns per spec plus `CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (created_at)`; reset cached Promise on failure; insert row `{reference:id, name, company, phone, email, interest, message, consent:1, created_at: new Date().toISOString()}` via `app.db.table("contact_messages").create(row)`; on error `console.error("保存联系表单失败", err && err.message ? err.message : err)` and return `ctx.json(500, {ok:false, error:"提交失败，请稍后重试。"})`; success returns existing `200 {ok:true,id}`.
@@ -216,7 +216,7 @@
   - `index.js` registers `app.cron("17 3 * * *", contact.cleanup);` (in addition to existing routes/static/notFound).
 - `pages.js` contact/privacy `Desc` updated; `contact.html` [chips, intro, note, tip, form intro, consent checkbox, form privacy, success panel, FAQ] and `privacy.html` [chips, lead, collect/use/storage/share/rights/minor/update/contact sections] rewritten per spec: no `不会保存`/`不保存留言`/`仅用于提交时的即时校验`; mention stored consultation data used for business contact, 1 year retention automatic deletion, access/correct/delete via office address/person in charge, collected fields; update date `2026 年 12 月 28 日`; success label/heading like `SUBMITTED / 提交成功`, text confirms received/saved, reference id retained. Also update any inline JS strings if they contain old claims (`site.js` check).
 - Tests:
-  - Update `contact_test.go` helpers to set `t.Setenv("XINFU_DB_DSN", testSQLiteDSN(t))` before `newTestServer`; use unique temp DB per test; add direct SQLite query helper (driver/sqlite import or `database/sql` via glebarez/modernc) to read rows. Update `TestContactJSHandler`:
+  - Update `contact_test.go` helpers to set `t.Setenv("LEGACY_DB_DSN", testSQLiteDSN(t))` before `newTestServer`; use unique temp DB per test; add direct SQLite query helper (driver/sqlite import or `database/sql` via glebarez/modernc) to read rows. Update `TestContactJSHandler`:
     - valid payloads (single + all 8 interests + phone-only/email-only) return 200 id and insert corresponding rows with cleaned fields, reference=id, consent=1, created_at ISO UTC; DB row count matches; no extra columns/data.
     - honeypot returns 200 id and does not insert; 422/400/413/413-UTF8/405 do not insert; invalid database cases.
     - separate `TestContactDBFailureAndMissingEnv`: missing env → static page `/` 200, `/contact` 200, POST contact 500 `提交失败，请稍后重试。` (no file); unwritable/invalid DSN path → same 500; no fake drift.
@@ -244,13 +244,13 @@
   - `[database]` config/defaults, env var DSN, supported drivers/dependencies/Go 1.24 compatibility, pool settings, lazy connection failure behavior, `site.json` sanitized metadata and watcher/rescan refresh.
   - Xinfu contact form now persisted in SQLite `/mnt/app/website/data/contact.db`, retention 1 year daily cleanup, schema, env config, privacy copy updated; remove old "不保存/即时校验" claims from all README maintenance/contact/privacy/deployment sections; update data/backup notes (SQLite DB + WAL files in data dir).
   - local verification record (tests + local smoke with temp SQLite) and production deployment section updated for v1.5.0 (pending until Task 8).
-- Local smoke: `.\build.ps1 -Version 1.5.0`; verify `dist/sites/guizhouxinfu/site.json` includes sanitized `database`; run `dist\xinfu-site-windows-amd64.exe` with `XINFU_DB_DSN=file:<temp>/contact.db?_pragma=...` (set process env) and verify pages/404/sitemap/robots/static/contact 200 + row persisted; verify missing env → pages 200 contact 500? Can test with server restart or unit tests; README record actual verified commands/results.
+- Local smoke: `.\build.ps1 -Version 1.5.0`; verify `dist/sites/guizhouxinfu/site.json` includes sanitized `database`; run `dist\tessera-windows-amd64.exe` with `LEGACY_DB_DSN=file:<temp>/contact.db?_pragma=...` (set process env) and verify pages/404/sitemap/robots/static/contact 200 + row persisted; verify missing env → pages 200 contact 500? Can test with server restart or unit tests; README record actual verified commands/results.
 
 - [ ] **Step 1:** `go fmt ./...` / `go vet ./...` / `go test ./... -count=1`; fix anything.
 - [ ] **Step 2:** Update `build.ps1` default version and README sections; ensure no stale copy claims remain (`rg "不保存|仅用于提交时的即时校验|不会保存" README.md sites/guizhouxinfu`).
 - [ ] **Step 3:** Run `.\build.ps1 -Version 1.5.0`; inspect `dist/sites/guizhouxinfu/site.json` (`database` sanitized, no DSN) and dist layout; run local process smoke with SQLite env; verify HTML/contact/DB row; stop process.
 - [ ] **Step 4:** Update README local verification section with actual build/test/smoke results (including DB write and privacy copy checks).
-- [ ] **Step 5: Commit** `git add build.ps1 README.md dist/sites dist/xinfu-site-* && git commit -m "feat: build and document database async runtime (v1.5.0)"` (exclude generated tarballs not previously tracked; check `git status` before add).
+- [ ] **Step 5: Commit** `git add build.ps1 README.md dist/sites dist/tessera-* && git commit -m "feat: build and document database async runtime (v1.5.0)"` (exclude generated tarballs not previously tracked; check `git status` before add).
 
 ---
 
@@ -262,8 +262,8 @@
 
 **Steps:**
 - [ ] **Step 1:** Build/tar `dist/sites/guizhouxinfu` top-level `guizhouxinfu/`; compute SHA256 of Linux binary and tarball.
-- [ ] **Step 2:** Upload binary to `/mnt/app/website/xinfu-site.new`, site tarball to `/tmp/guizhouxinfu.tar.gz`; verify SHA256.
-- [ ] **Step 3:** On ECS stop `xinfu-site`; replace site directory atomically-safe (extract to temp/new then replace), permissions 755 dirs/644 files; ensure `config.toml`/`data/ssl-state.json` unchanged; append `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)` to `/mnt/app/website/aliyun.env` if absent (chmod 600), do not print credentials; replace binary (chmod 755); start service; check active/version/logs.
+- [ ] **Step 2:** Upload binary to `/mnt/app/website/tessera.new`, site tarball to `/tmp/guizhouxinfu.tar.gz`; verify SHA256.
+- [ ] **Step 3:** On ECS stop `tessera`; replace site directory atomically-safe (extract to temp/new then replace), permissions 755 dirs/644 files; ensure `config.toml`/`data/ssl-state.json` unchanged; append `LEGACY_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)` to `/mnt/app/website/aliyun.env` if absent (chmod 600), do not print credentials; replace binary (chmod 755); start service; check active/version/logs.
 - [ ] **Step 4:** Verify HTTPS:
   - `/api/healthz` version 1.5.0; pages `/`,`/services`,`/about`,`/scope`,`/contact`,`/privacy` 200; `/nope` 404 custom template; sitemap/robots; static security 404 list; certificates ALB default unchanged and openssl SAN unchanged; `/contact` and `/privacy` copy updated (contains 1 year/自动删除/提交成功, no old phrases).
   - `POST /api/contact` valid payload → 200 id `XF-YYYYMMDD-XXXXXX`; check `/mnt/app/website/data/contact.db` exists and query row via `python3 -c` sqlite3 (or available sqlite tool) verifies id/reference/name/fields; run a second invalid/honeypot request and verify row count unchanged; ensure file under data dir writable, no `leads.jsonl`, data dir contains SSL files + contact.db.

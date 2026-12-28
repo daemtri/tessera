@@ -228,7 +228,7 @@ type SiteRuntimeMeta struct {
 
 - 更新 `README.md`：应用配置与站点配置示例、站点域名/证书字段与校验规则、自动 SSL 聚合与复合状态 key、`site.json` 字段、目录结构、旧配置迁移说明、测试/验证记录。
 - 版本升级为 `1.8.0`（`build.ps1` 默认版本与 README 示例同步）。
-- 部署 ECS（SSH `c-99c959768e5c`，`/mnt/app/website`，systemd `xinfu-site`）：
+- 部署 ECS（SSH `c-99c959768e5c`，`/mnt/app/website`，systemd `tessera`）：
   - 备份并更新 `/mnt/app/website/config.toml`（移除 `[[certificates]]`，保留 `[sites]/[acme]/[alb]`）；
   - 构建并上传新二进制与站点包，更新 `sites/guizhouxinfu/`（含新 `site.toml` 生成的 `site.json`）；
   - 迁移或重新签发证书并验证 ALB 默认证书仍为 `29367949-cn-hangzhou` / 关联有效；保留 `aliyun.env`、`data/`（含 `contact.db` 与 SSL 状态）；

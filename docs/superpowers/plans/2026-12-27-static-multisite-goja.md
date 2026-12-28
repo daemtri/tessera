@@ -16,7 +16,7 @@
 - 站点静态文件只从 `public/` 提供；`server/` 与 `site.json` 永不作为静态文件暴露。
 - 服务端 JS 全部由 goja 执行：`server/<path>.js` → `/api/<path>`（`index.js` 映射目录），CommonJS `module.exports = { get/post/put/patch/delete/head/options/any }`；不暴露文件系统、网络或持久化能力；每请求全新 runtime；单请求超时 2 秒；请求体上限 64KB；未捕获异常 500 JSON，超时 504 JSON，未导出方法 405 JSON 带 `Allow`，未知接口 404 JSON。
 - 联系表单由 `sites/guizhouxinfu/server/contact.js` 处理，校验通过返回 `{ok:true,id:"XF-YYYYMMDD-XXXXXX"}`；**不保存任何留言、不写磁盘**；删除 Go 侧 `/api/contact`、`leads.jsonl`、限流与 `contact.go`。
-- 生成器 `xinfu-site -generate <siteDir> -out <outDir>` 仅构建静态输出，不加载配置/凭证、不启动 HTTP、不访问网络；输出 `index.html`、`<path>/index.html`、`404.html`、`static/**`、`server/**`、`sitemap.xml`、`robots.txt`、`site.json`；`/404` 不进 sitemap。
+- 生成器 `tessera -generate <siteDir> -out <outDir>` 仅构建静态输出，不加载配置/凭证、不启动 HTTP、不访问网络；输出 `index.html`、`<path>/index.html`、`404.html`、`static/**`、`server/**`、`sitemap.xml`、`robots.txt`、`site.json`；`/404` 不进 sitemap。
 - 站点源 `site.toml`：`[site] id/hosts/base_url/default` + 顶层数据键 + `[[pages]] path/template/title/description/body_class/jsonld`；非法/重复/缺失/保留字段冲突必须报错。
 - 多站点：按请求 Host（小写、去端口）匹配 `site.json.hosts`；未匹配用 `default=true` 站点；没有默认站则 404；未知 Host 触发重扫；`/api/healthz` 与 HTTPS 重定向保持。
 - 自动 SSL 配置（`[acme]`/`[alb]`/`[[certificates]]`）与既有证书/ALB 保持不变；`[[certificates]]` 可为空（自动 SSL 关闭）。
@@ -85,12 +85,12 @@ func generateSite(siteDir, outDir string) error
 - [ ] **Step 2: 写失败测试（`sitegen_test.go`）**
 
 - `TestGenerateSiteOutputs`：临时站点（`site.toml`、`templates/layout.html`、`home.html`、`services.html`、`404.html`、`static/css/site.css`、`static/img/a.png`、`server/contact.js` 占位）→ 断言 `public/index.html`、`public/services/index.html`、`public/404.html`、`public/static/**`、`public/sitemap.xml`（含 base_url+`/services`、不含 `/404`）、`public/robots.txt`（含 `Sitemap: <base_url>/sitemap.xml`）、`site.json`（id/hosts/default）、`server/contact.js` 存在；HTML 中 `{{.Title}}`/`{{.Company.Name}}` 被替换、`?v=` 为 10 位 hex `AssetVersion`、`jsonld` 原样输出；再次生成会清理旧输出中的额外文件。
-- `TestGenerateXinfuSite`：`generateSite("sites/guizhouxinfu", t.TempDir())` 成功；断言 7 个 HTML/404/sitemap/robots/site.json/static/css/site.css 存在；首页含 `黔ICP备2026025921号-1`、不含 `在登记范围内`、无残留 `{{`；`sitemap.xml` 含 `/scope` 不含 `/404`。
+- `TestGenerateExampleSite`：`generateSite("sites/guizhouxinfu", t.TempDir())` 成功；断言 7 个 HTML/404/sitemap/robots/site.json/static/css/site.css 存在；首页含 `黔ICP备2026025921号-1`、不含 `在登记范围内`、无残留 `{{`；`sitemap.xml` 含 `/scope` 不含 `/404`。
 - `TestGenerateSiteInvalid` 表驱动（临时目录）：无 `site.toml`；非法 `id`；无 hosts；host 含协议/端口/大写带路径；`base_url` 非 http(s) 或带末尾 `/`；无 pages；重复 page path；`template` 不存在；缺 `title`/`description`/`body_class`；page path 含 `..`；顶层数据包含保留字段 `Title`；`site`/page 子表含未知字段；模板执行出错；`outDir` 为空/等于 siteDir → 均返回错误。
 
 - [ ] **Step 3: 运行测试确认失败**
 
-Run: `go test ./... -run 'TestGenerateSite|TestGenerateXinfuSite' -v`
+Run: `go test ./... -run 'TestGenerateSite|TestGenerateExampleSite' -v`
 Expected: FAIL（`generateSite` 等未定义）。
 
 - [ ] **Step 4: 实现 `sitegen.go`**
@@ -99,14 +99,14 @@ Expected: FAIL（`generateSite` 等未定义）。
 
 - [ ] **Step 5: 运行测试确认通过**
 
-Run: `gofmt -w sitegen.go sitegen_test.go && go test ./... -run 'TestGenerateSite|TestGenerateXinfuSite' -v`
+Run: `gofmt -w sitegen.go sitegen_test.go && go test ./... -run 'TestGenerateSite|TestGenerateExampleSite' -v`
 Expected: PASS（Xinfu 现有包内全部测试仍通过）。
 
 - [ ] **Step 6: 提交**
 
 ```bash
 git add sitegen.go sitegen_test.go sites/guizhouxinfu
-git commit -m "feat: add static site generator and migrate Xinfu site source"
+git commit -m "feat: add static site generator and migrate example site source"
 ```
 
 ---
@@ -300,11 +300,11 @@ func resolveSitesRoot(explicitConfigPath, executablePath, sitesDirOverride strin
   - `resolveSSLConfig` 改用 `findConfigFile`；行为不变（`-config` > exe 同目录 > 旧 `-ssl-domain` > 禁用）。
   - `resolveSitesRoot`：`sitesDirOverride` 非空→清理/绝对化返回；否则 `findConfigFile` 找到配置→`loadAppConfig` 的 `Sites.Root`（相对路径相对于配置文件目录，默认 `sites`）；无配置→`filepath.Join(exeDir, "sites")`（无 exePath 时 `sites`）。
 - `main.go`：
-  - 新增 flags：`-generate`（站点源目录）、`-out`（生成输出目录）、`-sites-dir`（环境变量 `XF_SITES_DIR`，覆盖站点根目录）。
+  - 新增 flags：`-generate`（站点源目录）、`-out`（生成输出目录）、`-sites-dir`（环境变量 `TESSERA_SITES_DIR`，覆盖站点根目录）。
   - `-version` 后若 `-generate` 非空：要求 `-out` 非空；调用 `generateSite`；失败 `fmt.Fprintln(os.Stderr, ...)` + `os.Exit(1)`；成功退出 0；不加载配置/凭证、不启动服务。
   - 正常模式：不再使用 `webFS`/`NewApp`；`os.MkdirAll(*dataDir, 0o700)` 后解析 SSL 配置（沿用 `resolveSSLConfig`）与 `sitesRoot`（`resolveSitesRoot`）；配置解析失败记录 ERROR 但用默认站点根继续（若 `resolveSitesRoot` 失败则记录 ERROR 并用默认 `<exeDir>/sites` 或 `sites`）；创建 `NewSiteServer(ServerConfig{BaseURL:*baseURL, TrustProxy:*trustProxy, Version:version, SitesRoot:sitesRoot, Logger:logger})`；SSL 初始化保持现有逻辑（缺失凭证/初始化失败仅日志并跳过自动 SSL）；HTTP server 使用 `siteServer.Handler()`。
 - 清理旧文件：删除 `content.go`、`contact.go`、`web/`；`app.go` 移除 `NewApp`/模板/静态 embed/路由/contact 相关，仅保留或迁移共享中间件（`securityHeaders`/`gzipHandler`/`httpsRedirectHandler`、gzip writer、类型映射），旧 `app_test.go` 的 `TestHTTPSRedirect` 改为测试 `httpsRedirectHandler` 或 `SiteServer` 重定向（保留 HTTP/HTTPS 重定向测试）。
-- `build.ps1`：构建三平台后，遍历 `sites\*`（含 `site.toml` 的目录），用 `dist\xinfu-site-windows-amd64.exe -generate sites\<id> -out dist\sites\<id>` 生成每个站点，失败抛出退出；输出 `dist/sites/<id>`。
+- `build.ps1`：构建三平台后，遍历 `sites\*`（含 `site.toml` 的目录），用 `dist\tessera-windows-amd64.exe -generate sites\<id> -out dist\sites\<id>` 生成每个站点，失败抛出退出；输出 `dist/sites/<id>`。
 - `README.md`：全面更新为静态多站点架构：目录结构（`sites/guizhouxinfu/{site.toml,templates,static,server}`、运行时 `sites/<id>/{site.json,public,server}`）、生成命令与 build.ps1、`config.toml` 新增 `[sites] root` 与示例、多站点 Host 行为与 rescan、goja `server/*.js` 路由/`ctx`/响应/限制/console/无 fs/network、联系表单不落盘与隐私说明、部署新站点流程、自动 SSL 配置不变、删除旧 `/api/contact`/`leads.jsonl` 文档；验证版本更新为 `1.2.0`。
 
 - [ ] **Step 1: 写失败测试（config_test.go 追加/调整）**
@@ -331,7 +331,7 @@ go test ./... -count=1
 .\build.ps1 -Version 1.2.0
 # 确认 dist\sites\guizhouxinfu 已生成
 ```
-启动本地临时服务（不加载 SSL）：`dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir dist\sites -base-url https://guizhouxinfu.com`，用 curl 验证 `/`、`/services`、404 `/nope`、静态资源、`/api/healthz`、`POST /api/contact`（合法 200/非法 422/GET 405）、`/api/unknown` 404 JSON、`/server/contact.js` 404；验证后停止进程。
+启动本地临时服务（不加载 SSL）：`dist\tessera-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir dist\sites -base-url https://guizhouxinfu.com`，用 curl 验证 `/`、`/services`、404 `/nope`、静态资源、`/api/healthz`、`POST /api/contact`（合法 200/非法 422/GET 405）、`/api/unknown` 404 JSON、`/server/contact.js` 404；验证后停止进程。
 
 - [ ] **Step 5: 运行全量测试与构建**
 
@@ -350,13 +350,13 @@ git commit -m "feat: switch runtime to static multi-site server with goja APIs (
 ### Task 5: 部署到馨抚 ECS 并验证
 
 **Files:**
-- 服务器：`/mnt/app/website/xinfu-site`、`/mnt/app/website/sites/guizhouxinfu/**`、`/mnt/app/website/config.toml`
+- 服务器：`/mnt/app/website/tessera`、`/mnt/app/website/sites/guizhouxinfu/**`、`/mnt/app/website/config.toml`
 - 云端：自动 SSL/ALB 保持不变
 
 - [ ] **Step 1: 打包并上传站点与二进制**
 
 - 本地确认 `dist/sites/guizhouxinfu` 包含 `site.json`、`public/**`、`server/contact.js`；打包 `dist/sites/guizhouxinfu.tar.gz`（含顶层 `guizhouxinfu/` 目录）。
-- `ssh_upload` 上传 `dist/xinfu-site-linux-amd64` → `/mnt/app/website/xinfu-site.new`；上传 `dist/sites/guizhouxinfu.tar.gz` → `/tmp/guizhouxinfu.tar.gz`。
+- `ssh_upload` 上传 `dist/tessera-linux-amd64` → `/mnt/app/website/tessera.new`；上传 `dist/sites/guizhouxinfu.tar.gz` → `/tmp/guizhouxinfu.tar.gz`。
 - ECS：创建 `/mnt/app/website/sites`，解压 `/tmp/guizhouxinfu.tar.gz` 到 `/mnt/app/website/sites/`，确认 `/mnt/app/website/sites/guizhouxinfu/{site.json,public/index.html,server/contact.js}`，删除临时 tar。
 - 更新 `/mnt/app/website/config.toml` 增加：
   ```toml
@@ -367,7 +367,7 @@ git commit -m "feat: switch runtime to static multi-site server with goja APIs (
 
 - [ ] **Step 2: 切换并重启服务**
 
-- `chmod +x /mnt/app/website/xinfu-site.new && mv /mnt/app/website/xinfu-site.new /mnt/app/website/xinfu-site`；`systemctl restart xinfu-site`；等待 3 秒确认 active，日志无配置/站点/SSL 错误；`/api/healthz` 返回 `version:1.2.0`。
+- `chmod +x /mnt/app/website/tessera.new && mv /mnt/app/website/tessera.new /mnt/app/website/tessera`；`systemctl restart tessera`；等待 3 秒确认 active，日志无配置/站点/SSL 错误；`/api/healthz` 返回 `version:1.2.0`。
 - 确认 `data/` 无新增 `leads.jsonl`（旧文件如存在保持不动）。
 
 - [ ] **Step 3: 端到端验证**

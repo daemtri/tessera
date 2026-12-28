@@ -377,7 +377,7 @@ directory = "https://acme.example/dir"
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
-			ExecutablePath: filepath.Join(exeDir, "xinfu-site"),
+			ExecutablePath: filepath.Join(exeDir, "tessera"),
 			DataDir:        "/data",
 			Version:        "1.9.0",
 		})
@@ -399,7 +399,7 @@ directory = "https://acme.example/dir"
 			}},
 		})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
-			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+			ExecutablePath: filepath.Join(t.TempDir(), "tessera"),
 			SitesRoot:      root,
 			DataDir:        "/data",
 			Version:        "1.9.0",
@@ -416,7 +416,7 @@ directory = "https://acme.example/dir"
 		root := t.TempDir()
 		writeRawSiteJSON(t, root, "bad", "{bad")
 		_, err := resolveSSLConfig(SSLStartupOptions{
-			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+			ExecutablePath: filepath.Join(t.TempDir(), "tessera"),
 			SitesRoot:      root,
 			DataDir:        "/data",
 			Version:        "1.9.0",
@@ -430,7 +430,7 @@ directory = "https://acme.example/dir"
 		root := t.TempDir()
 		writeSiteMetaJSON(t, root, "plain", SiteRuntimeMeta{ID: "plain"})
 		cfg, err := resolveSSLConfig(SSLStartupOptions{
-			ExecutablePath: filepath.Join(t.TempDir(), "xinfu-site"),
+			ExecutablePath: filepath.Join(t.TempDir(), "tessera"),
 			SitesRoot:      root,
 			DataDir:        "/data",
 			Version:        "1.9.0",
@@ -500,14 +500,14 @@ func TestFindConfigFile(t *testing.T) {
 	}
 
 	exeDir := t.TempDir()
-	if _, isExplicit, found, err := findConfigFile("", filepath.Join(exeDir, "xinfu-site")); err != nil || isExplicit || found {
+	if _, isExplicit, found, err := findConfigFile("", filepath.Join(exeDir, "tessera")); err != nil || isExplicit || found {
 		t.Fatalf("no config => explicit=%v found=%v err=%v", isExplicit, found, err)
 	}
 	autoPath := filepath.Join(exeDir, "config.toml")
 	if err := os.WriteFile(autoPath, []byte("[sites]\nroot = \"auto\"\n"), 0o600); err != nil {
 		t.Fatalf("write auto config: %v", err)
 	}
-	got, isExplicit, found, err = findConfigFile("", filepath.Join(exeDir, "xinfu-site"))
+	got, isExplicit, found, err = findConfigFile("", filepath.Join(exeDir, "tessera"))
 	if err != nil || isExplicit || !found || got != autoPath {
 		t.Fatalf("auto => %q explicit=%v found=%v err=%v", got, isExplicit, found, err)
 	}
@@ -551,7 +551,7 @@ func TestResolveSitesRoot(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(exeDir, "config.toml"), []byte("[sites]\nroot = \"www\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := resolveSitesRoot("", filepath.Join(exeDir, "xinfu-site"), "")
+		got, err := resolveSitesRoot("", filepath.Join(exeDir, "tessera"), "")
 		if err != nil {
 			t.Fatalf("resolveSitesRoot exe config: %v", err)
 		}
@@ -562,7 +562,7 @@ func TestResolveSitesRoot(t *testing.T) {
 
 	t.Run("no-config-defaults", func(t *testing.T) {
 		exeDir := t.TempDir()
-		got, err := resolveSitesRoot("", filepath.Join(exeDir, "xinfu-site"), "")
+		got, err := resolveSitesRoot("", filepath.Join(exeDir, "tessera"), "")
 		if err != nil {
 			t.Fatalf("resolveSitesRoot default: %v", err)
 		}

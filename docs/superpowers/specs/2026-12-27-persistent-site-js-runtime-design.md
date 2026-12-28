@@ -155,7 +155,7 @@ sites/<id>/
 
 ### 4.1 `/api` 与健康检查
 
-- `GET/HEAD /api/healthz` 永远由宿主处理（即使站点 JS 存在对应路由也会被拒绝注册）；其他方法 405 且 `Allow: GET, HEAD`；返回 `{"ok":true,"service":"xinfu-site","version":"...","time":"..."}`；豁免 HTTPS 重定向。
+- `GET/HEAD /api/healthz` 永远由宿主处理（即使站点 JS 存在对应路由也会被拒绝注册）；其他方法 405 且 `Allow: GET, HEAD`；返回 `{"ok":true,"service":"tessera","version":"...","time":"..."}`；豁免 HTTPS 重定向。
 - `/api` 与 `/api/*` 路径只允许 JS 路由；不进入静态文件回退。未匹配到路由时返回 404 JSON `{"ok":false,"error":"接口不存在"}`。
 
 ### 4.2 静态文件解析

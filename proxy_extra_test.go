@@ -1034,7 +1034,7 @@ app.proxy("/", { upstreams: [%q] });
 		t.Fatalf("proxy should shadow JS route: %d %q", rec.Code, rec.Body.String())
 	}
 	rec = doRequest(handler, "GET", "site1.local", "/api/healthz", nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"service":"xinfu-site"`) || rec.Body.String() == "upstream" {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"service":"tessera"`) || rec.Body.String() == "upstream" {
 		t.Fatalf("healthz should be host-handled: %d %q", rec.Code, rec.Body.String())
 	}
 	mu.Lock()

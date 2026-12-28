@@ -77,13 +77,13 @@ Assert generated `site.json` has `Hosts == ["test.example.com","www.test.example
 
 Replace `validTestSiteTOML` with the new `[[site.domains]]` shape (two hosts, no certs), and add table-driven invalid cases asserting non-nil errors for: old `hosts`, empty/non-array `domains`, missing/empty/non-string `host`, wildcard/scheme/port/IP/duplicate host, `base_url` host not in domains (plus a pass case with uppercase/trailing-dot/port base_url host matching a normalized domain), unknown domain key, unknown certificate reference, certificate group with no bound domain, invalid certificate name, missing/invalid `zone`, `extra_domains` non-array/empty/duplicate-bound-host/outside-zone/duplicate-extra, SAN >100, duplicate domain across certificate groups, non-bool `alb_default`, and two `alb_default = true` groups in one site.
 
-Update `TestGenerateXinfuSite` to assert `meta.Hosts` and `meta.Certificates` contain `website`, zone `guizhouxinfu.com`, domains `["guizhouxinfu.com","www.guizhouxinfu.com","*.guizhouxinfu.com"]`, and `ALBDefault == true`.
+Update `TestGenerateExampleSite` to assert `meta.Hosts` and `meta.Certificates` contain `website`, zone `guizhouxinfu.com`, domains `["guizhouxinfu.com","www.guizhouxinfu.com","*.guizhouxinfu.com"]`, and `ALBDefault == true`.
 
 Update `sites/guizhouxinfu/site.toml` to the spec example (`[[site.domains]]` for apex+www bound to `website`, `[site.certificates.website]` with `zone`, `extra_domains = ["*.guizhouxinfu.com"]`, `alb_default = true`), keeping `[databases.main]`.
 
 - [ ] **Step 2: Run tests to verify failure.**
 
-Run: `go test ./... -run 'TestGenerateSite|TestGenerateXinfuSite' -count=1`
+Run: `go test ./... -run 'TestGenerateSite|TestGenerateExampleSite' -count=1`
 Expected: FAIL with compile/assertion errors for missing domains/certificates behavior.
 
 - [ ] **Step 3: Implement domain/certificate parsing and validation in `sitegen.go`.**
@@ -92,7 +92,7 @@ Add `SiteCertificateMeta`; parse `siteRaw["domains"]` via a helper accepting `[]
 
 - [ ] **Step 4: Run task tests.**
 
-Run: `go test ./... -run 'TestGenerateSite|TestGenerateXinfuSite|TestXinfu' -count=1`
+Run: `go test ./... -run 'TestGenerateSite|TestGenerateExampleSite|TestXinfu' -count=1`
 Expected: PASS.
 
 - [ ] **Step 5: Commit.**
@@ -305,11 +305,11 @@ Expected: all pass; `dist/sites/guizhouxinfu/site.json` contains keys `id/hosts/
 
 - [ ] **Step 2: Local smoke test.**
 
-Start `dist\xinfu-site-windows-amd64.exe` on a free localhost port with `-sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>` and temp SQLite DSN; verify `/api/healthz` returns `1.8.0`, `/` `/services` `/about` `/scope` `/contact` `/privacy` return 200 with company/ICP from `lib/site-data.js`, `/nope` `/site.json` `/lib/site-data.js` return 404, and `[site].certificates` generated output matches spec. Stop process and clean temp.
+Start `dist\tessera-windows-amd64.exe` on a free localhost port with `-sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>` and temp SQLite DSN; verify `/api/healthz` returns `1.8.0`, `/` `/services` `/about` `/scope` `/contact` `/privacy` return 200 with company/ICP from `lib/site-data.js`, `/nope` `/site.json` `/lib/site-data.js` return 404, and `[site].certificates` generated output matches spec. Stop process and clean temp.
 
 - [ ] **Step 3: Deploy to ECS (`c-99c959768e5c`).**
 
-Use SSH to `/mnt/app/website`: backup `/mnt/app/website/config.toml` and `/mnt/app/website/sites/guizhouxinfu`; update `config.toml` to remove `[[certificates]]` (keep `[sites]`, `[acme]`, `[alb]`; do not print credentials); upload new Linux binary and site archive; replace binary and site dir while preserving `config.toml`, `aliyun.env`, `data/`; ensure permissions, `systemctl restart xinfu-site`, check `systemctl is-active`, `-version`, journal warnings. For certificate continuity, migrate `data/ssl-state.json` key `website` to `guizhouxinfu/website` only if domains still match the new target; if domains changed, let manager reissue normally, verify ALB default cert remains `29367949-cn-hangzhou` and status Associated, record actual certificate result. Never print secrets.
+Use SSH to `/mnt/app/website`: backup `/mnt/app/website/config.toml` and `/mnt/app/website/sites/guizhouxinfu`; update `config.toml` to remove `[[certificates]]` (keep `[sites]`, `[acme]`, `[alb]`; do not print credentials); upload new Linux binary and site archive; replace binary and site dir while preserving `config.toml`, `aliyun.env`, `data/`; ensure permissions, `systemctl restart tessera`, check `systemctl is-active`, `-version`, journal warnings. For certificate continuity, migrate `data/ssl-state.json` key `website` to `guizhouxinfu/website` only if domains still match the new target; if domains changed, let manager reissue normally, verify ALB default cert remains `29367949-cn-hangzhou` and status Associated, record actual certificate result. Never print secrets.
 
 - [ ] **Step 4: Verify production behavior.**
 

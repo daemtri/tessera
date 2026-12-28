@@ -54,7 +54,7 @@
 
 `validTestSiteFiles` 改为根 `index.js` + `lib/helper.js`，去掉 `server/contact.js`；`TestGenerateSiteOutputs` 断言存在 `index.js`、`lib/helper.js`，不存在 `server/contact.js`。新增/调整用例：
 - `TestGenerateSiteOutputs`：`public/`、`index.js`、`lib/helper.js`、`site.json` 存在；`server/contact.js` 不存在。
-- `TestGenerateXinfuSite`：断言 `index.js`、`lib/contact.js`、`public/index.html` 等存在，`server/contact.js` 不存在。
+- `TestGenerateExampleSite`：断言 `index.js`、`lib/contact.js`、`public/index.html` 等存在，`server/contact.js` 不存在。
 - `TestGenerateSiteInvalid` 增加：缺少根 `index.js`、`template` 非 `.html`（如 `home.txt`）、`[[pages]].path` 为 `/api` 或 `/api/foo`；生成失败后旧输出目录内容保持不变。
 - `TestGenerateXinfuContactCopy`：读取生成后的 `public/contact/index.html`，断言不包含 `会尽快与您联系`、`已记录`、`同意贵司使用上述信息与我联系`、`收到留言后尽快联系`、`欢迎直接提交留言`，包含 `不会保存`；断言 `site.toml` 的 `/contact` description 不含 `尽快与您联系`。
 - `TestGenerateSiteOutputMode`：`runtime.GOOS != "windows"` 时断言生成输出根目录权限 `0755`。
@@ -62,7 +62,7 @@
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./... -run 'TestGenerateSite|TestGenerateXinfuSite|TestContactJSHandler' -v`
+Run: `go test ./... -run 'TestGenerateSite|TestGenerateExampleSite|TestContactJSHandler' -v`
 Expected: FAIL（缺少 `index.js`/新布局断言/`lib/contact.js` 路径与字节上限失败）。
 
 - [ ] **Step 3: 实现生成器与站点源迁移**
@@ -367,14 +367,14 @@ Expected: 全部 PASS，产物为新布局。
 
 启动本地服务并验证（验证后停止进程）：
 ```powershell
-.\dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
+.\dist\tessera-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
 ```
 使用 curl/脚本检查：`/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200；`/` 含 ICP；`/privacy` 含不保存表述；`/contact` 不含“会尽快与您联系/已记录”；`/nope` 404 与 `public/404.html` 一致；`/static/css/site.css` 200 immutable；`/api/healthz` version `1.3.0`；`POST /api/contact` 合法 200 `XF-...`、非法 422 `fields`、GET 405 `Allow: POST`；`/api/unknown` 404 JSON；`/server/contact.js`、`/index.js`、`/lib/contact.js`、`/site.json`、`/static/` 均 404。
 
 - [ ] **Step 5: 提交**
 
 ```bash
-git add main.go middleware.go app_test.go config_test.go build.ps1 README.md dist/sites dist/xinfu-site-*
+git add main.go middleware.go app_test.go config_test.go build.ps1 README.md dist/sites dist/tessera-*
 git commit -m "feat: finish persistent JS runtime, docs and v1.3.0 build"
 ```
 
@@ -383,7 +383,7 @@ git commit -m "feat: finish persistent JS runtime, docs and v1.3.0 build"
 ### Task 6: 部署 v1.3.0 到馨抚 ECS 并验证
 
 **Files:**
-- 远端：`/mnt/app/website/xinfu-site`、`/mnt/app/website/sites/guizhouxinfu/**`、`/mnt/app/website/config.toml`（应已含 `[sites]`）、`/mnt/app/website/data/**`
+- 远端：`/mnt/app/website/tessera`、`/mnt/app/website/sites/guizhouxinfu/**`、`/mnt/app/website/config.toml`（应已含 `[sites]`）、`/mnt/app/website/data/**`
 - 本地：`README.md` 验证记录
 
 **Interfaces:**
@@ -392,20 +392,20 @@ git commit -m "feat: finish persistent JS runtime, docs and v1.3.0 build"
 - [ ] **Step 1: 打包并上传**
 
 - 确认 `dist/sites/guizhouxinfu` 含 `site.json`、`index.js`、`lib/contact.js`、`public/**`，无 `server/`；打包 `tar -czf dist/sites/guizhouxinfu.tar.gz -C dist/sites guizhouxinfu`（顶层 `guizhouxinfu/` 目录）。
-- `ssh_upload` 上传 `dist/xinfu-site-linux-amd64` → `/mnt/app/website/xinfu-site.new`；上传 `dist/sites/guizhouxinfu.tar.gz` → `/tmp/guizhouxinfu.tar.gz`。
-- 记录本地二进制 SHA256 并与远端 `xinfu-site.new` 校验一致。
+- `ssh_upload` 上传 `dist/tessera-linux-amd64` → `/mnt/app/website/tessera.new`；上传 `dist/sites/guizhouxinfu.tar.gz` → `/tmp/guizhouxinfu.tar.gz`。
+- 记录本地二进制 SHA256 并与远端 `tessera.new` 校验一致。
 
 - [ ] **Step 2: 切换站点与二进制**
 
 - ECS：确认 `/mnt/app/website/config.toml` 含 `[sites] root = "sites"` 且保留 `[acme]`/`[alb]`/`[[certificates]]`；删除旧 `/mnt/app/website/sites/guizhouxinfu`，解压到 `/mnt/app/website/sites/`；校验 `index.js`/`lib/contact.js`/`public/index.html`/`site.json`，删除临时 tar，权限目录 755/文件 644。
-- `chmod 755 /mnt/app/website/xinfu-site.new && mv ... && systemctl restart xinfu-site`；等待 3 秒确认 active，日志无配置/站点/SSL/JS 错误（启动日志含 `version=1.3.0`、`sites_root=/mnt/app/website/sites`），`/mnt/app/website/xinfu-site -version` 为 1.3.0，`data/` 仅 `ssl-state.json`/`acme-account.key` 无 `leads.jsonl`。
+- `chmod 755 /mnt/app/website/tessera.new && mv ... && systemctl restart tessera`；等待 3 秒确认 active，日志无配置/站点/SSL/JS 错误（启动日志含 `version=1.3.0`、`sites_root=/mnt/app/website/sites`），`/mnt/app/website/tessera -version` 为 1.3.0，`data/` 仅 `ssl-state.json`/`acme-account.key` 无 `leads.jsonl`。
 
 - [ ] **Step 3: 端到端验证**
 
 - 页面：`https://guizhouxinfu.com/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 均 200；`/` 含 ICP；`/contact` 不含“会尽快与您联系/已记录”；`/privacy` 含不保存表述；`/nope` 404 且与 `public/404.html` 一致；`http://guizhouxinfu.com/` 301 到 HTTPS；`www` 200。
 - 静态安全：`/server/contact.js`、`/index.js`、`/lib/contact.js`、`/site.json`、`/static/` 均 404；`/static/css/site.css` 200 且 immutable；HTML no-cache。
 - 接口：`POST https://guizhouxinfu.com/api/contact` 合法 JSON → 200 编号匹配 `^XF-\d{8}-[0-9A-F]{6}$`；非法字段 → 422 含 `fields`；`GET /api/contact` → 405 `Allow: POST`；`GET /api/unknown` → 404 JSON；请求后 `data/` 无新增/`leads.jsonl`。
-- 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 默认证书仍为 `29367949-cn-hangzhou`（`Status: Associated`/`IsDefault: true`）；本地 `openssl s_client` 验证 `guizhouxinfu.com` 与 `www.guizhouxinfu.com` 返回 SAN 含 `*.guizhouxinfu.com, guizhouxinfu.com` 的证书；`journalctl -u xinfu-site -p warning` 无新告警。
+- 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 默认证书仍为 `29367949-cn-hangzhou`（`Status: Associated`/`IsDefault: true`）；本地 `openssl s_client` 验证 `guizhouxinfu.com` 与 `www.guizhouxinfu.com` 返回 SAN 含 `*.guizhouxinfu.com, guizhouxinfu.com` 的证书；`journalctl -u tessera -p warning` 无新告警。
 - 多站点/新布局本机回环：临时创建 `/mnt/app/website/sites/tmp-test/{site.json,index.js,public/index.html}`（`index.js` 调 `app.static("/", "public")`，host `tmp-test.local`、`default=false`），`curl -H 'Host: tmp-test.local' http://127.0.0.1:8080/` 返回测试内容；删除临时目录并触发重扫，确认 `sites/` 仅 `guizhouxinfu`。
 
 - [ ] **Step 4: 更新 README 验证记录并提交**

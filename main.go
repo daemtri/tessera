@@ -35,21 +35,21 @@ func envBool(key string) bool {
 
 func main() {
 	var (
-		addr        = flag.String("addr", envOr("XF_ADDR", ":8080"), "HTTP 监听地址，例如 :8080")
-		dataDir     = flag.String("data", envOr("XF_DATA_DIR", "data"), "自动 SSL 数据目录（保存证书状态与 ACME 账户密钥）")
-		baseURL     = flag.String("base-url", envOr("XF_BASE_URL", ""), "站点对外访问地址，例如 https://www.example.com（HTTP→HTTPS 重定向使用）")
-		trustProxy  = flag.Bool("trust-proxy", envBool("XF_TRUST_PROXY"), "信任反向代理头（保留兼容）")
+		addr        = flag.String("addr", envOr("TESSERA_ADDR", ":8080"), "HTTP 监听地址，例如 :8080")
+		dataDir     = flag.String("data", envOr("TESSERA_DATA_DIR", "data"), "自动 SSL 数据目录（保存证书状态与 ACME 账户密钥）")
+		baseURL     = flag.String("base-url", envOr("TESSERA_BASE_URL", ""), "站点对外访问地址，例如 https://www.example.com（HTTP→HTTPS 重定向使用）")
+		trustProxy  = flag.Bool("trust-proxy", envBool("TESSERA_TRUST_PROXY"), "信任反向代理头（保留兼容）")
 		showVersion = flag.Bool("version", false, "打印版本号后退出")
 
 		generate   = flag.String("generate", "", "生成静态站点：站点源目录（如 sites/guizhouxinfu）")
 		outDir     = flag.String("out", "", "生成静态站点：输出目录")
-		sitesDir   = flag.String("sites-dir", envOr("XF_SITES_DIR", ""), "站点根目录（覆盖 config.toml 的 [sites].root）")
-		configPath = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
+		sitesDir   = flag.String("sites-dir", envOr("TESSERA_SITES_DIR", ""), "站点根目录（覆盖 config.toml 的 [sites].root）")
+		configPath = flag.String("config", envOr("TESSERA_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")
 	)
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("xinfu-site %s\n", version)
+		fmt.Printf("tessera %s\n", version)
 		return
 	}
 
@@ -108,7 +108,7 @@ func main() {
 			DirectoryURL: sslCfg.ACMEDirectory,
 			Email:        sslCfg.Email,
 			DataDir:      *dataDir,
-			UserAgent:    "xinfu-site/" + version,
+			UserAgent:    "tessera/" + version,
 		}, logger)
 		if err != nil {
 			logger.Error("初始化自动 SSL 失败，已跳过自动 SSL", "err", err)

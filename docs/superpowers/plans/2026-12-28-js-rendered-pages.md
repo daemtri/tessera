@@ -142,7 +142,7 @@ Data         map[string]any `json:"data,omitempty"`
 - `TestGenerateSiteNoPublic`：无 static/public，仅 site.toml + index.js + templates/home.html → 成功，`asset_version` 为哈希值且 `public/` 不存在/为空不影响。
 - `TestGenerateSiteAssetVersionChanges`：修改 static/public 文件后重新生成，`asset_version` 变化。
 - `TestGenerateSiteInvalid` 调整：删除 pages 相关旧用例；保留非法 id/hosts/base_url/syntax/未知字段/保留字段；新增 `pages-rejected`（原 `[[pages]]` 报错）、模板非 `.html` 报错、`templates` 符号链接/特殊文件报错（如平台可）、static 与 public 同输出路径冲突报错、缺少 index.js、失败保留旧输出、输出根权限 0755（非 Windows）。
-- `TestGenerateXinfuSite`：生成真实站点，断言 `site.json`（id/hosts/default/base_url/asset_version/data.Company.Name）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`（7 个模板）、`public/static/css/site.css` 存在；不存在 `public/index.html`、`public/services/index.html`、`public/sitemap.xml`、`public/robots.txt`、`server/`。
+- `TestGenerateExampleSite`：生成真实站点，断言 `site.json`（id/hosts/default/base_url/asset_version/data.Company.Name）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`（7 个模板）、`public/static/css/site.css` 存在；不存在 `public/index.html`、`public/services/index.html`、`public/sitemap.xml`、`public/robots.txt`、`server/`。
 - `TestXinfuPrivacyCopy`（可读源/产物模板）：`templates/privacy.html` 不包含 `href="/contact"`、`提交项目咨询或隐私请求`、`欢迎通过<a href="/contact">`、`通过本网站<a href="/contact">`；包含 `办公地址`/`负责人`；`lib/pages.js` 中 privacy 页面描述不含 `如何收集、使用和保护`，改为不保存表述；`templates/contact.html` 保持无不保存矛盾文案。
 - Xinfu 集成测试（`xinfu_test.go` 或 `server_test.go`）：`generateSite(sites/guizhouxinfu, tempOut)` 生成临时站点，`newTestServer` 提供服务，Host `guizhouxinfu.com`：
   - `/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200，HTML 含对应模板内容/ICP/站点数据；`/contact` 无旧承诺含“不会保存”；`/privacy` 无 `/contact` 表单引导；
@@ -237,7 +237,7 @@ git commit -m "fix: harden site registry loading and runtime lifecycle"
 
 **Files:**
 - Modify: `build.ps1`（默认版本 1.4.0）、`README.md`、`docs`（如需状态记录）
-- Regenerate: `dist/sites/guizhouxinfu/**`, `dist/xinfu-site-*`
+- Regenerate: `dist/sites/guizhouxinfu/**`, `dist/tessera-*`
 
 **Interfaces:**
 - `build.ps1` 默认 `Version = "1.4.0"`；生成新布局站点。
@@ -253,7 +253,7 @@ Expected: 全部 PASS；`dist/sites/guizhouxinfu/` 含 `site.json`、`index.js`�
 
 - [ ] **Step 3: 本地端到端冒烟**
 
-启动 `dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir dist\sites -base-url https://guizhouxinfu.com`，验证：
+启动 `dist\tessera-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir dist\sites -base-url https://guizhouxinfu.com`，验证：
 - `/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200 动态渲染；`/` 含 ICP；`/contact` 无旧承诺含“不会保存”；`/privacy` 无 `/contact` 表单引导；
 - `/nope` 404 且为 `404.html` 模板渲染内容（含“页面未找到”），HEAD 无 body；
 - `/sitemap.xml` 200 XML 6 URL 无 `/404`；`/robots.txt` 200 含 `Disallow: /api/` 与 sitemap 行；
@@ -264,7 +264,7 @@ Expected: 全部 PASS；`dist/sites/guizhouxinfu/` 含 `site.json`、`index.js`�
 - [ ] **Step 4: 提交**
 
 ```bash
-git add build.ps1 README.md dist/sites dist/xinfu-site-*
+git add build.ps1 README.md dist/sites dist/tessera-*
 git commit -m "feat: build and document JS-rendered pages (v1.4.0)"
 ```
 
@@ -273,7 +273,7 @@ git commit -m "feat: build and document JS-rendered pages (v1.4.0)"
 ### Task 5: 部署 v1.4.0 到馨抚 ECS 并验证
 
 **Files:**
-- 远端：`/mnt/app/website/xinfu-site`、`/mnt/app/website/sites/guizhouxinfu/**`、`/mnt/app/website/config.toml`
+- 远端：`/mnt/app/website/tessera`、`/mnt/app/website/sites/guizhouxinfu/**`、`/mnt/app/website/config.toml`
 - 本地：`README.md` 验证记录
 
 **Interfaces:**
@@ -282,7 +282,7 @@ git commit -m "feat: build and document JS-rendered pages (v1.4.0)"
 - [ ] **Step 1: 打包上传**
 
 - 本地确认 `dist/sites/guizhouxinfu` 含新布局（无页面 HTML）；打包 `dist/sites/guizhouxinfu.tar.gz`（顶层 `guizhouxinfu/`）；记录二进制与站点包 SHA256。
-- `ssh_upload` 上传 `dist/xinfu-site-linux-amd64` → `/mnt/app/website/xinfu-site.new`；上传 tar → `/tmp/guizhouxinfu.tar.gz`。
+- `ssh_upload` 上传 `dist/tessera-linux-amd64` → `/mnt/app/website/tessera.new`；上传 tar → `/tmp/guizhouxinfu.tar.gz`。
 
 - [ ] **Step 2: 切换并重启**
 
@@ -295,7 +295,7 @@ git commit -m "feat: build and document JS-rendered pages (v1.4.0)"
 - sitemap/robots：`/sitemap.xml` 200 XML 含 6 页面 URL 不含 `/404`；`/robots.txt` 200 含 `Disallow: /api/` 与 sitemap 行。
 - 静态安全：`/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/templates/home.html`、`/site.json`、`/server/contact.js`、`/static/` 404；`/static/css/site.css` 200 immutable；HTML no-cache。
 - 接口：`POST /api/contact` 合法 200 `XF-...`、非法 422 fields、GET 405 `Allow: POST`、`/api/unknown` 404 JSON；请求前后 `data/` 无新增/`leads.jsonl`。
-- 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 仍为 `29367949-cn-hangzhou`（Associated/IsDefault）；`openssl s_client` 验证 `guizhouxinfu.com`/`www.guizhouxinfu.com` 返回泛域名 SAN 证书；`journalctl -u xinfu-site -p warning` 无新增告警。
+- 自动 SSL：ALB `ListListenerCertificates --ListenerId lsn-5rt44j9d9ib4xkqjse` 仍为 `29367949-cn-hangzhou`（Associated/IsDefault）；`openssl s_client` 验证 `guizhouxinfu.com`/`www.guizhouxinfu.com` 返回泛域名 SAN 证书；`journalctl -u tessera -p warning` 无新增告警。
 - 多站点/热重载（本机回环）：临时创建 `/mnt/app/website/sites/tmp-test/`（`site.json` host `tmp-test.local` default false、`index.js` `app.static("/", "public")` + `app.get("/api/hi", ...)`、可选 templates 渲染测试），未知 Host 重扫发现后返回测试内容；修改 index.js 后约 2 秒热重载生效；删除临时目录并触发重扫后仅剩 `guizhouxinfu`，无警告。
 
 - [ ] **Step 4: 更新 README 验证记录并提交**

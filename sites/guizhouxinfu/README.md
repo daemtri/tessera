@@ -25,7 +25,7 @@
 | 其他 GET/HEAD 路径 | `app.notFound` → `404.html` | 由 `lib/pages.js` 的 notFound 处理器渲染 `404.html` 并返回 HTTP 404 |
 | `/sitemap.xml` | JS 路由 | 输出 6 个页面的 XML sitemap（`application/xml; charset=utf-8`），不含 `/404`、`/api` |
 | `/robots.txt` | JS 路由 | `User-agent: *` / `Allow: /` / `Disallow: /api/` / `Sitemap: <base>/sitemap.xml` |
-| `/api/healthz` | 宿主保留接口 | 返回 `{"ok":true,"service":"xinfu-site","version":"...","time":"..."}`，HTTPS 重定向豁免 |
+| `/api/healthz` | 宿主保留接口 | 返回 `{"ok":true,"service":"tessera","version":"...","time":"..."}`，HTTPS 重定向豁免 |
 | `/api/contact` | JS 路由（`POST`，async） | 由 `lib/contact.js` 校验并写入 SQLite `contact_messages`，返回参考编号；失败返回 500 文案；蜜罐/校验失败不写库；每日清理超过 1 年的记录 |
 
 

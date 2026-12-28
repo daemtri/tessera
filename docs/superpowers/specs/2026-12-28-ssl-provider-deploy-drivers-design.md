@@ -29,7 +29,7 @@ v1.8.0 已把域名与证书目标迁移到站点 `site.toml`，但自动 SSL �
 
 ### 2.1 应用配置 `config.toml`
 
-位置与发现规则不变：默认读可执行文件同目录 `config.toml`（支持 `-config` / `XF_CONFIG` 指定路径）。允许的顶层表只有 `sites` 与 `acme`：
+位置与发现规则不变：默认读可执行文件同目录 `config.toml`（支持 `-config` / `TESSERA_CONFIG` 指定路径）。允许的顶层表只有 `sites` 与 `acme`：
 
 ```toml
 [sites]

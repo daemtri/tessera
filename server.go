@@ -91,7 +91,7 @@ func (s *SiteServer) route(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
-			"service": "xinfu-site",
+			"service": "tessera",
 			"version": s.cfg.Version,
 			"time":    time.Now().Format(time.RFC3339),
 		})

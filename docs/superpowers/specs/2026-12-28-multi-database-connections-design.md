@@ -16,8 +16,8 @@
 ```toml
 [databases.main]
   driver = "sqlite"
-  dsn_env = "XINFU_DB_DSN"                 # 主库/写库 DSN 环境变量
-  read_dsn_envs = ["XINFU_DB_READ_1_DSN", "XINFU_DB_READ_2_DSN"]  # 可选；只读连接 DSN 环境变量列表
+  dsn_env = "LEGACY_DB_DSN"                 # 主库/写库 DSN 环境变量
+  read_dsn_envs = ["LEGACY_DB_READ_1_DSN", "LEGACY_DB_READ_2_DSN"]  # 可选；只读连接 DSN 环境变量列表
   default = true                            # 可选；多连接时指定 app.db 默认连接（最多一个 true）
   max_open_conns = 10
   max_idle_conns = 5
@@ -34,7 +34,7 @@
 - `[database]` 旧格式继续支持（字段同原 `[database]`，可额外使用 `read_dsn_envs`；允许字段为 `driver`、`dsn_env`、`read_dsn_envs`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`），等价于名为 `default` 的默认连接（`default = true`），不允许 `default` 字段。
 - `[database]` 与 `[databases]` 不允许同时出现（生成器报错）。
 - `[databases]` 必须是表且非空；连接名须匹配 `^[a-z][a-z0-9_]{0,31}$`；禁止与 JS 方法/函数属性冲突的保留名：`table`、`raw`、`exec`、`transaction`、`read`、`write`、`connection`、`name`、`length`、`prototype`、`constructor`、`call`、`apply`、`bind`、`arguments`、`caller`、`toString`、`valueOf`、`hasOwnProperty`、`__proto__`。
-- 每个连接字段：`driver`（必填：`mysql|postgres|sqlite`，大小写不敏感规范小写）、`dsn_env`（可选默认 `XINFU_DB_DSN`，环境变量名校验）、`read_dsn_envs`（可选字符串数组，每项为合法环境变量名，非空、无重复）、`max_open_conns`（正整数默认 10）、`max_idle_conns`（非负整数默认 5，不大于 `max_open_conns`）、`conn_max_lifetime`（默认 30m）、`conn_max_idle_time`（默认 5m）、`default`（仅新格式，可选布尔；最多一个 true）。
+- 每个连接字段：`driver`（必填：`mysql|postgres|sqlite`，大小写不敏感规范小写）、`dsn_env`（可选默认 `LEGACY_DB_DSN`，环境变量名校验）、`read_dsn_envs`（可选字符串数组，每项为合法环境变量名，非空、无重复）、`max_open_conns`（正整数默认 10）、`max_idle_conns`（非负整数默认 5，不大于 `max_open_conns`）、`conn_max_lifetime`（默认 30m）、`conn_max_idle_time`（默认 5m）、`default`（仅新格式，可选布尔；最多一个 true）。
 - 默认连接规则：`[database]` 为默认；`[databases]` 仅一个连接且未设置 `default` 时该连接自动成为默认；多个连接时按 `default = true` 指定；多个 `true` 报错；多个连接且均未设置 default 允许存在（此时 `app.db` 无默认连接，只能按名称访问）。
 - 生成 `site.json` 使用新字段 `databases`（映射 name → 脱敏配置，包含 `default`、`dsn_env`、`read_dsn_envs` 等，不含 DSN 值）；不再写旧 `database` 字段。运行时继续兼容读取旧 `site.json` 的 `database` 字段（映射为 `default` 默认连接）；两者同时存在时优先 `databases`。
 - `siteRuntimeMeta` / `runtimeConfig` 传递 `databases`；watch `site.json` 与 registry 重扫比较 `databases`（及兼容旧字段）变化后重建 runtime、关闭旧连接池。
@@ -66,7 +66,7 @@
   - `app.db()`（无参数）返回默认连接；未配置默认连接时抛错 `未配置默认数据库连接，请使用 app.db("名称") 或 app.db.<名称> 访问`；访问不存在的名称抛错 `数据库连接不存在: <name>`；无默认时 `app.db.table` 等代理方法调用抛同样错误，`app.db.read`/`app.db.write` getter 抛同样错误。
   - 连接名/调用名转换：`app.db(name)` 将参数转字符串匹配连接名；`app.db.<name>` 为自有可枚举属性（通过 getter 返回连接对象）。
 - 现有 `app.db` 链式 API、参数化、`where`/`select`/`order`/`limit`/`offset`、终端返回 Promise、已结束操作 `操作已结束` 拒绝、GORM 静默日志、Promise 拒绝原因安全转换、事务提交/回滚/超时/Stop/热重载行为保持。
-- 馨抚站点（当前仅 SQLite 主库、无只读）迁移 `site.toml` 到 `[databases.main]`（`default = true`、`dsn_env = "XINFU_DB_DSN"`）；联系表单逻辑不变，继续使用默认连接 `app.db`。
+- 馨抚站点（当前仅 SQLite 主库、无只读）迁移 `site.toml` 到 `[databases.main]`（`default = true`、`dsn_env = "LEGACY_DB_DSN"`）；联系表单逻辑不变，继续使用默认连接 `app.db`。
 
 ## 4. 测试要求
 
@@ -80,4 +80,4 @@
 ## 5. 交付
 
 - 版本 `1.6.0`，构建三平台二进制与站点产物，更新 README。
-- 部署 ECS：替换二进制与站点包，保留 `XINFU_DB_DSN`/`data/`/`config.toml`/SSL；验证 `/api/healthz` 1.6.0、页面/404/sitemap/robots/静态安全/文案、线上联系表单写入 SQLite、ALB 证书不变；更新 README 线上验证记录并提交推送 `main`。
+- 部署 ECS：替换二进制与站点包，保留 `LEGACY_DB_DSN`/`data/`/`config.toml`/SSL；验证 `/api/healthz` 1.6.0、页面/404/sitemap/robots/静态安全/文案、线上联系表单写入 SQLite、ALB 证书不变；更新 README 线上验证记录并提交推送 `main`。

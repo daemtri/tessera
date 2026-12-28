@@ -1,4 +1,4 @@
-module xinfu.site
+module github.com/daemtri/tessera
 
 go 1.24.0
 

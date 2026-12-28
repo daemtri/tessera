@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 配置文件为应用级 TOML：默认可执行文件同目录 `config.toml`（部署路径 `/mnt/app/website/config.toml`），支持 `-config`/`XF_CONFIG` 指定其他路径；不得把配置文件放到 `/etc`。
+- 配置文件为应用级 TOML：默认可执行文件同目录 `config.toml`（部署路径 `/mnt/app/website/config.toml`），支持 `-config`/`TESSERA_CONFIG` 指定其他路径；不得把配置文件放到 `/etc`。
 - 凭据文件部署时迁移到 `/mnt/app/website/aliyun.env`（0600 root:root），仍只通过环境变量提供 AK/SK，不写进 `config.toml`、仓库或日志。
 - 新依赖仅增加 TOML 解析库 `github.com/BurntSushi/toml`（选择支持 Go 1.24 的版本）；`golang.org/x/crypto` 保持 `v0.48.0`。
 - 单二进制、单进程；不使用外部脚本或 cron。
@@ -373,11 +373,11 @@ Expected: FAIL（`resolveSSLConfig`、`SSLStartupOptions` 未定义）。
 - [ ] **Step 3: 实现 `config.go` 与 `main.go`**
 
 `main.go`：
-- 新增 flag `configPath = flag.String("config", envOr("XF_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")`。
+- 新增 flag `configPath = flag.String("config", envOr("TESSERA_CONFIG", ""), "应用配置文件路径（默认读取可执行文件同目录 config.toml）")`。
 - 保留旧 SSL flags 作为回退；用 `os.Executable()` 取可执行路径；调用 `resolveSSLConfig`。
 - 若 `err != nil`：`logger.Error("加载 SSL 配置失败，跳过自动 SSL", "err", err)`，不退出，`sslMgr` 保持 nil。
 - 若 `source == "config"` 且 `*sslDomain != ""`：记录 Warn 提示忽略旧 `-ssl-domain` 参数。
-- 若返回配置包含 `Certificates` 非空：读取 AK/SK；缺失时 `logger.Error("自动 SSL 需要 ALIBABA_CLOUD_ACCESS_KEY_ID 和 ALIBABA_CLOUD_ACCESS_KEY_SECRET")` 并跳过自动 SSL（不退出）；否则创建 `AliyunClient(ak, sk, cfg.Region)`、`newACMEIssuer(ACMEConfig{DirectoryURL: cfg.ACMEDirectory, Email: cfg.Email, DataDir: *dataDir, UserAgent: "xinfu-site/" + version}, client, logger)`、`newSSLManager(cfg, logger, issuer, client, client)` 并启动协程。
+- 若返回配置包含 `Certificates` 非空：读取 AK/SK；缺失时 `logger.Error("自动 SSL 需要 ALIBABA_CLOUD_ACCESS_KEY_ID 和 ALIBABA_CLOUD_ACCESS_KEY_SECRET")` 并跳过自动 SSL（不退出）；否则创建 `AliyunClient(ak, sk, cfg.Region)`、`newACMEIssuer(ACMEConfig{DirectoryURL: cfg.ACMEDirectory, Email: cfg.Email, DataDir: *dataDir, UserAgent: "tessera/" + version}, client, logger)`、`newSSLManager(cfg, logger, issuer, client, client)` 并启动协程。
 - 启动日志可增加自动 SSL 状态（如 `"auto_ssl_certs", len(cfg.Certificates)`）便于观察。
 
 - [ ] **Step 4: 运行测试确认通过**
@@ -387,11 +387,11 @@ Expected: 全部 PASS。
 
 - [ ] **Step 5: 更新 `README.md`**
 
-- 配置项表格新增 `-config` / `XF_CONFIG`；说明旧 `-ssl-domain`/`-ssl-email`/`-alb-listener-id`/`-ssl-region`/`-ssl-acme-directory` 仅作为无 `config.toml` 时的兼容回退。
+- 配置项表格新增 `-config` / `TESSERA_CONFIG`；说明旧 `-ssl-domain`/`-ssl-email`/`-alb-listener-id`/`-ssl-region`/`-ssl-acme-directory` 仅作为无 `config.toml` 时的兼容回退。
 - 重写自动 SSL 章节：`config.toml` 位置（二进制同目录，不放 `/etc`）、完整字段表、三种模式示例（共享证书、独立证书 `default=true/false`、泛域名 `["主域","*.主域"]` 且说明 `*.` 不含主域）、任意域名数量、每证书单一 `zone`。
 - 说明 ALB 默认证书与扩展（SNI）证书自动维护、先关联后解绑、`previous_cert_identifier` 重试机制、状态 v2 格式与旧格式重签。
 - RAM 权限动作清单加入 `alb:AssociateAdditionalCertificatesWithListener`、`alb:DissociateAdditionalCertificatesFromListener`；说明 ALB 动作资源为 `*` 的原因（资源级授权导致 403）。
-- 凭证环境文件示例路径改为 `<二进制目录>/aliyun.env`（0600），systemd 示例使用该路径；正文提到 `/etc/xinfu-site/aliyun.env` 的地方同步更新。
+- 凭证环境文件示例路径改为 `<二进制目录>/aliyun.env`（0600），systemd 示例使用该路径；正文提到 `/etc/tessera/aliyun.env` 的地方同步更新。
 - 目录结构加入 `config.go` / `config_test.go`；构建示例版本改为 `1.1.0`。
 - 执行：
   Run: `go fmt ./... && go vet ./... && go test ./... -count=1 && .\build.ps1 -Version 1.1.0`
@@ -409,7 +409,7 @@ git commit -m "feat: load config.toml from binary directory (v1.1.0)"
 ### Task 6: 阿里云部署与泛域名证书验证
 
 **Files:**
-- 服务器：`/mnt/app/website/config.toml`、`/mnt/app/website/aliyun.env`、`/mnt/app/website/xinfu-site`、`/mnt/app/website/data/ssl-state.json`、`/etc/systemd/system/xinfu-site.service`
+- 服务器：`/mnt/app/website/config.toml`、`/mnt/app/website/aliyun.env`、`/mnt/app/website/tessera`、`/mnt/app/website/data/ssl-state.json`、`/etc/systemd/system/tessera.service`
 - 云端：RAM 策略 `xinfu-website-ssl`（新版本）、ALB 默认证书
 
 **工具约定：** 阿里云接口使用 `xinfu-aliyun` MCP 的 `AlibabaCloud___CallCLI`/`RunScript`；SSH 使用连接 `c-99c959768e5c`。不把 AK Secret 打印到最终回复。
@@ -435,15 +435,15 @@ git commit -m "feat: load config.toml from binary directory (v1.1.0)"
   zone = "guizhouxinfu.com"
   default = true
   ```
-- 迁移凭证：`cp /etc/xinfu-site/aliyun.env /mnt/app/website/aliyun.env && chmod 600 /mnt/app/website/aliyun.env && chown root:root /mnt/app/website/aliyun.env`（不 `cat` 内容到日志）。
-- 更新 `/etc/systemd/system/xinfu-site.service`：
+- 迁移凭证：`cp /etc/tessera/aliyun.env /mnt/app/website/aliyun.env && chmod 600 /mnt/app/website/aliyun.env && chown root:root /mnt/app/website/aliyun.env`（不 `cat` 内容到日志）。
+- 更新 `/etc/systemd/system/tessera.service`：
   - `EnvironmentFile=/mnt/app/website/aliyun.env`
-  - `ExecStart=/mnt/app/website/xinfu-site -addr 0.0.0.0:8080 -data /mnt/app/website/data -trust-proxy -base-url https://guizhouxinfu.com`（移除 `-ssl-domain`、`-ssl-region`、`-alb-listener-id`）
+  - `ExecStart=/mnt/app/website/tessera -addr 0.0.0.0:8080 -data /mnt/app/website/data -trust-proxy -base-url https://guizhouxinfu.com`（移除 `-ssl-domain`、`-ssl-region`、`-alb-listener-id`）
 - `systemctl daemon-reload`（暂不重启，先完成 Step 3）。
 
 - [ ] **Step 3: Staging 验证泛域名签发（新二进制）**
 
-- 上传 `dist/xinfu-site-linux-amd64` → `/mnt/app/website/xinfu-site.new`，`chmod +x`。
+- 上传 `dist/tessera-linux-amd64` → `/mnt/app/website/tessera.new`，`chmod +x`。
 - 创建临时配置 `/tmp/xinfu-wildcard-staging/config.toml`：
   ```toml
   [acme]
@@ -457,16 +457,16 @@ git commit -m "feat: load config.toml from binary directory (v1.1.0)"
   default = true
   ```
 - 在 ECS 上 `set -a; . /mnt/app/website/aliyun.env; set +a` 后后台启动：
-  `/mnt/app/website/xinfu-site.new -addr 127.0.0.1:18085 -data /tmp/xinfu-wildcard-staging -config /tmp/xinfu-wildcard-staging/config.toml > /tmp/xinfu-wildcard-staging.log 2>&1 &`
+  `/mnt/app/website/tessera.new -addr 127.0.0.1:18085 -data /tmp/xinfu-wildcard-staging -config /tmp/xinfu-wildcard-staging/config.toml > /tmp/xinfu-wildcard-staging.log 2>&1 &`
   等待 `/tmp/xinfu-wildcard-staging/ssl-state.json` 出现（最多 120 秒）；预期日志 `SSL 证书已更新`、`certificate=wildcard-staging`，状态 `version=2` 且 `certificates["wildcard-staging"].cert_identifier` 有值。
 - 通过 MCP 查询 Alidns `DescribeDomainRecords` 确认无 `_acme-challenge` TXT 残留；从状态读取 staging 证书 ID 并调用 CAS `DeleteUserCertificate` 删除；清理临时进程与 `/tmp/xinfu-wildcard-staging*`。
 
 - [ ] **Step 4: 生产部署泛域名证书**
 
-- `mv /mnt/app/website/xinfu-site.new /mnt/app/website/xinfu-site`；`systemctl restart xinfu-site`。
+- `mv /mnt/app/website/tessera.new /mnt/app/website/tessera`；`systemctl restart tessera`。
 - 等待日志出现 `SSL 证书已更新`（`certificate=wildcard`，域名含 `guizhouxinfu.com` 与 `*.guizhouxinfu.com`）；读取 `/mnt/app/website/data/ssl-state.json` 记录新 `cert_identifier`。
 - 确认服务 `active`、`/api/healthz` 返回 `version:1.1.0`；确认 status/权限：`config.toml` 0644、`aliyun.env` 0600、`data` 700、`ssl-state.json`/`acme-account.key` 0600。
-- 确认新服务使用新环境文件正常后，删除旧 `/etc/xinfu-site/aliyun.env` 与空目录 `/etc/xinfu-site`。
+- 确认新服务使用新环境文件正常后，删除旧 `/etc/tessera/aliyun.env` 与空目录 `/etc/tessera`。
 
 - [ ] **Step 5: 端到端验证**
 

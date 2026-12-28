@@ -25,9 +25,9 @@
 
 ## 3. 配置文件（config.toml）
 
-- 位置：默认读取可执行文件所在目录的 `config.toml`（即 `/mnt/app/website/config.toml`）；支持 `-config` 参数（环境变量 `XF_CONFIG`）指定其他路径。
+- 位置：默认读取可执行文件所在目录的 `config.toml`（即 `/mnt/app/website/config.toml`）；支持 `-config` 参数（环境变量 `TESSERA_CONFIG`）指定其他路径。
 - 读取优先级：
-  1. `-config` / `XF_CONFIG` 指定路径（不存在则报错）；
+  1. `-config` / `TESSERA_CONFIG` 指定路径（不存在则报错）；
   2. 否则若可执行文件目录存在 `config.toml`，读取它；
   3. 否则回退到旧的 `-ssl-domain` 单证书参数（向后兼容）；两者都未启用则不开启自动 SSL。
 - 若显式指定了 `-ssl-domain` 且同时存在 `config.toml`，以 `config.toml` 为准并在日志中提示忽略旧参数；实现中通过单一的 SSL 目标构建函数处理。
@@ -189,7 +189,7 @@ type sslALB interface {
   zone = "guizhouxinfu.com"
   default = true
   ```
-- 凭证环境文件从 `/etc/xinfu-site/aliyun.env` 迁移到 `/mnt/app/website/aliyun.env`（`root:root`，0600），避免配置文件/运行凭证继续放在 `/etc`；systemd `EnvironmentFile` 同步更新，旧 `/etc/xinfu-site` 清理。
+- 凭证环境文件从 `/etc/tessera/aliyun.env` 迁移到 `/mnt/app/website/aliyun.env`（`root:root`，0600），避免配置文件/运行凭证继续放在 `/etc`；systemd `EnvironmentFile` 同步更新，旧 `/etc/tessera` 清理。
 - systemd `ExecStart` 移除 `-ssl-domain`、`-ssl-region`、`-alb-listener-id` 等参数（程序自动读取二进制同目录 `config.toml`），保留 `-addr`、`-data`、`-trust-proxy`、`-base-url`。
 - 构建新版本（建议 `1.1.0`）上传并重启；程序检测到旧状态格式/域名变化后自动签发泛域名证书、上传 CAS 并切换 ALB 默认证书。
 - 验证：

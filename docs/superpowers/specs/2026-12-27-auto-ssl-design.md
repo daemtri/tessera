@@ -133,8 +133,8 @@ ALB 动作尽量使用监听资源 ARN 限定到 `xinfu-website-alb` 的 HTTPS �
 
 服务器侧：
 
-- `/etc/xinfu-site/aliyun.env`：`ALIBABA_CLOUD_ACCESS_KEY_ID=...`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET=...`，`root:root`、权限 0600。
-- systemd 服务通过 `EnvironmentFile=/etc/xinfu-site/aliyun.env` 注入环境变量。
+- `/etc/tessera/aliyun.env`：`ALIBABA_CLOUD_ACCESS_KEY_ID=...`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET=...`，`root:root`、权限 0600。
+- systemd 服务通过 `EnvironmentFile=/etc/tessera/aliyun.env` 注入环境变量。
 - AK/SK 不进入仓库、不打印到日志。
 
 ## 7. ALB 与 DNS 部署步骤

@@ -152,10 +152,10 @@ body_class = "page-404"
 ## 5. 静态生成命令
 
 - 在 Go 二进制中增加生成模式：
-  `xinfu-site -generate <siteSourceDir> -out <outputDir>`
+  `tessera -generate <siteSourceDir> -out <outputDir>`
   - 生成成功后退出码 0；模板/配置/文件错误打印错误并以非零退出。
   - 生成模式不加载 AK/SK、不启动 HTTP 服务、不访问网络。
-- `build.ps1` 在构建二进制后遍历 `sites/*`，对每个站点调用 `dist/xinfu-site-windows-amd64.exe -generate sites\<id> -out dist\sites\<id>`。
+- `build.ps1` 在构建二进制后遍历 `sites/*`，对每个站点调用 `dist/tessera-windows-amd64.exe -generate sites\<id> -out dist\sites\<id>`。
 - 现有 `sites/guizhouxinfu/` 由当前 `web/templates`、`web/static`、`content.go` 数据与 `app.go` 页面元数据迁移而来，保持所有页面路径、URL、设计、ICP 页脚不变。
 
 ## 6. 运行时多站点静态服务器
@@ -276,7 +276,7 @@ body_class = "page-404"
 
 - 生产升级 v1.2.0：
   - 构建并生成 `dist/sites/guizhouxinfu/`；
-  - 上传二进制到 `/mnt/app/website/xinfu-site`，上传站点目录到 `/mnt/app/website/sites/guizhouxinfu/`（含 `public/`、`server/`、`site.json`）；
+  - 上传二进制到 `/mnt/app/website/tessera`，上传站点目录到 `/mnt/app/website/sites/guizhouxinfu/`（含 `public/`、`server/`、`site.json`）；
   - `config.toml` 增加 `[sites] root = "sites"`（保留 `[acme]`、`[alb]`、`[[certificates]]`）；
   - `data/` 中旧 `leads.jsonl` 如存在保留不动或注明不再写入；systemd 参数不变（如需要可加 `-sites-dir`）；重启服务。
 - 验证：

@@ -85,7 +85,7 @@ app.get("/api/data", async function (ctx) {
 ```toml
 [database]
 driver = "sqlite"          # mysql | postgres | sqlite，必填
-dsn_env = "XINFU_DB_DSN"   # 可选，默认 XINFU_DB_DSN
+dsn_env = "LEGACY_DB_DSN"   # 可选，默认 LEGACY_DB_DSN
 max_open_conns = 10        # 可选，默认 10
 max_idle_conns = 5         # 可选，默认 5
 conn_max_lifetime = "30m"  # 可选，默认 30m
@@ -93,7 +93,7 @@ conn_max_idle_time = "5m"  # 可选，默认 5m
 ```
 
 - `driver`：仅接受 `mysql`、`postgres`、`sqlite`（大小写不敏感，存储为小写）。
-- `dsn_env`：环境变量名，需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`；缺省为 `XINFU_DB_DSN`。
+- `dsn_env`：环境变量名，需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`；缺省为 `LEGACY_DB_DSN`。
 - `max_open_conns`：正整数，默认 10；`max_idle_conns`：非负整数且不大于 `max_open_conns`，默认 5。
 - `conn_max_lifetime`、`conn_max_idle_time`：Go duration 字符串（如 `30m`、`5m`），非负，默认 `30m`/`5m`。
 - `[database]` 出现未知字段、非法值、非字符串/整数/布尔类型时报错；`site.toml` 顶层其余键仍按现有站点数据处理并应用保留字段冲突检查。
@@ -159,10 +159,10 @@ conn_max_idle_time = "5m"  # 可选，默认 5m
 ```toml
 [database]
 driver = "sqlite"
-dsn_env = "XINFU_DB_DSN"
+dsn_env = "LEGACY_DB_DSN"
 ```
 
-- 生产默认 DSN：`XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（写入服务器环境文件，保持 0600），数据库文件位于已有可写数据目录 `/mnt/app/website/data/`。
+- 生产默认 DSN：`LEGACY_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（写入服务器环境文件，保持 0600），数据库文件位于已有可写数据目录 `/mnt/app/website/data/`。
 - 联系表单使用表 `contact_messages`（SQLite DDL，`CREATE TABLE IF NOT EXISTS`）：
 
 ```sql
@@ -221,5 +221,5 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at
 ## 7. 交付与部署
 
 - 版本 `1.5.0`，构建三平台二进制与 `dist/sites/guizhouxinfu`。
-- 部署 ECS：上传新二进制与站点包，保持 `config.toml` 与 SSL 状态不变；在 `/mnt/app/website/aliyun.env`（或等价 0600 环境文件）追加 `XINFU_DB_DSN`；重启 `xinfu-site`。
+- 部署 ECS：上传新二进制与站点包，保持 `config.toml` 与 SSL 状态不变；在 `/mnt/app/website/aliyun.env`（或等价 0600 环境文件）追加 `LEGACY_DB_DSN`；重启 `tessera`。
 - 线上验证：`/api/healthz` 版本 1.5.0；页面/404/sitemap/robots/静态资源/证书不变；`POST /api/contact` 返回 200 编号并在 SQLite 中查到对应记录（字段一致、无 IP 等额外数据）；蜜罐/非法请求不落库；SQLite 文件权限与 `data/` 目录可写；数据库不可用（或 env 缺失）时静态页面仍 200 而联系接口返回 500 文案；清理任务不会删除新记录；更新 README 验证记录并提交推送 `main`。

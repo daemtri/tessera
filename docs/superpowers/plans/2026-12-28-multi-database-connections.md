@@ -18,7 +18,7 @@
 - Per-request/timer 2s total timeout context applies to all DB attempts/fallback; late host DB results remain ignored; stale-op DB calls reject `操作已结束`.
 - Read operations: `find/first/count/pluck/raw`; write operations: `create/update/delete/exec/transaction`; transactions always primary including reads inside tx.
 - Read fallback: round-robin read pools; try all replicas; all fail/missing env -> WARN log (site, connection, error summary; no SQL params/body) -> primary; primary failure rejects with primary error.
-- New version default `1.6.0`; README/build/deploy updated; production Xinfu uses `[databases.main]` default with unchanged `XINFU_DB_DSN`.
+- New version default `1.6.0`; README/build/deploy updated; production Xinfu uses `[databases.main]` default with unchanged `LEGACY_DB_DSN`.
 - Never log form data/DSN/SQL parameter values; preserve existing contact validation/privacy copy and all v1.5.0 behavior.
 
 ## Review Focus
@@ -41,8 +41,8 @@
 - `SiteSource.Databases map[string]*SiteDatabaseConfig`; `SiteRuntimeMeta.Databases map[string]*SiteDatabaseConfig` (`databases,omitempty`); retain `SiteRuntimeMeta.Database *SiteDatabaseConfig` (`database,omitempty`) for old site.json compatibility; `runtimeConfig.Databases map[string]*SiteDatabaseConfig`; retain `runtimeConfig.Database *SiteDatabaseConfig` legacy for existing runtime tests/internal.
 - `loadSiteSource`: parse either legacy `[database]` (allowed fields + `read_dsn_envs`, reject `default`? legacy treated as default; allow? spec says no default field; reject unknown/default) or `[databases]` map; error if both; validate names regex + reserved; validate defaults (at most one true; single connection gets default true if none; multi none allowed); normalize legacy to `{"default": cfg(Default:true)}`; `database`/`databases` excluded from `Data`. Generate `site.json` with `Databases` (not legacy `Database`).
 - `server.go` runtimeConfig passes `Databases` and legacy `Database`; runtime reuse equality compares both; `siteRuntime.Load` copies both from meta.
-- Migrate `sites/guizhouxinfu/site.toml`: replace `[database]` with `[databases.main]` (`driver="sqlite"`, `dsn_env="XINFU_DB_DSN"`, `default=true`).
-- Tests: update `TestGenerateSiteDatabaseConfig`/`TestGenerateXinfuSite` to `meta.Databases["default"|"main"]`; add multi/read env/default rules/invalid tests (both formats, empty, bad/reserved name, >1 default, bad read env, duplicate read env, legacy default rejection); update registry rescan test to `Databases`; add legacy `site.json.database` watcher/runtime config compatibility test.
+- Migrate `sites/guizhouxinfu/site.toml`: replace `[database]` with `[databases.main]` (`driver="sqlite"`, `dsn_env="LEGACY_DB_DSN"`, `default=true`).
+- Tests: update `TestGenerateSiteDatabaseConfig`/`TestGenerateExampleSite` to `meta.Databases["default"|"main"]`; add multi/read env/default rules/invalid tests (both formats, empty, bad/reserved name, >1 default, bad read env, duplicate read env, legacy default rejection); update registry rescan test to `Databases`; add legacy `site.json.database` watcher/runtime config compatibility test.
 
 - [ ] **Step 1:** Add failing config/generator tests for new formats + legacy + invalid cases + Xinfu migration; run and see RED.
 - [ ] **Step 2:** Implement `sitegen.go` parsing/validation/meta; update `server.go`/`runtime.go` fields and Load; migrate Xinfu `site.toml`; run target tests GREEN.
@@ -89,7 +89,7 @@
 
 **Files:** `build.ps1`, `README.md`, `dist/**`.
 
-- Update default version 1.6.0 and docs for `[databases.<name>]`, legacy compatibility, read/write splitting, callable app.db/explicit handles, fallback/logging, Xinfu migration, pool lifecycle, deployment/env (unchanged XINFU_DB_DSN), tests/local verification.
+- Update default version 1.6.0 and docs for `[databases.<name>]`, legacy compatibility, read/write splitting, callable app.db/explicit handles, fallback/logging, Xinfu migration, pool lifecycle, deployment/env (unchanged LEGACY_DB_DSN), tests/local verification.
 - Run full tests/vet, `.\build.ps1 -Version 1.6.0`; verify dist/sites/guizhouxinfu/site.json has `databases.main` default sanitized and contact works; local multi-connection smoke if useful; update README local verification; commit `feat: build and document multi-database connections (v1.6.0)`.
 
 ---
