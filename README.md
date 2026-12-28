@@ -1,6 +1,6 @@
 # Tessera
 
-Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）或 WebAssembly Component（Wasmtime，WASI Preview 2）编写动态路由、模板页面和定时任务。运行与构建都不依赖 Node.js。
+Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI Preview 2）通过标准 HTTP 入口处理请求（模板与定时任务仅 JS 站点支持）。运行与构建都不依赖 Node.js。
 
 ## 特性
 
@@ -84,7 +84,7 @@ sites/<id>/
 
 - 每个站点拥有独立 worker 线程与 runtime；同一站点的请求与定时任务串行执行，站点间互不影响。
 - 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
-- 新站点目录或未知 Host 会自动触发重扫；删除或失效的站点会移除其路由。
+- 新站点目录或未知 Host 会自动触发重扫；仅当站点目录或 `site.toml` 被删除时才移除其路由。`site.toml` 无效、重载冲突或新 runtime 启动失败时保留旧配置/旧 runtime 并记录 ERROR；首次加载时运行时不健康仍保留该站点 Host 映射并返回 503，配置无效则跳过该站点。
 
 ## 配置
 
@@ -217,14 +217,14 @@ app.notFound(function (ctx) {
 
 ## Wasm 站点运行时
 
-站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 线程中的持久实例里运行，请求间状态保留；trap、超时或热重载后实例销毁并在下一次请求重建。
+站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 线程中的持久实例里运行，请求间状态保留；trap、失败、超时或热重载后实例销毁并在下一次请求重建。
 
 Wasm 站点的 `site.toml` 可额外配置：
 
 ```toml
 [wasm]
 max_memory_bytes = 67108864     # 默认 64 MiB
-fuel = 50000000                 # 可选；未设置则不设 fuel 上限，仍受 runtime_timeout 约束
+fuel = 50000000                 # 可选；始终启用 fuel 计量，未设置时默认 1_000_000_000_000
 
 [wasm.env]                      # 显式注入，不继承宿主环境变量
 APP_ENV = "production"
@@ -233,20 +233,20 @@ APP_ENV = "production"
 mounts = [
   # 相对站点目录；强制只读，writable = true 会报错；路径必须存在且不得越界
   { guest = "/public", path = "site:public", writable = false },
-  # 相对 <data_dir>/sites/<id>/；目录自动创建，可读写
+  # 相对 <data_dir>/sites/<id>/；目录自动创建；默认只读，writable = true 时可写
   { guest = "/data", path = "data:cache", writable = true },
 ]
 ```
 
 标准 WASI Preview 2 能力：
 
-- **`wasi:http`**：通过 `wasi:http/incoming-handler` 接收请求；`wasi:http/outgoing-handler` 可访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验。请求/响应体流式处理并受 1 MiB / 16 MiB 上限约束。
+- **`wasi:http`**：通过 `wasi:http/incoming-handler` 接收请求；`wasi:http/outgoing-handler` 可访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验。请求体由宿主完整读入内存后分发（上限 1 MiB，超出返回 413），Wasm 响应体也在返回前完整收集到内存（上限 16 MiB，超出返回 500）；WASI 流类型仅在组件内部使用。
 - **`wasi:sockets`（默认开放、无限制）**：TCP 连接/监听/接受、UDP 收发与 DNS 解析均可用；不设目标、地址或端口白名单，不拦截回环/私有/链路本地地址；仅保留资源上限与超时保护，不提供原始 IP 包/ICMP。
-- **`wasi:filesystem`（默认不挂载）**：只允许通过 `[wasm.fs].mounts` 显式挂载。`site:<相对路径>` 为只读，`data:<相对路径>` 映射到 `<data_dir>/sites/<id>/` 且可写；`guest` 路径必须以 `/` 开头，禁止 `..`、绝对宿主路径和重复挂载，规范化后必须位于对应根目录内。
-- **`wasi:config/store`（只读）**：将扁平 `[settings]` 暴露给组件。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；写入/删除返回只读错误；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
+- **`wasi:filesystem`（默认不挂载）**：只允许通过 `[wasm.fs].mounts` 显式挂载。`site:<相对路径>` 只读（`writable = true` 报配置错误）；`data:<相对路径>` 映射到 `<data_dir>/sites/<id>/`（目录自动创建），默认只读，仅当显式 `writable = true` 时授予读写权限；`guest` 路径必须以 `/` 开头，禁止 `..`、绝对宿主路径和重复挂载，规范化后必须位于对应根目录内。
+- **`wasi:config/store`（只读）**：绑定 `wasi:config/store@0.2.0-rc.1`，将扁平 `[settings]` 暴露给组件，仅提供 `get` / `get-all` 读取接口。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
-- **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准能力可用；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；不提供 `wasi:cli/terminal-*`。
-- **资源限制**：线性内存受 `max_memory_bytes` 限制；每次调用（含实例化/初始化）受 `runtime_timeout` 与可选 `fuel` 限制；超时返回 504，trap 返回 500，错误不会污染后续请求或其他站点。
+- **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
+- **资源限制**：线性内存受 `max_memory_bytes` 限制；始终启用 fuel 计量，`fuel` 未设置时默认上限 `1_000_000_000_000`（实例化与每个请求前重置为该预算）；实例化/初始化与请求处理受 `runtime_timeout` 限制。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
 
 ## 安全与限制
 
