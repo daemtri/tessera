@@ -1,12 +1,16 @@
 mod acme;
 mod deploy;
 mod dns;
+mod manager;
 mod state;
 mod targets;
 
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use manager::{
+    DEFAULT_CHECK_INTERVAL, DEFAULT_RENEW_BEFORE, SslManager, SslManagerConfig, TargetError,
+};
 pub use targets::{SslTarget, SslTargetsError, collect_targets};
 
 #[derive(Debug, thiserror::Error)]
