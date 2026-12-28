@@ -437,6 +437,11 @@ type runtimeInstance struct {
 	timerCancels map[uint64]*time.Timer
 	nextTimerID  uint64
 	timersClosed bool
+
+	currentOp    *runtimeOperation
+	opsMu        sync.Mutex
+	ops          map[*runtimeOperation]struct{}
+	awaitPromise goja.Callable
 }
 
 func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtimeInstance, error) {
@@ -464,9 +469,13 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 		timerCancels: make(map[uint64]*time.Timer),
+		ops:          make(map[*runtimeOperation]struct{}),
 	}
 	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.installRuntimeConsole()
+	if err := inst.installRuntimeAwaitHelper(); err != nil {
+		return nil, err
+	}
 	if err := inst.installRuntimeApp(); err != nil {
 		return nil, err
 	}
@@ -559,6 +568,7 @@ func (inst *runtimeInstance) stop() {
 		}
 		inst.timersMu.Unlock()
 		close(inst.stopCh)
+		inst.cancelOperations(errRuntimeStopped)
 		inst.vm.Interrupt("stop")
 		select {
 		case <-inst.doneCh:
@@ -603,11 +613,18 @@ func (inst *runtimeInstance) setPhase(phase, detail string) {
 }
 
 func (inst *runtimeInstance) runJS(fn func() (goja.Value, error)) (goja.Value, error) {
+	return inst.runJSWithTimeout(inst.timeout, fn)
+}
+
+func (inst *runtimeInstance) runJSWithTimeout(timeout time.Duration, fn func() (goja.Value, error)) (goja.Value, error) {
+	if timeout <= 0 {
+		return nil, errRuntimeTimeout
+	}
 	inst.vm.ClearInterrupt()
 	var mu sync.Mutex
 	finished := false
 	interrupted := false
-	timer := time.AfterFunc(inst.timeout, func() {
+	timer := time.AfterFunc(timeout, func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if finished {
@@ -1011,13 +1028,7 @@ func (inst *runtimeInstance) handleRoute(handler goja.Callable, w http.ResponseW
 		return
 	}
 	rc := buildRuntimeRequestContext(r, raw)
-	var result runtimeHandlerResult
-	if !inst.call(func() {
-		result = inst.executeHandler(handler, rc)
-	}) {
-		writeRuntimeJSONError(w, http.StatusInternalServerError, "接口处理失败")
-		return
-	}
+	result := inst.executeHandlerOperation(handler, rc)
 	if result.err != nil {
 		if errors.Is(result.err, errRuntimeTimeout) {
 			writeRuntimeJSONError(w, http.StatusGatewayTimeout, "接口处理超时")
@@ -1089,28 +1100,7 @@ func isRuntimeJSONMediaType(header string) bool {
 }
 
 func (inst *runtimeInstance) executeHandler(handler goja.Callable, rc runtimeRequestContext) runtimeHandlerResult {
-	inst.setPhase("request", rc.path)
-	defer inst.setPhase("", "")
-	var resp *runtimeResponse
-	_, err := inst.runJS(func() (goja.Value, error) {
-		ctxObj, err := inst.buildContext(rc)
-		if err != nil {
-			return nil, err
-		}
-		value, err := handler(goja.Undefined(), ctxObj)
-		if err != nil {
-			return nil, err
-		}
-		resp, err = inst.responseFromValue(value)
-		if err != nil {
-			return nil, err
-		}
-		return value, nil
-	})
-	if err != nil {
-		return runtimeHandlerResult{err: err}
-	}
-	return runtimeHandlerResult{resp: resp}
+	return inst.executeHandlerOperation(handler, rc)
 }
 
 func (inst *runtimeInstance) buildContext(rc runtimeRequestContext) (*goja.Object, error) {
