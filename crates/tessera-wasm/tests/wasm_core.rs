@@ -2,6 +2,8 @@ mod common;
 use bytes::Bytes;
 use common::*;
 use http::{Method, StatusCode};
+use std::future::Future;
+use std::task::{Context, Waker};
 use tessera_runtime::RuntimeError;
 
 #[tokio::test]
@@ -221,6 +223,66 @@ fn check_wasm_component_accepts_fixture_and_rejects_bad_inputs() {
         tessera_wasm::check_wasm_component(&wrong_export),
         Err(tessera_wasm::WasmError::MissingExport(_))
     ));
+
+    // An unversioned interface instance export must be rejected.
+    let unversioned = dir.path().join("unversioned.wasm");
+    std::fs::write(
+        &unversioned,
+        r#"(component
+            (core module $m (func (export "handle")))
+            (core instance $i (instantiate $m))
+            (func $h (canon lift (core func $i "handle")))
+            (instance $inst (export "handle" (func $h)))
+            (export "wasi:http/incoming-handler" (instance $inst))
+        )"#,
+    )
+    .unwrap();
+    let result = tessera_wasm::check_wasm_component(&unversioned);
+    assert!(
+        matches!(result, Err(tessera_wasm::WasmError::MissingExport(_))),
+        "unversioned: {result:?}"
+    );
+
+    // Non-patch-versioned names are not valid component interface exports.
+    let no_patch = dir.path().join("no-patch.wasm");
+    std::fs::write(
+        &no_patch,
+        r#"(component
+            (core module $m (func (export "handle")))
+            (core instance $i (instantiate $m))
+            (func $h (canon lift (core func $i "handle")))
+            (instance $inst (export "handle" (func $h)))
+            (export "wasi:http/incoming-handler@0.2" (instance $inst))
+        )"#,
+    )
+    .unwrap();
+    let result = tessera_wasm::check_wasm_component(&no_patch);
+    assert!(
+        matches!(
+            result,
+            Err(tessera_wasm::WasmError::MissingExport(_))
+                | Err(tessera_wasm::WasmError::Compile(_))
+        ),
+        "no-patch: {result:?}"
+    );
+
+    // A versioned interface exporting `handle` with the wrong signature must fail.
+    let bad_signature = dir.path().join("bad-signature.wasm");
+    std::fs::write(
+        &bad_signature,
+        r#"(component
+            (core module $m (func (export "handle")))
+            (core instance $i (instantiate $m))
+            (func $h (canon lift (core func $i "handle")))
+            (instance $inst (export "handle" (func $h)))
+            (export "wasi:http/incoming-handler@0.2.0" (instance $inst))
+        )"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        tessera_wasm::check_wasm_component(&bad_signature),
+        Err(tessera_wasm::WasmError::MissingExport(_))
+    ));
 }
 
 #[tokio::test]
@@ -279,6 +341,65 @@ async fn memory_limit_is_enforced_without_killing_host() {
             runtime.shutdown();
         }
     }
+}
+
+#[tokio::test]
+async fn guest_exit_maps_to_failed_and_rebuilds_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path());
+    let runtime = tessera_wasm::spawn_wasm_runtime(cfg(dir.path(), 2000)).unwrap();
+    let first = runtime
+        .handle(req(Method::GET, "/counter", ""))
+        .await
+        .unwrap();
+    assert_eq!(&first.body[..], b"1");
+    let err = runtime
+        .handle(req(Method::GET, "/exit", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Failed(_)), "{err:?}");
+    let rebuilt = runtime
+        .handle(req(Method::GET, "/counter", ""))
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.status, StatusCode::OK);
+    // Instance state was reset by the rebuild after guest exit.
+    assert_eq!(&rebuilt.body[..], b"1");
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_drains_requests_queued_before_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path());
+    let runtime = tessera_wasm::spawn_wasm_runtime(cfg(dir.path(), 100)).unwrap();
+    assert_eq!(
+        runtime
+            .handle(req(Method::GET, "/", ""))
+            .await
+            .unwrap()
+            .status,
+        StatusCode::OK
+    );
+
+    let mut hang = Box::pin(runtime.handle(req(Method::GET, "/hang", "")));
+    let mut queued = Box::pin(runtime.handle(req(Method::GET, "/", "")));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    // Poll once: each handle() sends its command and then waits for the reply.
+    assert!(hang.as_mut().poll(&mut cx).is_pending());
+    assert!(queued.as_mut().poll(&mut cx).is_pending());
+    // Queue order is now: /hang Request, / Request, Shutdown.
+    runtime.shutdown();
+
+    let first = hang.await.unwrap_err();
+    assert!(matches!(first, RuntimeError::Timeout));
+    let second = queued.await.unwrap();
+    assert_eq!(second.status, StatusCode::OK);
+    assert_eq!(second.body, Bytes::from_static(b"hello from wasm"));
+
+    let after = runtime.handle(req(Method::GET, "/", "")).await;
+    assert!(matches!(after, Err(RuntimeError::Unavailable(_))));
 }
 
 #[test]

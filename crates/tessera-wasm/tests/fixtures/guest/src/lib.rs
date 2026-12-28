@@ -33,6 +33,10 @@ impl wasi::exports::http::incoming_handler::Guest for Guest {
             None => (path_with_query, String::new()),
         };
 
+        if path == "/exit" {
+            wasi::cli::exit::exit(Ok(()));
+            return;
+        }
         if path == "/trap" {
             unreachable!("guest trap requested");
         }

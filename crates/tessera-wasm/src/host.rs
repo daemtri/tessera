@@ -12,7 +12,7 @@ use http_body_util::BodyExt as _;
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tokio::sync::oneshot;
 use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::{Component, Linker, Resource};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::p2 as wasi_p2;
 use wasmtime_wasi_http::WasiHttpView as _;
@@ -26,7 +26,7 @@ use crate::{WasmConfig, WasmError};
 
 const DEFAULT_FUEL: u64 = 1_000_000_000_000;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
-const INCOMING_HANDLER_EXPORT: &str = "wasi:http/incoming-handler@0.2.0";
+const INCOMING_HANDLER_INTERFACE: &str = "wasi:http/incoming-handler@";
 
 static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
 
@@ -95,38 +95,90 @@ fn missing_export(message: impl Into<String>) -> WasmError {
     WasmError::MissingExport(message.into())
 }
 
-fn find_incoming_handler(component: &Component, engine: &Engine) -> Option<ComponentItem> {
-    if let Some((item, _)) = component.get_export(None, INCOMING_HANDLER_EXPORT) {
-        return Some(item);
+fn is_incoming_handler_export(name: &str) -> bool {
+    let Some(version) = name.strip_prefix(INCOMING_HANDLER_INTERFACE) else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    if parts.next() != Some("0") || parts.next() != Some("2") {
+        return false;
     }
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn find_incoming_handler(component: &Component, engine: &Engine) -> Option<ComponentItem> {
     component
         .component_type()
         .exports(engine)
-        .find(|(name, _)| {
-            name.strip_prefix("wasi:http/incoming-handler@")
-                .is_some_and(|version| version == "0.2" || version.starts_with("0.2."))
-                || *name == "wasi:http/incoming-handler"
-        })
+        .find(|(name, _)| is_incoming_handler_export(name))
         .map(|(_, export)| export.ty)
 }
 
-fn validate_exports(component: &Component, engine: &Engine) -> Result<(), WasmError> {
+fn project_handle(
+    component: &Component,
+    engine: &Engine,
+) -> Result<wasmtime::component::types::ComponentFunc, WasmError> {
     let Some(item) = find_incoming_handler(component, engine) else {
         return Err(missing_export(
-            "component does not export wasi:http/incoming-handler@0.2.x",
+            "component does not export wasi:http/incoming-handler@0.2.<numeric>",
         ));
     };
-    match item {
-        ComponentItem::ComponentInstance(instance) => match instance.get_export(engine, "handle") {
-            Some(export) if matches!(export.ty, ComponentItem::ComponentFunc(_)) => Ok(()),
+    let ComponentItem::ComponentInstance(instance) = item else {
+        return Err(missing_export(
+            "wasi:http/incoming-handler export is not an interface instance",
+        ));
+    };
+    match instance.get_export(engine, "handle") {
+        Some(export) => match export.ty {
+            ComponentItem::ComponentFunc(func) => Ok(func),
             _ => Err(missing_export(
-                "wasi:http/incoming-handler export is missing callable `handle`",
+                "wasi:http/incoming-handler export has a non-function `handle`",
             )),
         },
-        _ => Err(missing_export(
-            "wasi:http/incoming-handler export is not an interface instance",
+        None => Err(missing_export(
+            "wasi:http/incoming-handler export is missing callable `handle`",
         )),
     }
+}
+
+fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
+    let mut linker = Linker::new(engine);
+    wasi_p2::add_to_linker_async(&mut linker)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI imports: {err:#}")))?;
+    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP imports: {err:#}")))?;
+    Ok(linker)
+}
+
+fn validate_exports(component: &Component, engine: &Engine) -> Result<(), WasmError> {
+    let handle = project_handle(component, engine)?;
+    let linker = build_linker(engine)?;
+    let instance_pre = linker
+        .instantiate_pre(component)
+        .map_err(|err| WasmError::Load(format!("component imports cannot be linked: {err:#}")))?;
+    let pre = ProxyPre::<HostState>::new(instance_pre).map_err(|err| {
+        missing_export(format!(
+            "component does not satisfy wasi:http/proxy ABI: {err:#}"
+        ))
+    })?;
+    // Type-check the exported `handle` against the exact signature the host
+    // bindings expect, so offline `check` agrees with instantiation.
+    use wasmtime_wasi_http::p2::bindings::exports::wasi::http::incoming_handler::{
+        IncomingRequest, ResponseOutparam,
+    };
+    handle
+        .typecheck::<(Resource<IncomingRequest>, Resource<ResponseOutparam>), ()>(
+            &pre.instance_pre().instance_type(),
+        )
+        .map_err(|err| {
+            missing_export(format!(
+                "wasi:http/incoming-handler::handle has an incompatible signature: {err:#}"
+            ))
+        })?;
+    Ok(())
 }
 
 fn compile_and_validate(engine: &Engine, bytes: &[u8]) -> Result<Component, WasmError> {
@@ -150,11 +202,7 @@ pub(crate) fn check_component(path: &Path) -> Result<(), WasmError> {
 }
 
 fn build_pre(engine: &Engine, component: &Component) -> Result<ProxyPre<HostState>, WasmError> {
-    let mut linker: Linker<HostState> = Linker::new(engine);
-    wasi_p2::add_to_linker_async(&mut linker)
-        .map_err(|err| WasmError::Load(format!("failed to add WASI imports: {err:#}")))?;
-    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
-        .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP imports: {err:#}")))?;
+    let linker = build_linker(engine)?;
     let instance_pre = linker
         .instantiate_pre(component)
         .map_err(|err| WasmError::Load(format!("failed to pre-instantiate component: {err:#}")))?;
@@ -409,12 +457,11 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
     let (tx, rx) = mpsc::channel::<Command>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_thread = shutdown.clone();
     let thread_name = format!("tessera-wasm-{site_id}");
 
     std::thread::Builder::new()
         .name(thread_name)
-        .spawn(move || run_worker(config, rx, init_tx, shutdown_thread))
+        .spawn(move || run_worker(config, rx, init_tx))
         .map_err(|err| WasmError::Runtime(format!("failed to spawn wasm worker: {err}")))?;
 
     match init_rx.recv() {
@@ -440,7 +487,6 @@ fn run_worker(
     config: WasmConfig,
     rx: mpsc::Receiver<Command>,
     init_tx: mpsc::SyncSender<Result<(), WasmError>>,
-    shutdown: Arc<AtomicBool>,
 ) {
     let engine = match shared_engine() {
         Ok(engine) => engine,
@@ -498,9 +544,6 @@ fn run_worker(
     let _ = init_tx.send(Ok(()));
 
     loop {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
         let command = match rx.recv() {
             Ok(command) => command,
             Err(_) => break,
@@ -510,6 +553,8 @@ fn run_worker(
                 let result = process_request(&rt, &mut loaded, *req, &config, &engine, &pre);
                 let _ = reply.send(result);
             }
+            // Requests queued before Shutdown are drained above; stop only
+            // once the ordered Shutdown sentinel is reached.
             Command::Shutdown => break,
         }
     }
