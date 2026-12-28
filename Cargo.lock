@@ -4290,6 +4290,7 @@ dependencies = [
  "http",
  "serde_json",
  "tempfile",
+ "tessera-proxy",
  "tessera-runtime",
  "tessera-template",
  "thiserror 2.0.27",
@@ -4345,7 +4346,9 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "tempfile",
+ "tessera-proxy",
  "thiserror 2.0.27",
+ "tokio",
 ]
 
 [[package]]

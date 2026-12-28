@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use tessera_proxy::ProxyTableBuilder;
 use tokio::runtime::Runtime;
 use turso::Value as SqlValue;
 
@@ -25,6 +26,7 @@ pub(crate) struct HostState {
     pub(crate) route: RefCell<String>,
     pub(crate) database: Option<JsDatabaseConfig>,
     pub(crate) db_runtime: Option<Rc<Runtime>>,
+    pub(crate) proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
 }
 
 impl HostState {
@@ -33,6 +35,7 @@ impl HostState {
         site_dir: PathBuf,
         phase: Phase,
         database: Option<JsDatabaseConfig>,
+        proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
     ) -> Self {
         let db_runtime = database.as_ref().and_then(|_| {
             tokio::runtime::Builder::new_current_thread()
@@ -48,6 +51,7 @@ impl HostState {
             route: RefCell::new(String::new()),
             database,
             db_runtime,
+            proxy_builder,
         }
     }
 }
@@ -491,6 +495,47 @@ pub(crate) fn native_db_delete(
     Ok(JsValue::undefined())
 }
 
+pub(crate) fn native_proxy(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(pattern) = arg_string(args, 0) else {
+        return Err(boa_engine::JsNativeError::typ()
+            .with_message("app.proxy 需要 pattern 与配置对象")
+            .into());
+    };
+    let Some(raw) = arg_string(args, 1) else {
+        return Err(boa_engine::JsNativeError::typ()
+            .with_message("app.proxy 需要 pattern 与配置对象")
+            .into());
+    };
+    let Some(state) = context.get_data::<HostState>() else {
+        return Err(boa_engine::JsNativeError::error()
+            .with_message("proxy registration is not initialized")
+            .into());
+    };
+    if state.phase.get() != Phase::Loading {
+        return Err(boa_engine::JsNativeError::error()
+            .with_message("代理规则必须在加载阶段注册")
+            .into());
+    }
+    let value: JsonValue = serde_json::from_str(&raw).map_err(|_| {
+        boa_engine::JsNativeError::error().with_message("app.proxy 配置无法解析")
+    })?;
+    let result = {
+        let mut slot = state.proxy_builder.borrow_mut();
+        let builder = slot.as_mut().ok_or_else(|| {
+            boa_engine::JsNativeError::error().with_message("代理表已关闭")
+        })?;
+        builder.register(&pattern, value).map_err(|err| {
+            boa_engine::JsNativeError::error().with_message(err.to_string())
+        })
+    };
+    result?;
+    Ok(JsValue::undefined())
+}
+
 pub(crate) fn install_natives(context: &mut Context) -> JsResult<()> {
     context.register_global_builtin_callable(
         js_string!("__tessera_native_log"),
@@ -516,6 +561,11 @@ pub(crate) fn install_natives(context: &mut Context) -> JsResult<()> {
         js_string!("__tessera_native_db_delete"),
         3,
         NativeFunction::from_fn_ptr(native_db_delete),
+    )?;
+    context.register_global_builtin_callable(
+        js_string!("__tessera_native_proxy"),
+        2,
+        NativeFunction::from_fn_ptr(native_proxy),
     )?;
     Ok(())
 }

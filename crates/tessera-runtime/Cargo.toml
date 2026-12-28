@@ -12,7 +12,9 @@ http.workspace = true
 httpdate.workspace = true
 mime_guess.workspace = true
 percent-encoding.workspace = true
+tessera-proxy = { path = "../tessera-proxy" }
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

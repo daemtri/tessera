@@ -11,6 +11,7 @@ bytes.workspace = true
 http.workspace = true
 serde_json.workspace = true
 turso.workspace = true
+tessera-proxy = { path = "../tessera-proxy" }
 tessera-runtime = { path = "../tessera-runtime" }
 tessera-template = { path = "../tessera-template" }
 thiserror.workspace = true

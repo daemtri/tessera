@@ -5,6 +5,7 @@ use boa_engine::{
     Source, context::ContextBuilder, job::SimpleJobExecutor, js_string,
 };
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tessera_proxy::{ProxyTable, ProxyTableBuilder};
 use tessera_runtime::{
     RuntimeError, RuntimeRequest, RuntimeResponse, StaticError, StaticFiles, StaticMount,
 };
@@ -26,7 +28,7 @@ use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
 
 const PRELUDE_JS: &str = r###"
-(function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete) {
+(function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete, nativeProxy) {
   var ROUTE_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
   var routes = {};
   for (var ri = 0; ri < ROUTE_METHODS.length; ri++) {
@@ -586,6 +588,55 @@ const PRELUDE_JS: &str = r###"
     }
   }
 
+  function proxyValueTypeError(path) {
+    return new Error(path + " 包含不支持的值类型（仅支持纯配置值，不支持函数等）");
+  }
+
+  function validateProxyConfigValue(value, path, depth, state) {
+    if (depth > 64) {
+      throw new Error(path + " 嵌套过深或包含循环引用");
+    }
+    state.nodes += 1;
+    if (state.nodes > 10000) {
+      throw new Error(path + " 配置项过多");
+    }
+    if (value === null) {
+      return;
+    }
+    var valueType = typeof value;
+    if (valueType === "string" || valueType === "boolean") {
+      return;
+    }
+    if (valueType === "number") {
+      if (!Number.isFinite(value)) {
+        throw proxyValueTypeError(path);
+      }
+      return;
+    }
+    if (valueType !== "object") {
+      throw proxyValueTypeError(path);
+    }
+    if (state.stack.indexOf(value) !== -1) {
+      throw new Error(path + " 嵌套过深或包含循环引用");
+    }
+    state.stack.push(value);
+    try {
+      if (Array.isArray(value)) {
+        for (var i = 0; i < value.length; i++) {
+          validateProxyConfigValue(value[i], path + "[" + i + "]", depth + 1, state);
+        }
+      } else {
+        var keys = Object.keys(value);
+        for (var k = 0; k < keys.length; k++) {
+          var key = keys[k];
+          validateProxyConfigValue(value[key], path + "." + key, depth + 1, state);
+        }
+      }
+    } finally {
+      state.stack.pop();
+    }
+  }
+
   function boot(configJson) {
     var config = JSON.parse(configJson);
     app = {};
@@ -669,6 +720,28 @@ const PRELUDE_JS: &str = r###"
       }
       timers.push({ info: { kind: "cron", expr: expr }, handler: handler });
     };
+    app.proxy = function (pattern, config) {
+      if (!loading) {
+        throw new Error("代理规则必须在加载阶段注册");
+      }
+      if (typeof pattern !== "string") {
+        throw new TypeError("app.proxy 需要 pattern 与配置对象");
+      }
+      if (config === null || typeof config !== "object" || Array.isArray(config)) {
+        throw new TypeError("app.proxy 配置必须是对象");
+      }
+      validateProxyConfigValue(config, "app.proxy 配置", 0, { nodes: 0, stack: [] });
+      var raw;
+      try {
+        raw = JSON.stringify(config);
+      } catch (err) {
+        throw new Error("app.proxy 配置序列化失败");
+      }
+      if (typeof raw !== "string") {
+        throw new Error("app.proxy 配置序列化失败");
+      }
+      nativeProxy(pattern, raw);
+    };
 
     global.app = app;
     global.console = makeConsole();
@@ -699,12 +772,14 @@ const PRELUDE_JS: &str = r###"
 
   global.__tessera_boot = boot;
 })(globalThis, __tessera_native_log, __tessera_native_resolve_module,
-   __tessera_native_db_exec, __tessera_native_db_create, __tessera_native_db_delete);
+   __tessera_native_db_exec, __tessera_native_db_create, __tessera_native_db_delete,
+   __tessera_native_proxy);
 delete globalThis.__tessera_native_log;
 delete globalThis.__tessera_native_resolve_module;
 delete globalThis.__tessera_native_db_exec;
 delete globalThis.__tessera_native_db_create;
 delete globalThis.__tessera_native_db_delete;
+delete globalThis.__tessera_native_proxy;
 "###;
 
 #[derive(Debug, Clone)]
@@ -726,6 +801,7 @@ pub(crate) struct JsEngine {
     templates: TemplateSet,
     static_files: Option<StaticFiles>,
     timers: Vec<Timer>,
+    proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
 }
 
 enum JobRunOutcome {
@@ -833,6 +909,9 @@ impl JsEngine {
             .map_err(|err| {
                 LoadError::Load(format!("failed to create js context: {}", error_text(&err)))
             })?;
+        let proxy_builder = Rc::new(RefCell::new(Some(ProxyTableBuilder::new(
+            config.site_id.clone(),
+        ))));
         let mut engine = Self {
             context,
             executor,
@@ -840,6 +919,7 @@ impl JsEngine {
             templates,
             static_files: None,
             timers: Vec::new(),
+            proxy_builder,
         };
         engine.configure_limits();
 
@@ -854,6 +934,7 @@ impl JsEngine {
             root.clone(),
             Phase::Loading,
             engine.config.database.clone(),
+            engine.proxy_builder.clone(),
         ));
         engine.eval_prelude()?;
         engine.boot(&root, &entry_path)?;
@@ -900,6 +981,15 @@ impl JsEngine {
             return Err(load_timeout_error(&engine.config.site_id));
         }
         Ok(engine)
+    }
+
+    pub(crate) fn take_proxy_table(&mut self) -> Arc<ProxyTable> {
+        let builder = self
+            .proxy_builder
+            .borrow_mut()
+            .take()
+            .expect("proxy builder is available after load");
+        builder.finish()
     }
 
     fn eval_prelude(&mut self) -> Result<(), LoadError> {

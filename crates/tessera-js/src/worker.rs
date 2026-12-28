@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
+use tessera_proxy::ProxyTable;
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tokio::sync::oneshot;
 
@@ -28,6 +29,7 @@ struct Inner {
 pub(crate) struct JsHandle {
     inner: Arc<Inner>,
     tx: mpsc::Sender<JsCommand>,
+    proxy_table: Arc<ProxyTable>,
 }
 
 fn execute_command(engine: &mut JsEngine, command: JsCommand) -> bool {
@@ -44,7 +46,7 @@ fn execute_command(engine: &mut JsEngine, command: JsCommand) -> bool {
 pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
     let site_id = config.site_id.clone();
     let (tx, rx) = mpsc::channel::<JsCommand>();
-    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), JsError>>(1);
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<Arc<ProxyTable>, JsError>>(1);
     let thread_name = format!("tessera-js-{site_id}");
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_thread = shutdown.clone();
@@ -53,8 +55,9 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
         .name(thread_name)
         .spawn(move || {
             let mut engine = match JsEngine::load(config) {
-                Ok(engine) => {
-                    let _ = init_tx.send(Ok(()));
+                Ok(mut engine) => {
+                    let proxy_table = engine.take_proxy_table();
+                    let _ = init_tx.send(Ok(proxy_table));
                     engine
                 }
                 Err(err) => {
@@ -96,9 +99,13 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
         .map_err(|err| JsError::Io(format!("failed to spawn js worker: {err}")))?;
 
     match init_rx.recv() {
-        Ok(Ok(())) => {
+        Ok(Ok(proxy_table)) => {
             let inner = Arc::new(Inner { site_id, shutdown });
-            Ok(Arc::new(JsHandle { inner, tx }))
+            Ok(Arc::new(JsHandle {
+                inner,
+                tx,
+                proxy_table,
+            }))
         }
         Ok(Err(err)) => Err(err),
         Err(_) => Err(JsError::Runtime(
@@ -132,7 +139,20 @@ impl SiteRuntime for JsHandle {
     }
 
     fn shutdown(&self) {
+        self.stop_background();
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(JsCommand::Shutdown);
+    }
+
+    fn proxy_table(&self) -> Option<Arc<ProxyTable>> {
+        Some(self.proxy_table.clone())
+    }
+
+    fn start_background(&self, handle: &tokio::runtime::Handle) {
+        self.proxy_table.start_health(handle);
+    }
+
+    fn stop_background(&self) {
+        self.proxy_table.stop_health();
     }
 }

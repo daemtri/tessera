@@ -51,4 +51,12 @@ pub enum RuntimeError {
 pub trait SiteRuntime: Send + Sync {
     async fn handle(&self, req: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError>;
     fn shutdown(&self);
+
+    fn proxy_table(&self) -> Option<std::sync::Arc<tessera_proxy::ProxyTable>> {
+        None
+    }
+
+    fn start_background(&self, _handle: &tokio::runtime::Handle) {}
+
+    fn stop_background(&self) {}
 }
