@@ -23,6 +23,8 @@ pub struct StaticMount {
 pub enum StaticError {
     #[error("invalid static mount: {0}")]
     InvalidMount(String),
+    #[error("static file too large: {0} bytes")]
+    TooLarge(u64),
     #[error("static file I/O error: {0}")]
     Io(String),
 }
@@ -116,6 +118,16 @@ impl StaticFiles {
 
     /// Serve a static file request, returning `None` when no mount matches.
     pub fn serve(&self, req: &RuntimeRequest) -> Result<Option<RuntimeResponse>, StaticError> {
+        self.serve_with_limit(req, None)
+    }
+
+    /// Serve a static file request, rejecting files whose metadata length exceeds
+    /// `max_bytes` before reading any file contents (including for `HEAD`).
+    pub fn serve_with_limit(
+        &self,
+        req: &RuntimeRequest,
+        max_bytes: Option<u64>,
+    ) -> Result<Option<RuntimeResponse>, StaticError> {
         let raw_path = req.uri.path();
         // Never let percent-encoded slashes turn into path separators.
         if raw_path
@@ -196,6 +208,11 @@ impl StaticFiles {
             return Ok(None);
         };
         let len = meta.len();
+        if let Some(max_bytes) = max_bytes
+            && len > max_bytes
+        {
+            return Err(StaticError::TooLarge(len));
+        }
         let modified = meta
             .modified()
             .map_err(|e| StaticError::Io(e.to_string()))?

@@ -245,6 +245,36 @@ async fn render_details_static_methods_timer_errors_and_validation() {
 }
 
 #[tokio::test]
+async fn oversized_static_file_is_rejected_for_get_and_head() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("public")).unwrap();
+    std::fs::write(dir.path().join("public/small.txt"), "ok").unwrap();
+    let big = std::fs::File::create(dir.path().join("public/big.bin")).unwrap();
+    big.set_len((16 << 20) + 1).unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        "app.static(\"/static\", \"public\");",
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 2000)).unwrap();
+    let small = runtime
+        .handle(get(runtime.as_ref(), "/static/small.txt"))
+        .await
+        .unwrap();
+    assert_eq!(small.status, http::StatusCode::OK);
+    assert_eq!(&small.body[..], b"ok");
+    for method in [Method::GET, Method::HEAD] {
+        let resp = runtime
+            .handle(rt(method, "/static/big.bin", ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(&resp.body[..], "接口处理失败".as_bytes());
+    }
+    runtime.shutdown();
+}
+
+#[tokio::test]
 async fn timer_timeout_does_not_kill_worker() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

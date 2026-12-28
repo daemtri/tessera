@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, StaticFiles, StaticMount};
+use tessera_runtime::{
+    RuntimeError, RuntimeRequest, RuntimeResponse, StaticError, StaticFiles, StaticMount,
+};
 use tessera_template::{RenderBase, TemplateSet};
 use time::OffsetDateTime;
 
@@ -1262,7 +1264,8 @@ impl JsEngine {
 
     fn serve_static(&self, req: &RuntimeRequest, route: &str) -> Option<RuntimeResponse> {
         let static_files = self.static_files.as_ref()?;
-        match static_files.serve(req) {
+        let max_bytes = u64::try_from(self.config.max_response_body).ok();
+        match static_files.serve_with_limit(req, max_bytes) {
             Ok(Some(resp)) => {
                 if resp.body.len() > self.config.max_response_body {
                     tracing::error!(
@@ -1275,6 +1278,14 @@ impl JsEngine {
                 Some(resp)
             }
             Ok(None) => None,
+            Err(StaticError::TooLarge(_)) => {
+                tracing::error!(
+                    site = %self.config.site_id,
+                    route = %route,
+                    "js static response body exceeded limit"
+                );
+                Some(response::handler_error_response(false))
+            }
             Err(err) => {
                 tracing::error!(
                     site = %self.config.site_id,

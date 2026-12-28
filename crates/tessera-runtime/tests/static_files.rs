@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use tessera_runtime::{RuntimeRequest, StaticFiles, StaticMount};
+use tessera_runtime::{RuntimeRequest, StaticError, StaticFiles, StaticMount};
 
 fn req(method: Method, uri: &str, extra: &[(&str, &str)]) -> RuntimeRequest {
     let mut headers = HeaderMap::new();
@@ -565,4 +565,44 @@ fn symlink_escaping_site_is_rejected() {
             "symlink escape must not serve {uri}: {result:?}"
         );
     }
+}
+
+#[test]
+fn size_limit_rejects_oversized_files_before_reading_for_get_and_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path();
+    std::fs::create_dir_all(site.join("public")).unwrap();
+    std::fs::write(site.join("public/big.txt"), "0123456789").unwrap();
+    let files = StaticFiles::new(
+        site,
+        &[StaticMount {
+            prefix: "/static".into(),
+            dir: "public".into(),
+        }],
+    )
+    .unwrap();
+
+    for method in [Method::GET, Method::HEAD] {
+        let err = files
+            .serve_with_limit(&req(method.clone(), "/static/big.txt", &[]), Some(9))
+            .unwrap_err();
+        assert!(
+            matches!(err, StaticError::TooLarge(10)),
+            "{method} got {err:?}"
+        );
+    }
+
+    let exact = files
+        .serve_with_limit(&req(Method::GET, "/static/big.txt", &[]), Some(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exact.status, StatusCode::OK);
+    assert_eq!(exact.body, Bytes::from_static(b"0123456789"));
+    let head = files
+        .serve_with_limit(&req(Method::HEAD, "/static/big.txt", &[]), Some(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty());
+    assert_eq!(head.headers.get("content-length").unwrap(), "10");
 }
