@@ -1,5 +1,6 @@
 //! Boa-based JavaScript site runtime.
 
+mod builtins;
 mod check;
 mod context;
 mod module;

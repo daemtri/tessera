@@ -28,7 +28,7 @@ use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
 
 const PRELUDE_JS: &str = r###"
-(function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete, nativeProxy) {
+(function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete, nativeProxy, nativeLoadBuiltin) {
   var ROUTE_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
   var routes = {};
   for (var ri = 0; ri < ROUTE_METHODS.length; ri++) {
@@ -43,6 +43,7 @@ const PRELUDE_JS: &str = r###"
   var generation = 0;
   var responseTag = Symbol("tessera.response");
   var moduleCache = Object.create(null);
+  var builtinCache = Object.create(null);
   var app = null;
 
   function hasOwn(obj, key) {
@@ -169,7 +170,16 @@ const PRELUDE_JS: &str = r###"
         throw new TypeError("require path must be a non-empty string");
       }
       if (spec.indexOf("./") !== 0 && spec.indexOf("../") !== 0) {
-        throw new Error("require only supports relative ./ and ../ paths");
+        if (hasOwn(builtinCache, spec)) {
+          return builtinCache[spec];
+        }
+        var builtin = nativeLoadBuiltin(spec);
+        if (builtin === null || (typeof builtin !== "object" && typeof builtin !== "function")) {
+          throw new Error("invalid builtin module");
+        }
+        deepFreeze(builtin);
+        builtinCache[spec] = builtin;
+        return builtin;
       }
       if (spec.indexOf("\\") !== -1 || spec.indexOf("\0") !== -1 ||
           spec.indexOf("?") !== -1 || spec.indexOf("#") !== -1) {
@@ -773,13 +783,14 @@ const PRELUDE_JS: &str = r###"
   global.__tessera_boot = boot;
 })(globalThis, __tessera_native_log, __tessera_native_resolve_module,
    __tessera_native_db_exec, __tessera_native_db_create, __tessera_native_db_delete,
-   __tessera_native_proxy);
+   __tessera_native_proxy, __tessera_load_builtin);
 delete globalThis.__tessera_native_log;
 delete globalThis.__tessera_native_resolve_module;
 delete globalThis.__tessera_native_db_exec;
 delete globalThis.__tessera_native_db_create;
 delete globalThis.__tessera_native_db_delete;
 delete globalThis.__tessera_native_proxy;
+delete globalThis.__tessera_load_builtin;
 "###;
 
 #[derive(Debug, Clone)]

@@ -197,6 +197,19 @@ pub(crate) fn native_resolve_module(
     Ok(JsValue::from(JsString::from(payload.to_string())))
 }
 
+pub(crate) fn native_load_builtin(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(name) = arg_string(args, 0) else {
+        return Err(boa_engine::JsNativeError::typ()
+            .with_message("builtin module name must be a string")
+            .into());
+    };
+    crate::builtins::load(&name, context)
+}
+
 pub(crate) fn native_log(
     _this: &JsValue,
     args: &[JsValue],
@@ -546,6 +559,11 @@ pub(crate) fn install_natives(context: &mut Context) -> JsResult<()> {
         js_string!("__tessera_native_resolve_module"),
         2,
         NativeFunction::from_fn_ptr(native_resolve_module),
+    )?;
+    context.register_global_builtin_callable(
+        js_string!("__tessera_load_builtin"),
+        1,
+        NativeFunction::from_fn_ptr(native_load_builtin),
     )?;
     context.register_global_builtin_callable(
         js_string!("__tessera_native_db_exec"),
