@@ -4,7 +4,8 @@ use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LAST_MODIFIED,
+    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    LAST_MODIFIED,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
@@ -70,7 +71,8 @@ impl StaticFiles {
             }
 
             let rel = Path::new(&mount.dir);
-            if rel.is_absolute()
+            if mount.dir.contains(['\\', '\0'])
+                || rel.is_absolute()
                 || rel
                     .components()
                     .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
@@ -89,6 +91,17 @@ impl StaticFiles {
                     mount.dir
                 )));
             }
+            if dir_canon == site_canon {
+                return Err(StaticError::InvalidMount(
+                    "dir must not be the site root; server files are never exposed".into(),
+                ));
+            }
+            if is_server_directory(&site_canon, &dir_canon) {
+                return Err(StaticError::InvalidMount(format!(
+                    "dir must not expose server files: {}",
+                    mount.dir
+                )));
+            }
             let dir = cap_std::fs::Dir::open_ambient_dir(&dir_canon, cap_std::ambient_authority())
                 .map_err(|e| StaticError::InvalidMount(format!("open dir {}: {e}", mount.dir)))?;
             resolved.push(ResolvedMount {
@@ -104,6 +117,14 @@ impl StaticFiles {
     /// Serve a static file request, returning `None` when no mount matches.
     pub fn serve(&self, req: &RuntimeRequest) -> Result<Option<RuntimeResponse>, StaticError> {
         let raw_path = req.uri.path();
+        // Never let percent-encoded slashes turn into path separators.
+        if raw_path
+            .as_bytes()
+            .windows(3)
+            .any(|w| w[0] == b'%' && w[1] == b'2' && matches!(w[2], b'f' | b'F'))
+        {
+            return Ok(None);
+        }
         let decoded = percent_encoding::percent_decode_str(raw_path)
             .decode_utf8()
             .map_err(|_| ())
@@ -138,6 +159,14 @@ impl StaticFiles {
         if rel.is_empty() {
             candidates.push("index.html".to_string());
         } else {
+            if Path::new(rel).components().any(|c| {
+                matches!(
+                    c,
+                    Component::Prefix(_) | Component::RootDir | Component::ParentDir
+                )
+            }) {
+                return Ok(None);
+            }
             candidates.push(rel.to_string());
             candidates.push(format!("{rel}/index.html"));
             candidates.push(format!("{rel}.html"));
@@ -199,17 +228,22 @@ impl StaticFiles {
         };
         headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache));
 
-        let if_none_match = req
-            .headers
-            .get(IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                v.split(',').map(str::trim).any(|token| {
-                    token == "*" || token == etag || token.strip_prefix("W/") == Some(etag.as_str())
+        let not_modified = if let Some(value) = req.headers.get(IF_NONE_MATCH) {
+            value
+                .to_str()
+                .ok()
+                .map(|v| {
+                    v.split(',').map(str::trim).any(|token| {
+                        token == "*"
+                            || token == etag
+                            || token.strip_prefix("W/") == Some(etag.as_str())
+                    })
                 })
-            })
-            .unwrap_or(false);
-        if if_none_match {
+                .unwrap_or(false)
+        } else {
+            if_modified_since_not_modified(req, modified.duration_since(UNIX_EPOCH).ok())
+        };
+        if not_modified {
             return Ok(Some(RuntimeResponse {
                 status: StatusCode::NOT_MODIFIED,
                 headers,
@@ -256,13 +290,54 @@ impl StaticFiles {
     }
 }
 
+fn if_modified_since_not_modified(
+    req: &RuntimeRequest,
+    modified_since_epoch: Option<std::time::Duration>,
+) -> bool {
+    let Some(modified) = modified_since_epoch else {
+        return false;
+    };
+    let parsed = req
+        .headers
+        .get(IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| httpdate::parse_http_date(v.trim()).ok());
+    let Some(ims) = parsed else {
+        return false;
+    };
+    let Ok(ims_since_epoch) = ims.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    modified.as_secs() <= ims_since_epoch.as_secs()
+}
+
+fn is_server_directory(site_canon: &Path, dir_canon: &Path) -> bool {
+    let Ok(rel) = dir_canon.strip_prefix(site_canon) else {
+        return true;
+    };
+    let Some(Component::Normal(first)) = rel.components().next() else {
+        return true;
+    };
+    let Some(name) = first.to_str() else {
+        return false;
+    };
+    let name = name.trim_end_matches(['.', ' ']);
+    ["site.toml", "index.js", "index.wasm", "lib", "templates"]
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+}
+
 /// Walk every component without following symlinks. Any symlink (whether it
 /// points inside or outside the mount) is refused; cap-std still guards the
 /// subsequent open against races and escaping paths.
 fn is_contained_regular_file(dir: &cap_std::fs::Dir, candidate: &str) -> Result<bool, StaticError> {
     let path = Path::new(candidate);
     let components: Vec<Component<'_>> = path.components().collect();
-    if components.is_empty() {
+    if components.is_empty()
+        || components
+            .iter()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
         return Ok(false);
     }
     let mut prefix = std::path::PathBuf::new();

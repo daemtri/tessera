@@ -177,10 +177,12 @@ fn traversal_encodings_are_rejected() {
     for uri in [
         "/static/../secret.txt",
         "/static/%2e%2e/secret.txt",
+        "/static/%2e%2e/%2e%2e/etc/passwd",
         "/static/a%2f..%2fsecret.txt",
         "/static/..%5csecret.txt",
         "/static/%00ok.txt",
         "/static/%ff",
+        "/static/C:/secret.txt",
     ] {
         assert!(
             files.serve(&req(Method::GET, uri, &[])).unwrap().is_none(),
@@ -297,6 +299,14 @@ fn invalid_mounts_are_rejected() {
             prefix: "/static".into(),
             dir: "outside.txt".into(),
         },
+        StaticMount {
+            prefix: "/static".into(),
+            dir: "public\\x".into(),
+        },
+        StaticMount {
+            prefix: "/static".into(),
+            dir: "C:foo".into(),
+        },
     ];
     for mount in bad {
         assert!(
@@ -316,6 +326,200 @@ fn invalid_mounts_are_rejected() {
         },
     ];
     assert!(StaticFiles::new(site, &duplicate).is_err());
+}
+
+#[test]
+fn percent_encoded_slash_is_rejected_even_when_target_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path();
+    std::fs::create_dir_all(site.join("public/a")).unwrap();
+    std::fs::write(site.join("public/a/b"), "nested").unwrap();
+    let files = StaticFiles::new(
+        site,
+        &[StaticMount {
+            prefix: "/static".into(),
+            dir: "public".into(),
+        }],
+    )
+    .unwrap();
+
+    assert!(
+        files
+            .serve(&req(Method::GET, "/static/a%2fb", &[]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        files
+            .serve(&req(Method::GET, "/static/a%2Fb", &[]))
+            .unwrap()
+            .is_none()
+    );
+    let ok = files
+        .serve(&req(Method::GET, "/static/a/b", &[]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok.body, Bytes::from_static(b"nested"));
+}
+
+#[test]
+fn server_files_are_never_served_from_root_mounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path();
+    std::fs::create_dir_all(site.join("public")).unwrap();
+    std::fs::create_dir_all(site.join("lib")).unwrap();
+    std::fs::create_dir_all(site.join("templates")).unwrap();
+    std::fs::write(site.join("site.toml"), "id = \"x\"").unwrap();
+    std::fs::write(site.join("index.js"), "module.exports = {}").unwrap();
+    std::fs::write(site.join("lib/secret.js"), "secret").unwrap();
+    std::fs::write(site.join("templates/page.html"), "secret").unwrap();
+    std::fs::write(site.join("public/ok.txt"), "ok").unwrap();
+
+    for dir in [".", "", "./", "lib", "templates"] {
+        assert!(
+            StaticFiles::new(
+                site,
+                &[StaticMount {
+                    prefix: "/".into(),
+                    dir: dir.into(),
+                }]
+            )
+            .is_err(),
+            "mount dir {dir:?} must be rejected"
+        );
+    }
+
+    // A non-root public mount still works, including at the root URL prefix.
+    let files = StaticFiles::new(
+        site,
+        &[StaticMount {
+            prefix: "/".into(),
+            dir: "public".into(),
+        }],
+    )
+    .unwrap();
+    let r = files
+        .serve(&req(Method::GET, "/ok.txt", &[]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.body, Bytes::from_static(b"ok"));
+    assert!(
+        files
+            .serve(&req(Method::GET, "/site.toml", &[]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        files
+            .serve(&req(Method::GET, "/index.js", &[]))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn if_modified_since_returns_304() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path();
+    std::fs::create_dir_all(site.join("public")).unwrap();
+    std::fs::write(site.join("public/hello.txt"), "hi").unwrap();
+    let files = StaticFiles::new(
+        site,
+        &[StaticMount {
+            prefix: "/static".into(),
+            dir: "public".into(),
+        }],
+    )
+    .unwrap();
+    let first = files
+        .serve(&req(Method::GET, "/static/hello.txt", &[]))
+        .unwrap()
+        .unwrap();
+    let last_modified = first
+        .headers
+        .get("last-modified")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let not_modified = files
+        .serve(&req(
+            Method::GET,
+            "/static/hello.txt",
+            &[("if-modified-since", &last_modified)],
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
+    assert!(not_modified.body.is_empty());
+
+    let future_date = httpdate::fmt_http_date(
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+    );
+    let future = files
+        .serve(&req(
+            Method::GET,
+            "/static/hello.txt",
+            &[("if-modified-since", &future_date)],
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(future.status, StatusCode::NOT_MODIFIED);
+
+    let old = files
+        .serve(&req(
+            Method::GET,
+            "/static/hello.txt",
+            &[("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.status, StatusCode::OK);
+    assert_eq!(old.body, Bytes::from_static(b"hi"));
+
+    let invalid = files
+        .serve(&req(
+            Method::GET,
+            "/static/hello.txt",
+            &[("if-modified-since", "not-a-date")],
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(invalid.status, StatusCode::OK);
+
+    // If-None-Match takes precedence when both are present.
+    let etag = first
+        .headers
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let precedence = files
+        .serve(&req(
+            Method::GET,
+            "/static/hello.txt",
+            &[
+                ("if-none-match", "\"other\""),
+                ("if-modified-since", &last_modified),
+            ],
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(precedence.status, StatusCode::OK);
+    let matched = files
+        .serve(&req(
+            Method::GET,
+            "/static/hello.txt",
+            &[
+                ("if-none-match", &etag),
+                ("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT"),
+            ],
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(matched.status, StatusCode::NOT_MODIFIED);
 }
 
 #[test]
