@@ -50,9 +50,7 @@ type AppConfig struct {
 
 type SSLConfig struct {
 	Email         string
-	Region        string
 	ACMEDirectory string
-	ALBListenerID string
 	DataDir       string
 	Version       string
 	Certificates  []SSLCertTarget
@@ -61,7 +59,6 @@ type SSLConfig struct {
 func (c AppSSLConfig) toSSLConfig(dataDir, version string, targets []SSLCertTarget) SSLConfig {
 	return SSLConfig{
 		Email:         c.Email,
-		Region:        defaultSSLRegion,
 		ACMEDirectory: c.ACMEDirectory,
 		DataDir:       dataDir,
 		Version:       version,

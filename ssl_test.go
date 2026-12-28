@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,6 +47,7 @@ type fakeIssuer struct {
 	calls     atomic.Int32
 	zone      string
 	domains   []string
+	dnsCalls  []dnsProvider
 	cert      IssuedCertificate
 	err       error
 	errByJoin map[string]error
@@ -55,6 +57,7 @@ func (f *fakeIssuer) Issue(ctx context.Context, dns dnsProvider, zone string, do
 	f.calls.Add(1)
 	f.zone = zone
 	f.domains = append([]string(nil), domains...)
+	f.dnsCalls = append(f.dnsCalls, dns)
 	if err, ok := f.errByJoin[strings.Join(domains, ",")]; ok {
 		return IssuedCertificate{}, err
 	}
@@ -991,6 +994,205 @@ func TestAdditionalCertDissociateWaitTimeoutRetainsPreviousForRetry(t *testing.T
 	}
 	if alb.hasCert("api-old-cn-hangzhou") || !alb.hasCert("api-new-cn-hangzhou") {
 		t.Fatalf("alb certs = %#v", alb.certs)
+	}
+}
+
+type fakeMultiALB struct {
+	mu          sync.Mutex
+	listeners   map[string][]ListenerCertificate
+	listCalls   map[string]int
+	updated     map[string]string
+	associates  []string
+	dissociates []string
+}
+
+func newFakeMultiALB(defaults map[string]string) *fakeMultiALB {
+	f := &fakeMultiALB{listeners: map[string][]ListenerCertificate{}, listCalls: map[string]int{}, updated: map[string]string{}}
+	for listener, certID := range defaults {
+		f.listeners[listener] = []ListenerCertificate{{CertificateID: certID, IsDefault: true, Status: "Associated"}}
+	}
+	return f
+}
+
+func (f *fakeMultiALB) ListListenerCertificates(ctx context.Context, listenerID string) ([]ListenerCertificate, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls[listenerID]++
+	return append([]ListenerCertificate(nil), f.listeners[listenerID]...), nil
+}
+
+func (f *fakeMultiALB) UpdateListenerAttribute(ctx context.Context, listenerID, certIdentifier string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updated[listenerID] = certIdentifier
+	f.listeners[listenerID] = []ListenerCertificate{{CertificateID: certIdentifier, IsDefault: true, Status: "Associated"}}
+	return nil
+}
+
+func (f *fakeMultiALB) AssociateAdditionalCertificatesWithListener(ctx context.Context, listenerID string, certIdentifiers []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range certIdentifiers {
+		f.associates = append(f.associates, listenerID+":"+id)
+		f.listeners[listenerID] = append(f.listeners[listenerID], ListenerCertificate{CertificateID: id, Status: "Associated"})
+	}
+	return nil
+}
+
+func (f *fakeMultiALB) DissociateAdditionalCertificatesFromListener(ctx context.Context, listenerID string, certIdentifiers []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range certIdentifiers {
+		f.dissociates = append(f.dissociates, listenerID+":"+id)
+	}
+	return nil
+}
+
+func TestManagerMultipleALBListenersIndependent(t *testing.T) {
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"cert-one", "cert-two"}}
+	alb := newFakeMultiALB(map[string]string{"lsn-test": "old-one", "lsn-two": "old-two"})
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	deployer := newAliyunALBDeployer(certs, alb, log)
+	deployer.now = func() time.Time { return testNow }
+	targetOne := defaultTarget()
+	targetTwo := defaultTarget()
+	targetTwo.SiteID = "siteb"
+	targetTwo.Name = "two"
+	targetTwo.Domains = []string{"two.example.com"}
+	targetTwo.Deploy.ListenerID = "lsn-two"
+	cfg := SSLConfig{DataDir: t.TempDir(), Certificates: []SSLCertTarget{targetOne, targetTwo}}
+	m := newSSLManager(cfg, log, issuer,
+		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
+	m.now = func() time.Time { return testNow }
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if alb.updated["lsn-test"] != "cert-one" || alb.updated["lsn-two"] != "cert-two" {
+		t.Fatalf("updated = %#v", alb.updated)
+	}
+	for listener, want := range map[string]string{"lsn-test": "cert-one", "lsn-two": "cert-two"} {
+		if alb.listCalls[listener] == 0 {
+			t.Fatalf("listener %s was not queried", listener)
+		}
+		cert, ok := findListenerCert(alb.listeners[listener], want)
+		if !ok || !cert.IsDefault {
+			t.Fatalf("listener %s certs = %#v", listener, alb.listeners[listener])
+		}
+	}
+}
+
+func TestManagerSelectsProviderAndDeployerPerTarget(t *testing.T) {
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}}
+	certs := &fakeCertStore{certIDs: []string{"alias-cert"}}
+	alb := newFakeALB("old-cert")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	aliyunDeployer := newAliyunALBDeployer(certs, alb, log)
+	aliyunDeployer.now = func() time.Time { return testNow }
+	dataDir := t.TempDir()
+	localDeployer := newLocalDeployer(dataDir)
+	aliDNSP := &fakeDNS{}
+	dnspodDNS := &fakeDNS{}
+	targetALB := defaultTarget()
+	targetLocal := localTestTarget()
+	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetALB, targetLocal}}
+	m := newSSLManager(cfg, log, issuer,
+		func(name string) (dnsProvider, error) {
+			if name == "aliyun" {
+				return aliDNSP, nil
+			}
+			return dnspodDNS, nil
+		},
+		func(target SSLCertTarget) (certificateDeployer, error) {
+			if target.Deploy.Driver == "aliyun-alb" {
+				return aliyunDeployer, nil
+			}
+			return localDeployer, nil
+		})
+	m.now = func() time.Time { return testNow }
+
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if len(issuer.dnsCalls) != 2 || issuer.dnsCalls[0] != aliDNSP || issuer.dnsCalls[1] != dnspodDNS {
+		t.Fatalf("dnsCalls = %#v", issuer.dnsCalls)
+	}
+	if len(certs.names) != 1 || certs.names[0] != "guizhouxinfu-website-20261227T090000Z" {
+		t.Fatalf("CAS uploads = %#v", certs.names)
+	}
+	if alb.updatedCert != "alias-cert" || alb.listenerID != "lsn-test" {
+		t.Fatalf("ALB update = %q listener=%q", alb.updatedCert, alb.listenerID)
+	}
+	st := mustLoadState(t, m)
+	localID := localCertFingerprint("CERT")
+	if got := st.Certificates["guizhouxinfu/local"]; got.CertIdentifier != localID {
+		t.Fatalf("local state = %#v, want %q", got, localID)
+	}
+	if err := localDeployer.Validate(context.Background(), targetLocal, localID); err != nil {
+		t.Fatalf("local files invalid: %v", err)
+	}
+}
+
+func TestManagerMissingCredsIsolatedPerTarget(t *testing.T) {
+	cert := IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}
+	issuer := &fakeIssuer{cert: cert}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	env := map[string]string{
+		"TENCENTCLOUD_SECRET_ID":  "id",
+		"TENCENTCLOUD_SECRET_KEY": "secret",
+	}
+	getenv := func(key string) string { return env[key] }
+	dataDir := t.TempDir()
+	targetALB := defaultTarget()
+	targetLocal := localTestTarget()
+	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{targetALB, targetLocal}}
+	m := newSSLManager(cfg, log, issuer, newDNSProviderResolver(getenv), newDeployerResolver(dataDir, getenv, log))
+	m.now = func() time.Time { return testNow }
+
+	err := m.ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "guizhouxinfu/website") || !strings.Contains(err.Error(), "ALIBABA_CLOUD_ACCESS_KEY_ID") {
+		t.Fatalf("ensure error = %v", err)
+	}
+	st := mustLoadState(t, m)
+	if _, ok := st.Certificates["guizhouxinfu/website"]; ok {
+		t.Fatalf("aliyun target should not be saved: %#v", st.Certificates)
+	}
+	if got := st.Certificates["guizhouxinfu/local"]; got.CertIdentifier != localCertFingerprint("CERT") {
+		t.Fatalf("local target should succeed independently: %#v", st.Certificates)
+	}
+}
+
+func TestManagerLocalMissingFilesReissues(t *testing.T) {
+	target := localTestTarget()
+	dataDir := t.TempDir()
+	issuer := &fakeIssuer{cert: IssuedCertificate{CertPEM: "CERT", KeyPEM: "KEY", NotAfter: testNow.Add(90 * 24 * time.Hour), IssuedAt: testNow}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	deployer := newLocalDeployer(dataDir)
+	cfg := SSLConfig{DataDir: dataDir, Certificates: []SSLCertTarget{target}}
+	m := newSSLManager(cfg, log, issuer,
+		func(string) (dnsProvider, error) { return &fakeDNS{}, nil },
+		func(SSLCertTarget) (certificateDeployer, error) { return deployer, nil })
+	m.now = func() time.Time { return testNow }
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+	if issuer.calls.Load() != 1 {
+		t.Fatalf("issuer calls = %d, want 1", issuer.calls.Load())
+	}
+	certPath := filepath.Join(dataDir, "certs", "guizhouxinfu", "local", "fullchain.pem")
+	if err := os.Remove(certPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ensure(context.Background()); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if issuer.calls.Load() != 2 {
+		t.Fatalf("issuer calls = %d, want 2 after missing local cert", issuer.calls.Load())
+	}
+	if err := deployer.Validate(context.Background(), target, localCertFingerprint("CERT")); err != nil {
+		t.Fatalf("local cert not restored: %v", err)
 	}
 }
 
