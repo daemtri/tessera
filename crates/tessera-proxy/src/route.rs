@@ -3,27 +3,32 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 
 use crate::balance::RouteBalancer;
+use crate::client::ProxyClient;
 use crate::config::ProxyConfig;
+use crate::error;
+use crate::forward;
+use crate::headers;
 
 pub struct ProxyRoute {
     pub(crate) site_id: String,
     pub(crate) config: ProxyConfig,
     pub(crate) balancer: RouteBalancer,
+    pub(crate) client: ProxyClient,
 }
 
 impl ProxyRoute {
     pub(crate) fn new(site_id: String, config: ProxyConfig) -> Self {
         let balancer = RouteBalancer::new(config.upstreams.clone(), config.load_balancer);
+        let client = ProxyClient::new(&config);
         Self {
             site_id,
             config,
             balancer,
+            client,
         }
     }
 
@@ -31,13 +36,13 @@ impl ProxyRoute {
         &self.config.pattern
     }
 
-    pub async fn handle(self: Arc<Self>, _req: Request, _peer_ip: Option<IpAddr>) -> Response {
-        let mut response = Response::new(Body::from("Bad Gateway"));
-        *response.status_mut() = StatusCode::BAD_GATEWAY;
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        response
+    pub async fn handle(self: Arc<Self>, req: Request, peer_ip: Option<IpAddr>) -> Response {
+        if headers::is_upgrade_request(req.headers()) {
+            if !self.config.websocket {
+                return error::upgrade_required();
+            }
+            return error::error_response(&self.config.error_response);
+        }
+        forward::handle_normal(self, req, peer_ip).await
     }
 }

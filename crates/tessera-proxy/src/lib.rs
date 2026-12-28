@@ -1,7 +1,12 @@
 //! Reverse proxy engine for JS sites registered through `app.proxy`.
 
 mod balance;
+mod body;
+mod client;
 mod config;
+mod error;
+mod forward;
+mod headers;
 mod path;
 mod route;
 mod table;
