@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wasi = "0.14.7"
+wit-bindgen = "0.57.1"

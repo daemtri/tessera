@@ -1,9 +1,19 @@
 use std::io::{Read, Write as _};
 
-
 use wasi::http::types::{
-    Fields, IncomingBody, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
+    Fields, IncomingBody, IncomingRequest, Method, OutgoingBody, OutgoingRequest, OutgoingResponse,
+    ResponseOutparam, Scheme,
 };
+use wasi::sockets::network::{ErrorCode as SocketError, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress};
+use wasi::sockets::udp::OutgoingDatagram;
+
+mod config_store {
+    wit_bindgen::generate!({
+        path: "wit",
+        world: "fixture:host/config-imports",
+        generate_all,
+    });
+}
 
 wasi::http::proxy::export!(Guest);
 
@@ -44,6 +54,162 @@ impl wasi::exports::http::incoming_handler::Guest for Guest {
             loop {
                 std::hint::spin_loop();
             }
+        }
+
+        if path == "/args" {
+            let args = wasi::cli::environment::get_arguments();
+            respond(response_out, 200, "text/plain", args.join(",").as_bytes());
+            return;
+        }
+
+        if path == "/stdin" {
+            let stdin = wasi::cli::stdin::get_stdin();
+            let data = stdin.blocking_read(16).unwrap_or_default();
+            respond(response_out, 200, "text/plain", &data);
+            return;
+        }
+
+        if path == "/env" {
+            let key = query_param(&query, "key").unwrap_or_default();
+            let value = wasi::cli::environment::get_environment()
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            respond(response_out, 200, "text/plain", value.as_bytes());
+            return;
+        }
+
+        if path == "/settings" {
+            if method_str != "GET" {
+                respond(
+                    response_out,
+                    405,
+                    "text/plain",
+                    b"config store is read-only",
+                );
+                return;
+            }
+            match query_param(&query, "key") {
+                Some(key) => match config_store::wasi::config::store::get(&key) {
+                    Ok(Some(value)) => {
+                        respond(response_out, 200, "text/plain", value.as_bytes());
+                    }
+                    Ok(None) => {
+                        respond(response_out, 200, "text/plain", b"");
+                    }
+                    Err(err) => {
+                        let message = format!("config get error: {err:?}");
+                        respond(response_out, 500, "text/plain", message.as_bytes());
+                    }
+                },
+                None => match config_store::wasi::config::store::get_all() {
+                    Ok(mut pairs) => {
+                        pairs.sort();
+                        let text = pairs
+                            .into_iter()
+                            .map(|(k, v)| format!("{k}={v}\n"))
+                            .collect::<String>();
+                        respond(response_out, 200, "text/plain", text.as_bytes());
+                    }
+                    Err(err) => {
+                        let message = format!("config get-all error: {err:?}");
+                        respond(response_out, 500, "text/plain", message.as_bytes());
+                    }
+                },
+            }
+            return;
+        }
+
+        if path == "/read-public" {
+            let file = query_param(&query, "file").unwrap_or_default();
+            match read_preopened("/public", &file) {
+                Ok(data) => respond(response_out, 200, "text/plain", &data),
+                Err(err) => {
+                    let message = format!("read failed: {err}");
+                    respond(response_out, 403, "text/plain", message.as_bytes());
+                }
+            }
+            return;
+        }
+
+        if path == "/write-data" {
+            let file = query_param(&query, "file").unwrap_or_else(|| "out.txt".to_string());
+            let body = read_body(&request);
+            match write_preopened("/data", &file, &body) {
+                Ok(()) => respond(response_out, 200, "text/plain", &body),
+                Err(err) => {
+                    let message = format!("write failed: {err}");
+                    respond(response_out, 403, "text/plain", message.as_bytes());
+                }
+            }
+            return;
+        }
+
+        if path == "/write-site" {
+            let body = read_body(&request);
+            match write_preopened("/public", "out.txt", &body) {
+                Ok(()) => respond(response_out, 200, "text/plain", b"written"),
+                Err(err) => {
+                    let message = format!("write failed: {err}");
+                    respond(response_out, 403, "text/plain", message.as_bytes());
+                }
+            }
+            return;
+        }
+
+        if path == "/tcp" {
+            match handle_tcp(&query) {
+                Ok(data) => respond(response_out, 200, "application/octet-stream", &data),
+                Err(err) => {
+                    let message = format!("tcp failed: {err}");
+                    respond(response_out, 502, "text/plain", message.as_bytes());
+                }
+            }
+            return;
+        }
+
+        if path == "/udp" {
+            match handle_udp(&query) {
+                Ok(data) => respond(response_out, 200, "application/octet-stream", &data),
+                Err(err) => {
+                    let message = format!("udp failed: {err}");
+                    respond(response_out, 502, "text/plain", message.as_bytes());
+                }
+            }
+            return;
+        }
+
+        if path == "/outgoing" {
+            match handle_outgoing(&query) {
+                Ok((status, data)) => {
+                    respond(response_out, status, "application/octet-stream", &data)
+                }
+                Err(err) => {
+                    let message = format!("outgoing failed: {err}");
+                    respond(response_out, 502, "text/plain", message.as_bytes());
+                }
+            }
+            return;
+        }
+
+        if path == "/stdio" {
+            let bytes = query_param(&query, "bytes")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let chunk = vec![b'o'; 4096.min(bytes.max(1))];
+            let stdout = wasi::cli::stdout::get_stdout();
+            let stderr = wasi::cli::stderr::get_stderr();
+            let mut remaining = bytes;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                let _ = stdout.blocking_write_and_flush(&chunk[..n]);
+                let _ = stderr.blocking_write_and_flush(&chunk[..n]);
+                remaining -= n;
+            }
+            let text = format!("wrote {bytes}");
+            respond(response_out, 200, "text/plain", text.as_bytes());
+            return;
         }
 
         let headers = request.headers();
@@ -105,6 +271,266 @@ impl wasi::exports::http::incoming_handler::Guest for Guest {
 
         respond(response_out, 200, "text/plain", b"hello from wasm");
     }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (name, value) = match pair.split_once('=') {
+            Some((n, v)) => (n, v),
+            None => (pair, ""),
+        };
+        if name == key {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn find_preopen(guest: &str) -> Result<wasi::filesystem::types::Descriptor, String> {
+    wasi::filesystem::preopens::get_directories()
+        .into_iter()
+        .find(|(_, path)| path == guest)
+        .map(|(descriptor, _)| descriptor)
+        .ok_or_else(|| format!("preopen {guest} not mounted"))
+}
+
+fn read_preopened(guest: &str, file: &str) -> Result<Vec<u8>, String> {
+    let root = find_preopen(guest)?;
+    let descriptor = root
+        .open_at(
+            wasi::filesystem::types::PathFlags::SYMLINK_FOLLOW,
+            file,
+            wasi::filesystem::types::OpenFlags::empty(),
+            wasi::filesystem::types::DescriptorFlags::READ,
+        )
+        .map_err(|err| format!("open {file}: {err:?}"))?;
+    let mut data = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let (chunk, eof) = descriptor
+            .read(64 * 1024, offset)
+            .map_err(|err| format!("read {file}: {err:?}"))?;
+        offset += chunk.len() as u64;
+        data.extend_from_slice(&chunk);
+        if eof || chunk.is_empty() {
+            break;
+        }
+    }
+    Ok(data)
+}
+
+fn write_preopened(guest: &str, file: &str, data: &[u8]) -> Result<(), String> {
+    let root = find_preopen(guest)?;
+    let descriptor = root
+        .open_at(
+            wasi::filesystem::types::PathFlags::empty(),
+            file,
+            wasi::filesystem::types::OpenFlags::CREATE
+                | wasi::filesystem::types::OpenFlags::TRUNCATE,
+            wasi::filesystem::types::DescriptorFlags::WRITE,
+        )
+        .map_err(|err| format!("open {file} for write: {err:?}"))?;
+    let written = descriptor
+        .write(data, 0)
+        .map_err(|err| format!("write {file}: {err:?}"))?;
+    if written as usize != data.len() {
+        return Err(format!("short write {written}/{}", data.len()));
+    }
+    Ok(())
+}
+
+fn parse_ipv4(host: &str) -> Result<(u8, u8, u8, u8), String> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 {
+        return Err(format!("invalid ipv4 host: {host}"));
+    }
+    let mut out = [0u8; 4];
+    for (index, part) in parts.iter().enumerate() {
+        out[index] = part
+            .parse::<u8>()
+            .map_err(|_| format!("invalid ipv4 host: {host}"))?;
+    }
+    Ok((out[0], out[1], out[2], out[3]))
+}
+
+fn target_address(query: &str) -> Result<IpSocketAddress, String> {
+    let host = query_param(query, "host").unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = query_param(query, "port")
+        .ok_or_else(|| "missing port".to_string())?
+        .parse::<u16>()
+        .map_err(|_| "invalid port".to_string())?;
+    Ok(IpSocketAddress::Ipv4(Ipv4SocketAddress {
+        port,
+        address: parse_ipv4(&host)?,
+    }))
+}
+
+fn wait_ready(pollable: &wasi::io::poll::Pollable) {
+    let _ = wasi::io::poll::poll(&[pollable]);
+}
+
+fn handle_tcp(query: &str) -> Result<Vec<u8>, String> {
+    let remote = target_address(query)?;
+    let network = wasi::sockets::instance_network::instance_network();
+    let socket = wasi::sockets::tcp_create_socket::create_tcp_socket(IpAddressFamily::Ipv4)
+        .map_err(|err| format!("create socket: {err:?}"))?;
+    socket
+        .start_connect(&network, remote)
+        .map_err(|err| format!("start connect: {err:?}"))?;
+    let (input, output) = loop {
+        match socket.finish_connect() {
+            Ok(streams) => break streams,
+            Err(SocketError::WouldBlock) => {
+                let pollable = socket.subscribe();
+                wait_ready(&pollable);
+            }
+            Err(err) => return Err(format!("finish connect: {err:?}")),
+        }
+    };
+    output
+        .blocking_write_and_flush(b"ping")
+        .map_err(|err| format!("write: {err:?}"))?;
+    let mut data = Vec::new();
+    loop {
+        match input.blocking_read(16) {
+            Ok(chunk) if chunk.is_empty() => break,
+            Ok(chunk) => data.extend_from_slice(&chunk),
+            Err(err) => {
+                if !data.is_empty() {
+                    break;
+                }
+                return Err(format!("read: {err:?}"));
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn handle_udp(query: &str) -> Result<Vec<u8>, String> {
+    let remote = target_address(query)?;
+    let network = wasi::sockets::instance_network::instance_network();
+    let socket = wasi::sockets::udp_create_socket::create_udp_socket(IpAddressFamily::Ipv4)
+        .map_err(|err| format!("create socket: {err:?}"))?;
+    socket
+        .start_bind(
+            &network,
+            IpSocketAddress::Ipv4(Ipv4SocketAddress {
+                port: 0,
+                address: (0, 0, 0, 0),
+            }),
+        )
+        .map_err(|err| format!("start bind: {err:?}"))?;
+    loop {
+        match socket.finish_bind() {
+            Ok(()) => break,
+            Err(SocketError::WouldBlock) => {
+                let pollable = socket.subscribe();
+                wait_ready(&pollable);
+            }
+            Err(err) => return Err(format!("finish bind: {err:?}")),
+        }
+    }
+    let (incoming, outgoing) = socket
+        .stream(Some(remote))
+        .map_err(|err| format!("stream: {err:?}"))?;
+    loop {
+        match outgoing.check_send() {
+            Ok(permit) if permit > 0 => break,
+            Ok(_) | Err(SocketError::WouldBlock) => {
+                let pollable = outgoing.subscribe();
+                wait_ready(&pollable);
+            }
+            Err(err) => return Err(format!("check send: {err:?}")),
+        }
+    }
+    let sent = outgoing
+        .send(&[OutgoingDatagram {
+            data: b"ping".to_vec(),
+            remote_address: Some(remote),
+        }])
+        .map_err(|err| format!("send: {err:?}"))?;
+    if sent == 0 {
+        return Err("send: no datagram sent".to_string());
+    }
+    loop {
+        let pollable = incoming.subscribe();
+        wait_ready(&pollable);
+        match incoming.receive(1) {
+            Ok(datagrams) if !datagrams.is_empty() => {
+                return Ok(datagrams.into_iter().next().unwrap().data);
+            }
+            Ok(_) | Err(SocketError::WouldBlock) => continue,
+            Err(err) => return Err(format!("receive: {err:?}")),
+        }
+    }
+}
+
+fn split_url(url: &str) -> Result<(Scheme, String, String), String> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (Scheme::Http, rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (Scheme::Https, rest)
+    } else {
+        return Err(format!("unsupported url: {url}"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("missing authority in url: {url}"));
+    }
+    Ok((scheme, authority.to_string(), path.to_string()))
+}
+
+fn handle_outgoing(query: &str) -> Result<(u16, Vec<u8>), String> {
+    let url = query_param(query, "url").ok_or_else(|| "missing url".to_string())?;
+    let (scheme, authority, path) = split_url(&url)?;
+    let request = OutgoingRequest::new(Fields::new());
+    request
+        .set_method(&Method::Get)
+        .map_err(|_| "set method failed".to_string())?;
+    request
+        .set_scheme(Some(&scheme))
+        .map_err(|_| "set scheme failed".to_string())?;
+    request
+        .set_authority(Some(&authority))
+        .map_err(|_| "set authority failed".to_string())?;
+    request
+        .set_path_with_query(Some(&path))
+        .map_err(|_| "set path failed".to_string())?;
+    let body = request.body().map_err(|_| "request body failed".to_string())?;
+    OutgoingBody::finish(body, None).map_err(|err| format!("finish body: {err:?}"))?;
+
+    let future = wasi::http::outgoing_handler::handle(request, None)
+        .map_err(|err| format!("handle: {err:?}"))?;
+    let response = loop {
+        match future.get() {
+            Some(Ok(Ok(response))) => break response,
+            Some(Ok(Err(err))) => return Err(format!("response error: {err:?}")),
+            Some(Err(())) => return Err("response future error".to_string()),
+            None => {
+                let pollable = future.subscribe();
+                wait_ready(&pollable);
+            }
+        }
+    };
+    let status = response.status();
+    let incoming = response
+        .consume()
+        .map_err(|_| "consume failed".to_string())?;
+    let mut data = Vec::new();
+    if let Ok(stream) = incoming.stream() {
+        loop {
+            match stream.blocking_read(8192) {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(chunk) => data.extend_from_slice(&chunk),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = IncomingBody::finish(incoming);
+    Ok((status, data))
 }
 
 fn read_body(request: &IncomingRequest) -> Vec<u8> {

@@ -21,7 +21,7 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
-use crate::wasi::{HostState, build_host_state};
+use crate::wasi::{HostState, ResolvedMount, build_host_state, config_view, resolve_mounts};
 use crate::{WasmConfig, WasmError};
 
 const DEFAULT_FUEL: u64 = 1_000_000_000_000;
@@ -150,6 +150,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
         .map_err(|err| WasmError::Load(format!("failed to add WASI imports: {err:#}")))?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
         .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP imports: {err:#}")))?;
+    wasmtime_wasi_config::add_to_linker(&mut linker, config_view)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI config imports: {err:#}")))?;
     Ok(linker)
 }
 
@@ -219,8 +221,9 @@ async fn instantiate(
     engine: &Engine,
     pre: &ProxyPre<HostState>,
     config: &WasmConfig,
+    mounts: &[ResolvedMount],
 ) -> Result<Loaded, String> {
-    let state = build_host_state(config);
+    let state = build_host_state(config, mounts).map_err(|err| err.to_string())?;
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
     let deadline = Instant::now() + config.runtime_timeout;
@@ -236,8 +239,14 @@ async fn instantiate_with_timeout(
     engine: &Engine,
     pre: &ProxyPre<HostState>,
     config: &WasmConfig,
+    mounts: &[ResolvedMount],
 ) -> Result<Loaded, String> {
-    match tokio::time::timeout(config.runtime_timeout, instantiate(engine, pre, config)).await {
+    match tokio::time::timeout(
+        config.runtime_timeout,
+        instantiate(engine, pre, config, mounts),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err("component instantiation timed out".into()),
     }
@@ -310,6 +319,7 @@ async fn handle_request(
     config: &WasmConfig,
 ) -> Result<RuntimeResponse, RequestFailure> {
     let deadline = Instant::now() + config.runtime_timeout;
+    loaded.store.data_mut().reset_stdio();
     configure_store(&mut loaded.store, config, deadline)
         .map_err(|err| RequestFailure::failed(format!("failed to configure store: {err:#}")))?;
     let hyper_req = build_request(req, config.max_request_body)?;
@@ -454,6 +464,7 @@ struct WasmHandle {
 
 pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmError> {
     let site_id = config.site_id.clone();
+    let mounts = resolve_mounts(&config)?;
     let (tx, rx) = mpsc::channel::<Command>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -461,7 +472,7 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
 
     std::thread::Builder::new()
         .name(thread_name)
-        .spawn(move || run_worker(config, rx, init_tx))
+        .spawn(move || run_worker(config, mounts, rx, init_tx))
         .map_err(|err| WasmError::Runtime(format!("failed to spawn wasm worker: {err}")))?;
 
     match init_rx.recv() {
@@ -485,6 +496,7 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
 
 fn run_worker(
     config: WasmConfig,
+    mounts: Vec<ResolvedMount>,
     rx: mpsc::Receiver<Command>,
     init_tx: mpsc::SyncSender<Result<(), WasmError>>,
 ) {
@@ -532,7 +544,7 @@ fn run_worker(
             return;
         }
     };
-    let mut loaded = match rt.block_on(instantiate_with_timeout(&engine, &pre, &config)) {
+    let mut loaded = match rt.block_on(instantiate_with_timeout(&engine, &pre, &config, &mounts)) {
         Ok(loaded) => Some(loaded),
         Err(err) => {
             let _ = init_tx.send(Err(WasmError::Load(format!(
@@ -550,7 +562,8 @@ fn run_worker(
         };
         match command {
             Command::Request { req, reply } => {
-                let result = process_request(&rt, &mut loaded, *req, &config, &engine, &pre);
+                let result =
+                    process_request(&rt, &mut loaded, *req, &config, &engine, &pre, &mounts);
                 let _ = reply.send(result);
             }
             // Requests queued before Shutdown are drained above; stop only
@@ -568,6 +581,7 @@ fn process_request(
     config: &WasmConfig,
     engine: &Engine,
     pre: &ProxyPre<HostState>,
+    mounts: &[ResolvedMount],
 ) -> Result<RuntimeResponse, RuntimeError> {
     if req.body.len() > config.max_request_body {
         return Err(RuntimeError::Failed(format!(
@@ -576,7 +590,7 @@ fn process_request(
         )));
     }
     if loaded.is_none() {
-        match rt.block_on(instantiate_with_timeout(engine, pre, config)) {
+        match rt.block_on(instantiate_with_timeout(engine, pre, config, mounts)) {
             Ok(instance) => *loaded = Some(instance),
             Err(err) => {
                 return Err(RuntimeError::Unavailable(format!(
@@ -596,6 +610,10 @@ fn process_request(
             }
         })
     };
+
+    if let Some(instance) = loaded.as_mut() {
+        instance.store.data_mut().flush_stdio(&config.site_id);
+    }
 
     match outcome {
         Ok(resp) => Ok(resp),

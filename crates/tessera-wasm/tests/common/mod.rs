@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use bytes::Bytes;
 use http::{HeaderMap, Method, Uri};
 use tessera_runtime::RuntimeRequest;
@@ -9,6 +11,14 @@ pub fn write_fixture(dir: &std::path::Path) {
         include_bytes!("../fixtures/wasi_http_guest.wasm"),
     )
     .unwrap();
+}
+
+pub fn get(uri: &str) -> RuntimeRequest {
+    req(Method::GET, uri, "")
+}
+
+pub fn post(uri: &str, body: &str) -> RuntimeRequest {
+    req(Method::POST, uri, body)
 }
 
 pub fn req(method: Method, uri: &str, body: &str) -> RuntimeRequest {
