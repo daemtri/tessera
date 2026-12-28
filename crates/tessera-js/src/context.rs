@@ -539,10 +539,7 @@ const PRELUDE_JS: &str = r###"
         }
         return handleResult(gen, result);
       }
-      finishSuccess(gen, makeMarker(
-        responseTag, "text", 404, "404 Not Found", null
-      ));
-      return "done";
+      return "static404";
     } catch (err) {
       finishError(gen, err);
       return "done";
@@ -746,11 +743,28 @@ impl Drop for DeadlineGuard {
     }
 }
 
+fn deadline_reached(now: Instant, deadline: Instant) -> bool {
+    now >= deadline
+}
+
+fn deadline_passed(deadline: Instant) -> bool {
+    deadline_reached(Instant::now(), deadline)
+}
+
+fn load_timeout_error(site_id: &str) -> LoadError {
+    tracing::error!(site = %site_id, "js load timed out");
+    LoadError::Runtime("load timed out".to_string())
+}
+
 impl JsEngine {
     pub(crate) fn load(config: JsConfig) -> Result<Self, LoadError> {
         let (root, entry_path, source) = module::load_entry(&config.site_dir)?;
+        let template_deadline = Instant::now() + config.runtime_timeout;
         let templates = TemplateSet::load(&config.site_dir)
             .map_err(|err| LoadError::Load(format!("failed to load templates: {err}")))?;
+        if deadline_passed(template_deadline) {
+            return Err(load_timeout_error(&config.site_id));
+        }
         let executor = Rc::new(SimpleJobExecutor::new());
         let context = ContextBuilder::new()
             .job_executor(executor.clone())
@@ -781,17 +795,48 @@ impl JsEngine {
         ));
         engine.eval_prelude()?;
         engine.boot(&root, &entry_path)?;
-        engine.run_entry(&source, &entry_path, &root)?;
-        engine.static_files = engine.collect_static_mounts()?;
-        engine.timers = engine.collect_timers()?;
+        // Site load budget covers entry evaluation, registration collection and
+        // the final post-load job drain (host prelude/boot are fixed overhead).
+        let deadline = Instant::now() + engine.config.runtime_timeout;
+        engine.run_entry(&source, &entry_path, &root, deadline)?;
+        engine.static_files = match engine.collect_static_mounts() {
+            Ok(files) => files,
+            Err(err) => {
+                if deadline_passed(deadline) {
+                    return Err(load_timeout_error(&engine.config.site_id));
+                }
+                return Err(err);
+            }
+        };
+        if deadline_passed(deadline) {
+            return Err(load_timeout_error(&engine.config.site_id));
+        }
+        engine.timers = match engine.collect_timers() {
+            Ok(timers) => timers,
+            Err(err) => {
+                if deadline_passed(deadline) {
+                    return Err(load_timeout_error(&engine.config.site_id));
+                }
+                return Err(err);
+            }
+        };
+        if deadline_passed(deadline) {
+            return Err(load_timeout_error(&engine.config.site_id));
+        }
 
         if let Some(state) = engine.context.get_data::<HostState>() {
             state.phase.set(Phase::Ready);
             state.route.borrow_mut().clear();
         }
-        engine
-            .eval_raw("__tessera_finish_load()")
-            .map_err(|err| engine.classify_load_error(&err))?;
+        if let Err(err) = engine.eval_raw("__tessera_finish_load()") {
+            if deadline_passed(deadline) {
+                return Err(load_timeout_error(&engine.config.site_id));
+            }
+            return Err(engine.classify_load_error(&err));
+        }
+        if deadline_passed(deadline) {
+            return Err(load_timeout_error(&engine.config.site_id));
+        }
         Ok(engine)
     }
 
@@ -820,8 +865,13 @@ impl JsEngine {
             .map_err(|err| self.classify_load_error(&err))
     }
 
-    fn run_entry(&mut self, source: &str, entry_path: &Path, root: &Path) -> Result<(), LoadError> {
-        let deadline = Instant::now() + self.config.runtime_timeout;
+    fn run_entry(
+        &mut self,
+        source: &str,
+        entry_path: &Path,
+        root: &Path,
+        deadline: Instant,
+    ) -> Result<(), LoadError> {
         let dir_literal = module::path_to_string(root)
             .map_err(LoadError::Load)
             .map(|dir| js_string_literal(&dir))?;
@@ -831,21 +881,36 @@ impl JsEngine {
         let script = format!(
             "(function () {{\n  var module = {{ exports: {{}} }};\n  var exports = module.exports;\n  var require = __tessera_make_require({dir_literal});\n  (function (module, exports, require, __filename, __dirname) {{\n{source}\n  }})(module, exports, require, {path_literal}, {dir_literal});\n}})();\n"
         );
-        self.eval_raw(&script)
-            .map(|_| ())
-            .map_err(|err| self.classify_load_error(&err))?;
-        match self.run_jobs_until(deadline) {
-            Ok(JobRunOutcome::Completed) => Ok(()),
-            Ok(JobRunOutcome::TimedOut) => {
-                tracing::error!(site = %self.config.site_id, "js load timed out");
-                Err(LoadError::Runtime("load timed out".to_string()))
+        if let Err(err) = self.eval_raw(&script) {
+            if deadline_passed(deadline) {
+                return Err(load_timeout_error(&self.config.site_id));
             }
-            Err(err) => Err(self.classify_load_error(&err)),
+            return Err(self.classify_load_error(&err));
+        }
+        if deadline_passed(deadline) {
+            return Err(load_timeout_error(&self.config.site_id));
+        }
+        match self.run_jobs_until(deadline) {
+            Ok(JobRunOutcome::Completed) => {
+                if deadline_passed(deadline) {
+                    Err(load_timeout_error(&self.config.site_id))
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(JobRunOutcome::TimedOut) => Err(load_timeout_error(&self.config.site_id)),
+            Err(err) => {
+                if deadline_passed(deadline) {
+                    Err(load_timeout_error(&self.config.site_id))
+                } else {
+                    Err(self.classify_load_error(&err))
+                }
+            }
         }
     }
 
     fn run_jobs_until(&mut self, deadline: Instant) -> JsResult<JobRunOutcome> {
-        if Instant::now() >= deadline {
+        if deadline_passed(deadline) {
             return Ok(JobRunOutcome::TimedOut);
         }
         let stop = self.executor.get_cancellation_token();
@@ -857,7 +922,7 @@ impl JsEngine {
         let timed_out = guard.finish();
         match result {
             Ok(()) => {
-                if timed_out || Instant::now() >= deadline {
+                if timed_out || deadline_passed(deadline) {
                     Ok(JobRunOutcome::TimedOut)
                 } else {
                     Ok(JobRunOutcome::Completed)
@@ -1072,9 +1137,15 @@ impl JsEngine {
         let deadline = Instant::now() + self.config.runtime_timeout;
         let code = format!("__tessera_run_timer({js_index})");
         let value = match self.eval_raw(&code) {
-            Ok(value) => value,
+            Ok(value) => {
+                if deadline_passed(deadline) {
+                    self.log_timer_error(js_index, "timeout");
+                    return;
+                }
+                value
+            }
             Err(err) => {
-                let summary = if is_runtime_limit_error(&err) {
+                let summary = if is_runtime_limit_error(&err) || deadline_passed(deadline) {
                     "timeout".to_string()
                 } else {
                     truncate_chars(&err.to_string(), 512)
@@ -1090,15 +1161,19 @@ impl JsEngine {
                 return;
             }
         };
+        if deadline_passed(deadline) {
+            self.log_timer_error(js_index, "timeout");
+            return;
+        }
         match state.as_str() {
-            "done" => self.report_timer_outcome(js_index),
+            "done" => self.report_timer_outcome(js_index, deadline),
             "pending" => self.drive_timer_pending(deadline, js_index),
             other => self.log_timer_error(js_index, &format!("unknown timer state: {other}")),
         }
     }
 
     fn drive_timer_pending(&mut self, deadline: Instant, js_index: usize) {
-        if Instant::now() >= deadline {
+        if deadline_passed(deadline) {
             self.log_timer_error(js_index, "timeout");
             return;
         }
@@ -1108,12 +1183,12 @@ impl JsEngine {
             deadline,
         );
         loop {
-            if guard.timed_out() || Instant::now() >= deadline {
+            if guard.timed_out() || deadline_passed(deadline) {
                 self.log_timer_error(js_index, "timeout");
                 return;
             }
             let run_result = self.context.run_jobs();
-            if guard.timed_out() || Instant::now() >= deadline {
+            if guard.timed_out() || deadline_passed(deadline) {
                 self.log_timer_error(js_index, "timeout");
                 return;
             }
@@ -1128,6 +1203,10 @@ impl JsEngine {
             }
             match self.read_timer_outcome() {
                 Ok(Some(raw)) => {
+                    if guard.timed_out() || deadline_passed(deadline) {
+                        self.log_timer_error(js_index, "timeout");
+                        return;
+                    }
                     self.report_timer_outcome_raw(js_index, &raw);
                     return;
                 }
@@ -1138,7 +1217,7 @@ impl JsEngine {
                 }
             }
             let now = Instant::now();
-            if guard.timed_out() || now >= deadline {
+            if guard.timed_out() || deadline_reached(now, deadline) {
                 self.log_timer_error(js_index, "timeout");
                 return;
             }
@@ -1151,11 +1230,27 @@ impl JsEngine {
         self.read_outcome_global("__tessera_timer_outcome")
     }
 
-    fn report_timer_outcome(&mut self, js_index: usize) {
+    fn report_timer_outcome(&mut self, js_index: usize, deadline: Instant) {
+        if deadline_passed(deadline) {
+            self.log_timer_error(js_index, "timeout");
+            return;
+        }
         match self.read_timer_outcome() {
-            Ok(Some(raw)) => self.report_timer_outcome_raw(js_index, &raw),
+            Ok(Some(raw)) => {
+                if deadline_passed(deadline) {
+                    self.log_timer_error(js_index, "timeout");
+                    return;
+                }
+                self.report_timer_outcome_raw(js_index, &raw);
+            }
             Ok(None) => self.log_timer_error(js_index, "timer completed without an outcome"),
-            Err(err) => self.log_timer_error(js_index, &truncate_chars(&err.to_string(), 512)),
+            Err(err) => {
+                if deadline_passed(deadline) {
+                    self.log_timer_error(js_index, "timeout");
+                } else {
+                    self.log_timer_error(js_index, &truncate_chars(&err.to_string(), 512));
+                }
+            }
         }
     }
 
@@ -1210,8 +1305,18 @@ impl JsEngine {
         );
 
         let dispatch_value = match self.eval_raw(&code) {
-            Ok(value) => value,
-            Err(err) => return self.handle_eval_error(err, is_api, &route_label),
+            Ok(value) => {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(&route_label));
+                }
+                value
+            }
+            Err(err) => {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(&route_label));
+                }
+                return self.handle_eval_error(err, is_api, &route_label);
+            }
         };
         let mut state = match self.parse_state(dispatch_value, &route_label) {
             Some(state) => state,
@@ -1219,20 +1324,43 @@ impl JsEngine {
         };
         if state == "fallback" {
             if let Some(resp) = self.serve_static(&req, &route_label) {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(&route_label));
+                }
                 return Ok(resp);
+            }
+            if deadline_passed(deadline) {
+                return Err(self.timeout_failure(&route_label));
             }
             let not_found_code = format!(
                 "__tessera_dispatch_not_found({})",
                 js_string_literal(&ctx_json)
             );
             let not_found_value = match self.eval_raw(&not_found_code) {
-                Ok(value) => value,
-                Err(err) => return self.handle_eval_error(err, is_api, &route_label),
+                Ok(value) => {
+                    if deadline_passed(deadline) {
+                        return Err(self.timeout_failure(&route_label));
+                    }
+                    value
+                }
+                Err(err) => {
+                    if deadline_passed(deadline) {
+                        return Err(self.timeout_failure(&route_label));
+                    }
+                    return self.handle_eval_error(err, is_api, &route_label);
+                }
             };
             state = match self.parse_state(not_found_value, &route_label) {
                 Some(state) => state,
                 None => return Ok(response::handler_error_response(is_api)),
             };
+            if state == "static404" {
+                let resp = self.serve_static_404(&req, is_api, &route_label)?;
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(&route_label));
+                }
+                return Ok(resp);
+            }
         }
         if state == "pending" {
             return self.drive_pending(deadline, is_api, &route_label, &path);
@@ -1245,7 +1373,7 @@ impl JsEngine {
             );
             return Ok(response::handler_error_response(is_api));
         }
-        self.finish_from_outcome(is_api, &route_label, &path)
+        self.finish_from_outcome(is_api, &route_label, &path, deadline)
     }
 
     fn parse_state(&self, value: JsValue, route: &str) -> Option<String> {
@@ -1298,6 +1426,49 @@ impl JsEngine {
         }
     }
 
+    fn serve_static_404(
+        &self,
+        req: &RuntimeRequest,
+        is_api: bool,
+        route: &str,
+    ) -> Result<RuntimeResponse, RuntimeError> {
+        if let Some(static_files) = self.static_files.as_ref() {
+            let max_bytes = u64::try_from(self.config.max_response_body).ok();
+            match static_files.serve_404(req, max_bytes) {
+                Ok(Some(resp)) => {
+                    if resp.body.len() > self.config.max_response_body {
+                        tracing::error!(
+                            site = %self.config.site_id,
+                            route = %route,
+                            "js static 404 response body exceeded limit"
+                        );
+                        return Ok(response::handler_error_response(is_api));
+                    }
+                    return Ok(resp);
+                }
+                Ok(None) => {}
+                Err(StaticError::TooLarge(_)) => {
+                    tracing::error!(
+                        site = %self.config.site_id,
+                        route = %route,
+                        "js static 404 response body exceeded limit"
+                    );
+                    return Ok(response::handler_error_response(is_api));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        site = %self.config.site_id,
+                        route = %route,
+                        error = %truncate_chars(&err.to_string(), 300),
+                        "static 404 file serving failed"
+                    );
+                    return Ok(response::handler_error_response(is_api));
+                }
+            }
+        }
+        Ok(response::not_found_response())
+    }
+
     fn drive_pending(
         &mut self,
         deadline: Instant,
@@ -1325,12 +1496,22 @@ impl JsEngine {
                 return self.handle_eval_error(err, is_api, route);
             }
             match self.read_outcome() {
-                Ok(Some(raw)) => return self.finish_from_outcome_raw(&raw, is_api, route, path),
+                Ok(Some(raw)) => {
+                    if guard.timed_out() || deadline_passed(deadline) {
+                        return Err(self.timeout_failure(route));
+                    }
+                    return self.finish_from_outcome_raw(&raw, is_api, route, path, deadline);
+                }
                 Ok(None) => {}
-                Err(err) => return self.handle_eval_error(err, is_api, route),
+                Err(err) => {
+                    if guard.timed_out() || deadline_passed(deadline) {
+                        return Err(self.timeout_failure(route));
+                    }
+                    return self.handle_eval_error(err, is_api, route);
+                }
             }
             let now = Instant::now();
-            if guard.timed_out() || now >= deadline {
+            if guard.timed_out() || deadline_reached(now, deadline) {
                 return Err(self.timeout_failure(route));
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -1360,10 +1541,22 @@ impl JsEngine {
         is_api: bool,
         route: &str,
         path: &str,
+        deadline: Instant,
     ) -> Result<RuntimeResponse, RuntimeError> {
+        if deadline_passed(deadline) {
+            return Err(self.timeout_failure(route));
+        }
         match self.read_outcome() {
-            Ok(Some(raw)) => self.finish_from_outcome_raw(&raw, is_api, route, path),
+            Ok(Some(raw)) => {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(route));
+                }
+                self.finish_from_outcome_raw(&raw, is_api, route, path, deadline)
+            }
             Ok(None) => {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(route));
+                }
                 tracing::error!(
                     site = %self.config.site_id,
                     route = %route,
@@ -1371,7 +1564,12 @@ impl JsEngine {
                 );
                 Ok(response::handler_error_response(is_api))
             }
-            Err(err) => self.handle_eval_error(err, is_api, route),
+            Err(err) => {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(route));
+                }
+                self.handle_eval_error(err, is_api, route)
+            }
         }
     }
 
@@ -1381,7 +1579,11 @@ impl JsEngine {
         is_api: bool,
         route: &str,
         path: &str,
+        deadline: Instant,
     ) -> Result<RuntimeResponse, RuntimeError> {
+        if deadline_passed(deadline) {
+            return Err(self.timeout_failure(route));
+        }
         let outcome = match response::parse_outcome(raw) {
             Ok(outcome) => outcome,
             Err(summary) => {
@@ -1396,6 +1598,9 @@ impl JsEngine {
         };
         match outcome {
             Outcome::HandlerError(summary) => {
+                if deadline_passed(deadline) {
+                    return Err(self.timeout_failure(route));
+                }
                 tracing::error!(
                     site = %self.config.site_id,
                     route = %route,
@@ -1426,6 +1631,9 @@ impl JsEngine {
                     {
                         Ok(html) => html,
                         Err(err) => {
+                            if deadline_passed(deadline) {
+                                return Err(self.timeout_failure(route));
+                            }
                             tracing::error!(
                                 site = %self.config.site_id,
                                 route = %route,
@@ -1436,6 +1644,9 @@ impl JsEngine {
                             return Ok(response::handler_error_response(is_api));
                         }
                     };
+                    if deadline_passed(deadline) {
+                        return Err(self.timeout_failure(route));
+                    }
                     if html.len() > self.config.max_response_body {
                         tracing::error!(
                             site = %self.config.site_id,
@@ -1455,7 +1666,12 @@ impl JsEngine {
                     return Ok(response::handler_error_response(is_api));
                 }
                 match response::build_response(parsed) {
-                    Ok(resp) => Ok(resp),
+                    Ok(resp) => {
+                        if deadline_passed(deadline) {
+                            return Err(self.timeout_failure(route));
+                        }
+                        Ok(resp)
+                    }
                     Err(summary) => {
                         tracing::error!(
                             site = %self.config.site_id,
@@ -1606,4 +1822,105 @@ fn build_ctx_json(req: &RuntimeRequest) -> String {
         "bodyError": body_error,
     });
     ctx.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http::{HeaderMap, Method};
+
+    fn test_config(dir: &Path, timeout_ms: u64) -> JsConfig {
+        JsConfig {
+            site_id: "demo".into(),
+            site_dir: dir.to_path_buf(),
+            base_url: "https://demo.example.com".into(),
+            asset_version: "v1".into(),
+            settings: serde_json::Map::new(),
+            runtime_timeout: Duration::from_millis(timeout_ms),
+            max_request_body: 1 << 20,
+            max_response_body: 16 << 20,
+        }
+    }
+
+    fn test_request(method: Method, uri: &str) -> RuntimeRequest {
+        RuntimeRequest {
+            method,
+            uri: uri.parse().unwrap(),
+            host: "demo.example.com".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn deadline_helper_compares_instants() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(!deadline_reached(Instant::now(), deadline));
+        assert!(deadline_reached(deadline, deadline));
+        assert!(deadline_reached(
+            deadline + Duration::from_millis(1),
+            deadline
+        ));
+    }
+
+    #[test]
+    fn sync_handler_times_out_when_deadline_already_elapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            "app.get(\"/\", function(){ return \"done\"; });",
+        )
+        .unwrap();
+        let mut engine = JsEngine::load(test_config(dir.path(), 2000)).unwrap();
+        engine.config.runtime_timeout = Duration::ZERO;
+        let err = engine
+            .handle(test_request(Method::GET, "/"))
+            .expect_err("elapsed deadline must not report success");
+        assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
+    }
+
+    #[test]
+    fn template_render_times_out_when_deadline_already_elapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("templates")).unwrap();
+        std::fs::write(
+            dir.path().join("templates/page.html"),
+            "<h1>{{ title }}</h1>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            "app.get(\"/\", function(ctx){ return ctx.render(\"page.html\", { title: \"x\" }); });",
+        )
+        .unwrap();
+        let mut engine = JsEngine::load(test_config(dir.path(), 2000)).unwrap();
+        engine.config.runtime_timeout = Duration::ZERO;
+        let err = engine
+            .handle(test_request(Method::GET, "/"))
+            .expect_err("slow template render must not report success after deadline");
+        assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
+    }
+
+    #[test]
+    fn entry_load_times_out_when_deadline_already_elapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            "app.get(\"/\", function(){ return \"ok\"; });",
+        )
+        .unwrap();
+        let mut engine = JsEngine::load(test_config(dir.path(), 2000)).unwrap();
+        let deadline = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        let err = engine
+            .run_entry(
+                "app.get(\"/x\", function(){ return \"x\"; });",
+                &dir.path().join("index.js"),
+                dir.path(),
+                deadline,
+            )
+            .expect_err("entry eval completing after deadline must fail load");
+        assert!(matches!(err, LoadError::Runtime(_)), "{err:?}");
+    }
 }

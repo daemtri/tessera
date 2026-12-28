@@ -121,6 +121,60 @@ impl StaticFiles {
         self.serve_with_limit(req, None)
     }
 
+    /// Serve the root static mount's `404.html` fallback when present.
+    ///
+    /// Only a mount registered at `/` participates. The file is opened through
+    /// the same confined directory and symlink checks as regular static files,
+    /// and the legacy 404 status/headers are returned (`HEAD` has no body).
+    pub fn serve_404(
+        &self,
+        req: &RuntimeRequest,
+        max_bytes: Option<u64>,
+    ) -> Result<Option<RuntimeResponse>, StaticError> {
+        let Some(mount) = self.mounts.iter().find(|mount| mount.prefix == "/") else {
+            return Ok(None);
+        };
+        if !is_contained_regular_file(&mount.dir, "404.html")? {
+            return Ok(None);
+        }
+        let mut file = match mount.dir.open("404.html") {
+            Ok(file) => file,
+            Err(e) if is_skippable_open_error(&e) => return Ok(None),
+            Err(e) => return Err(StaticError::Io(e.to_string())),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| StaticError::Io(e.to_string()))?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let len = meta.len();
+        if let Some(max_bytes) = max_bytes
+            && len > max_bytes
+        {
+            return Err(StaticError::TooLarge(len));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let body = if req.method == Method::HEAD {
+            Bytes::new()
+        } else {
+            let mut body = Vec::with_capacity(len as usize);
+            file.read_to_end(&mut body)
+                .map_err(|e| StaticError::Io(e.to_string()))?;
+            Bytes::from(body)
+        };
+        Ok(Some(RuntimeResponse {
+            status: StatusCode::NOT_FOUND,
+            headers,
+            body,
+        }))
+    }
+
     /// Serve a static file request, rejecting files whose metadata length exceeds
     /// `max_bytes` before reading any file contents (including for `HEAD`).
     pub fn serve_with_limit(

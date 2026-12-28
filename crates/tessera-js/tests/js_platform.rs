@@ -245,6 +245,128 @@ async fn render_details_static_methods_timer_errors_and_validation() {
 }
 
 #[tokio::test]
+async fn root_static_404_fallback_headers_and_not_found_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("public")).unwrap();
+    std::fs::write(dir.path().join("public/404.html"), "<h1>missing page</h1>").unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r#"
+      app.static("/", "public");
+      app.get("/api/ok", function () { return { ok: true }; });
+    "#,
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 2000)).unwrap();
+
+    let get_resp = runtime
+        .handle(get(runtime.as_ref(), "/missing"))
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        get_resp.headers.get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(get_resp.headers.get("cache-control").unwrap(), "no-cache");
+    assert_eq!(&get_resp.body[..], b"<h1>missing page</h1>");
+
+    let head = runtime
+        .handle(rt(Method::HEAD, "/missing", ""))
+        .await
+        .unwrap();
+    assert_eq!(head.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        head.headers.get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(head.headers.get("cache-control").unwrap(), "no-cache");
+    assert!(head.body.is_empty());
+
+    let api_missing = runtime
+        .handle(get(runtime.as_ref(), "/api/missing"))
+        .await
+        .unwrap();
+    assert_eq!(api_missing.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        api_missing.headers.get("content-type").unwrap(),
+        "application/json; charset=utf-8"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&api_missing.body).unwrap();
+    assert_eq!(body["error"], "接口不存在");
+
+    // Static mount method handling still wins when the mount prefix matches.
+    let post_static = runtime
+        .handle(rt(Method::POST, "/missing", ""))
+        .await
+        .unwrap();
+    assert_eq!(post_static.status, http::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(post_static.headers.get("allow").unwrap(), "GET, HEAD");
+    // Non-GET/HEAD route misses that fall through static lookup still use the
+    // root 404.html fallback.
+    let post_fallback = runtime
+        .handle(rt(Method::POST, "/a%2fb", ""))
+        .await
+        .unwrap();
+    assert_eq!(post_fallback.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        post_fallback.headers.get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(&post_fallback.body[..], b"<h1>missing page</h1>");
+    runtime.shutdown();
+
+    // app.notFound takes precedence over root static 404.html.
+    let nf_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(nf_dir.path().join("public")).unwrap();
+    std::fs::write(nf_dir.path().join("public/404.html"), "static-404").unwrap();
+    std::fs::write(
+        nf_dir.path().join("index.js"),
+        r#"
+      app.static("/", "public");
+      app.notFound(function (ctx) { return ctx.text(410, "custom:" + ctx.path); });
+    "#,
+    )
+    .unwrap();
+    let nf_runtime = spawn_js_runtime(cfg(nf_dir.path(), 2000)).unwrap();
+    let nf = nf_runtime
+        .handle(get(nf_runtime.as_ref(), "/missing"))
+        .await
+        .unwrap();
+    assert_eq!(nf.status, http::StatusCode::GONE);
+    assert_eq!(&nf.body[..], b"custom:/missing");
+    // Non-GET misses do not invoke app.notFound and use the 404.html fallback.
+    let nf_post = nf_runtime
+        .handle(rt(Method::POST, "/a%2fb", ""))
+        .await
+        .unwrap();
+    assert_eq!(nf_post.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(&nf_post.body[..], b"static-404");
+    nf_runtime.shutdown();
+
+    // Without a 404.html the fallback is plain-text 404.
+    let plain_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(plain_dir.path().join("public")).unwrap();
+    std::fs::write(
+        plain_dir.path().join("index.js"),
+        r#"app.static("/", "public");"#,
+    )
+    .unwrap();
+    let plain_runtime = spawn_js_runtime(cfg(plain_dir.path(), 2000)).unwrap();
+    let plain = plain_runtime
+        .handle(get(plain_runtime.as_ref(), "/missing"))
+        .await
+        .unwrap();
+    assert_eq!(plain.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        plain.headers.get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(&plain.body[..], b"404 Not Found");
+    plain_runtime.shutdown();
+}
+
+#[tokio::test]
 async fn oversized_static_file_is_rejected_for_get_and_head() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("public")).unwrap();

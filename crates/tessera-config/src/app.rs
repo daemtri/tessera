@@ -88,19 +88,15 @@ pub fn default_app_config(base_dir: &Path) -> AppConfig {
 }
 
 pub fn parse_app_config(source: &str, base_dir: &Path) -> Result<AppConfig, ConfigError> {
-    let raw: RawAppConfig = toml::from_str(source)
-        .map_err(|err| ConfigError::invalid("config.toml", format!("TOML 解析失败: {err}")))?;
+    let raw: RawAppConfig = toml::from_str(source)?;
 
     let listen_raw = match raw.server.listen.as_deref() {
         Some(value) => value.trim(),
         None => DEFAULT_LISTEN,
     };
-    let listen: SocketAddr = listen_raw.parse().map_err(|err| {
-        ConfigError::invalid(
-            "server.listen",
-            format!("{listen_raw:?} 不是合法监听地址: {err}"),
-        )
-    })?;
+    let listen: SocketAddr = listen_raw
+        .parse()
+        .map_err(|err| ConfigError::invalid("server.listen", format!("不是合法监听地址: {err}")))?;
 
     let base_url = match raw.server.base_url.as_deref() {
         Some(value) if !value.trim().is_empty() => {
@@ -180,47 +176,35 @@ pub(crate) fn normalize_http_url(raw: &str, field: &str) -> Result<String, Confi
         return Err(ConfigError::invalid(field, "URL 不能包含空白或控制字符"));
     }
     let mut url = Url::parse(raw)
-        .map_err(|err| ConfigError::invalid(field, format!("{raw:?} 不是合法 URL: {err}")))?;
+        .map_err(|err| ConfigError::invalid(field, format!("不是合法 URL: {err}")))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ConfigError::invalid(
             field,
-            format!("URL {raw:?} 必须使用 http:// 或 https://"),
+            "URL 必须使用 http:// 或 https://",
         ));
     }
     if url.host_str().is_none_or(str::is_empty) {
-        return Err(ConfigError::invalid(
-            field,
-            format!("URL {raw:?} 缺少主机名"),
-        ));
+        return Err(ConfigError::invalid(field, "URL 缺少主机名"));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(ConfigError::invalid(
-            field,
-            format!("URL {raw:?} 不能包含用户信息"),
-        ));
+        return Err(ConfigError::invalid(field, "URL 不能包含用户信息"));
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err(ConfigError::invalid(
-            field,
-            format!("URL {raw:?} 不能包含查询参数或锚点"),
-        ));
+        return Err(ConfigError::invalid(field, "URL 不能包含查询参数或锚点"));
     }
     if let Some(host) = url.host_str() {
         let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
         if trimmed.is_empty() {
-            return Err(ConfigError::invalid(
-                field,
-                format!("URL {raw:?} 缺少主机名"),
-            ));
+            return Err(ConfigError::invalid(field, "URL 缺少主机名"));
         }
         if trimmed != host {
             url.set_host(Some(&trimmed))
-                .map_err(|_| ConfigError::invalid(field, format!("URL {raw:?} 主机名无效")))?;
+                .map_err(|_| ConfigError::invalid(field, "URL 主机名无效"))?;
         }
     }
     let normalized = url.as_str().trim_end_matches('/').to_string();
     if normalized.is_empty() {
-        return Err(ConfigError::invalid(field, format!("URL {raw:?} 无效")));
+        return Err(ConfigError::invalid(field, "URL 无效"));
     }
     Ok(normalized)
 }

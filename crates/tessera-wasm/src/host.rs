@@ -24,7 +24,6 @@ use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 use crate::wasi::{HostState, ResolvedMount, build_host_state, config_view, resolve_mounts};
 use crate::{WasmConfig, WasmError};
 
-const DEFAULT_FUEL: u64 = 1_000_000_000_000;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 const INCOMING_HANDLER_INTERFACE: &str = "wasi:http/incoming-handler@";
 
@@ -66,12 +65,19 @@ impl std::fmt::Display for TimeoutError {
 
 impl std::error::Error for TimeoutError {}
 
+/// Initial fuel per store/call: an explicit `[wasm] fuel` value is enforced;
+/// when unset there is no practical fuel cap (execution remains bounded by
+/// `runtime_timeout` via epoch interruption).
+fn initial_fuel(config: &WasmConfig) -> u64 {
+    config.wasm.fuel.unwrap_or(u64::MAX)
+}
+
 fn configure_store(
     store: &mut Store<HostState>,
     config: &WasmConfig,
     deadline: Instant,
 ) -> Result<(), wasmtime::Error> {
-    store.set_fuel(config.wasm.fuel.unwrap_or(DEFAULT_FUEL))?;
+    store.set_fuel(initial_fuel(config))?;
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(move |_| {
         if Instant::now() >= deadline {
@@ -648,5 +654,32 @@ impl SiteRuntime for WasmHandle {
     fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(Command::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_fuel(fuel: Option<u64>) -> WasmConfig {
+        WasmConfig {
+            site_id: "wasm".into(),
+            site_dir: Default::default(),
+            data_dir: Default::default(),
+            wasm: tessera_config::WasmConfig {
+                fuel,
+                ..Default::default()
+            },
+            settings: Default::default(),
+            runtime_timeout: Duration::from_millis(100),
+            max_request_body: 1 << 20,
+            max_response_body: 16 << 20,
+        }
+    }
+
+    #[test]
+    fn unset_fuel_imposes_no_default_cap() {
+        assert_eq!(initial_fuel(&config_with_fuel(None)), u64::MAX);
+        assert_eq!(initial_fuel(&config_with_fuel(Some(42))), 42);
     }
 }

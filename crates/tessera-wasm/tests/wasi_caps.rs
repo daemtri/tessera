@@ -440,6 +440,44 @@ async fn symlink_mount_escaping_site_or_data_is_rejected() {
 }
 
 #[tokio::test]
+async fn data_mount_rejects_symlink_intermediate_without_creating_outside_dirs() {
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    write_fixture(&site);
+    let data_dir = root.path().join("data/sites/wasm");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let outside = root.path().join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = data_dir.join("escape");
+    #[cfg(windows)]
+    let link_result = std::os::windows::fs::symlink_dir(&outside, &link);
+    #[cfg(unix)]
+    let link_result = std::os::unix::fs::symlink(&outside, &link);
+    #[cfg(not(any(windows, unix)))]
+    let link_result: std::io::Result<()> = Err(std::io::Error::other("unsupported platform"));
+    if link_result.is_err() {
+        // Creating symlinks may require privileges on Windows; skip when unavailable.
+        return;
+    }
+
+    let mut config = cfg(&site, 2000);
+    config.data_dir = data_dir;
+    config.wasm.mounts = vec![tessera_config::WasmMount {
+        guest: "/data".into(),
+        source: tessera_config::WasmMountSource::Data,
+        path: "escape/nested".into(),
+        writable: true,
+    }];
+    let result = tessera_wasm::spawn_wasm_runtime(config);
+    assert!(result.is_err(), "mount through symlink must be rejected");
+    assert!(
+        !outside.join("nested").exists(),
+        "mount validation must not create directories outside the data root"
+    );
+}
+
+#[tokio::test]
 async fn guest_stdio_is_captured_and_truncated_without_trapping() {
     let dir = tempfile::tempdir().unwrap();
     let site = dir.path().join("site");

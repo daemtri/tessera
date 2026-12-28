@@ -283,22 +283,19 @@ pub fn parse_site_config(
     if !is_valid_site_id(&id) {
         return Err(ConfigError::invalid(
             "id",
-            format!("id {id:?} 无效（需匹配 ^[a-z0-9][a-z0-9_-]{{0,31}}$）"),
+            "id 无效（需匹配 ^[a-z0-9][a-z0-9_-]{0,31}$）",
         ));
     }
     if id != dir_name {
-        return Err(ConfigError::invalid(
-            "id",
-            format!("id {id:?} 必须与站点目录名 {dir_name:?} 一致"),
-        ));
+        return Err(ConfigError::invalid("id", "id 必须与站点目录名一致"));
     }
 
     let base_url_raw = raw
         .base_url
         .ok_or_else(|| ConfigError::invalid("base_url", "缺少必填字段 base_url"))?;
     let base_url = normalize_http_url(base_url_raw.trim(), "base_url")?;
-    let parsed_base =
-        Url::parse(&base_url).map_err(|err| ConfigError::invalid("base_url", err.to_string()))?;
+    let parsed_base = Url::parse(&base_url)
+        .map_err(|_| ConfigError::invalid("base_url", "base_url 不是合法 URL"))?;
     let base_host = parsed_base
         .host_str()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
@@ -309,7 +306,7 @@ pub fn parse_site_config(
         Some(value) => parse_duration(value).map_err(|err| {
             ConfigError::invalid(
                 "runtime_timeout",
-                format!("{value:?} 无效（需为 10ms–10m 的时长）: {err}"),
+                format!("无效（需为 10ms–10m 的时长）: {err}"),
             )
         })?,
         None => {
@@ -561,7 +558,7 @@ fn parse_dns(field: &str, raw: &RawDns) -> Result<DnsConfig, ConfigError> {
         _ => {
             return Err(ConfigError::invalid(
                 format!("{field}.type"),
-                format!("{provider_raw:?} 无效（支持 aliyun、dnspod）"),
+                "provider 无效（支持 aliyun、dnspod）",
             ));
         }
     }
@@ -685,7 +682,7 @@ fn parse_deploy(
         }
         _ => Err(ConfigError::invalid(
             format!("{field}.driver"),
-            format!("{driver_raw:?} 无效（支持 aliyun-alb、local）"),
+            "driver 无效（支持 aliyun-alb、local）",
         )),
     }
 }
@@ -717,7 +714,7 @@ fn parse_databases(
         if !matches!(driver.as_str(), "mysql" | "postgres" | "sqlite") {
             return Err(ConfigError::invalid(
                 format!("{field}.driver"),
-                format!("{driver_raw:?} 无效（支持 mysql、postgres、sqlite）"),
+                "driver 无效（支持 mysql、postgres、sqlite）",
             ));
         }
 
@@ -914,10 +911,7 @@ fn parse_mount_path(raw: &str, field: &str) -> Result<(WasmMountSource, String),
     } else if let Some(rest) = raw.strip_prefix("data:") {
         (WasmMountSource::Data, rest)
     } else {
-        return Err(ConfigError::invalid(
-            field,
-            format!("{raw:?} 必须使用 site: 或 data: 前缀"),
-        ));
+        return Err(ConfigError::invalid(field, "必须使用 site: 或 data: 前缀"));
     };
     if relative.is_empty() {
         return Err(ConfigError::invalid(field, "挂载相对路径不能为空"));
@@ -925,18 +919,15 @@ fn parse_mount_path(raw: &str, field: &str) -> Result<(WasmMountSource, String),
     if relative.starts_with('/') || relative.contains('\\') || relative.contains(':') {
         return Err(ConfigError::invalid(
             field,
-            format!("{raw:?} 必须是相对路径且不能包含反斜杠或盘符"),
+            "必须是相对路径且不能包含反斜杠或盘符",
         ));
     }
     if relative.chars().any(|c| c.is_control()) {
-        return Err(ConfigError::invalid(field, format!("{raw:?} 包含控制字符")));
+        return Err(ConfigError::invalid(field, "路径包含控制字符"));
     }
     for segment in relative.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(ConfigError::invalid(
-                field,
-                format!("{raw:?} 不能包含空路径段、. 或 .."),
-            ));
+            return Err(ConfigError::invalid(field, "路径不能包含空路径段、. 或 .."));
         }
     }
     Ok((source, relative.to_string()))
@@ -947,28 +938,22 @@ fn normalize_guest_path(raw: &str, field: &str) -> Result<String, ConfigError> {
         return Err(ConfigError::invalid(field, "guest 路径不能为空"));
     }
     if !raw.starts_with('/') {
-        return Err(ConfigError::invalid(
-            field,
-            format!("guest 路径 {raw:?} 必须以 / 开头"),
-        ));
+        return Err(ConfigError::invalid(field, "guest 路径必须以 / 开头"));
     }
     if raw.contains("..") || raw.contains('\\') || raw.contains('\0') {
         return Err(ConfigError::invalid(
             field,
-            format!("guest 路径 {raw:?} 不能包含 ..、反斜杠或 NUL"),
+            "guest 路径不能包含 ..、反斜杠或 NUL",
         ));
     }
     if raw.chars().any(|c| c.is_control()) {
-        return Err(ConfigError::invalid(
-            field,
-            format!("guest 路径 {raw:?} 包含控制字符"),
-        ));
+        return Err(ConfigError::invalid(field, "guest 路径包含控制字符"));
     }
     let segments: Vec<&str> = raw.split('/').skip(1).collect();
     if segments.is_empty() || segments.iter().any(|s| s.is_empty() || *s == ".") {
         return Err(ConfigError::invalid(
             field,
-            format!("guest 路径 {raw:?} 无效（不能为根路径、含空段或 .）"),
+            "guest 路径无效（不能为根路径、含空段或 .）",
         ));
     }
     Ok(raw.to_string())
@@ -1001,12 +986,12 @@ fn normalize_domain(raw: &str, field: &str, allow_wildcard: bool) -> Result<Stri
     let lowered = trimmed.to_ascii_lowercase();
     let lowered = lowered.trim_end_matches('.').to_string();
     if lowered.is_empty() {
-        return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+        return Err(ConfigError::invalid(field, "域名无效"));
     }
     if lowered.len() > MAX_DOMAIN_LENGTH {
         return Err(ConfigError::invalid(
             field,
-            format!("域名 {raw:?} 超过 {MAX_DOMAIN_LENGTH} 字符"),
+            format!("域名超过 {MAX_DOMAIN_LENGTH} 字符"),
         ));
     }
     if lowered.chars().any(|c| {
@@ -1014,51 +999,45 @@ fn normalize_domain(raw: &str, field: &str, allow_wildcard: bool) -> Result<Stri
             || c.is_control()
             || matches!(c, '/' | '\\' | ':' | '?' | '#' | '@' | '[' | ']')
     }) {
-        return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+        return Err(ConfigError::invalid(field, "域名包含非法字符"));
     }
 
     let (wildcard, base) = if let Some(rest) = lowered.strip_prefix("*.") {
         if !allow_wildcard {
-            return Err(ConfigError::invalid(
-                field,
-                format!("域名 {raw:?} 不支持通配符"),
-            ));
+            return Err(ConfigError::invalid(field, "域名不支持通配符"));
         }
         (true, rest.to_string())
     } else {
         if lowered.contains('*') {
             return Err(ConfigError::invalid(
                 field,
-                format!("域名 {raw:?} 无效：通配符只能位于最左标签"),
+                "域名无效：通配符只能位于最左标签",
             ));
         }
         (false, lowered)
     };
     if base.is_empty() || base.contains('*') {
-        return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+        return Err(ConfigError::invalid(field, "域名无效"));
     }
     if base.parse::<std::net::IpAddr>().is_ok() {
-        return Err(ConfigError::invalid(
-            field,
-            format!("域名 {raw:?} 不能是 IP 地址"),
-        ));
+        return Err(ConfigError::invalid(field, "域名不能是 IP 地址"));
     }
     let labels: Vec<&str> = base.split('.').collect();
     if labels.len() < 2 {
-        return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+        return Err(ConfigError::invalid(field, "域名无效"));
     }
     for label in &labels {
         if label.is_empty() || label.len() > 63 {
-            return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+            return Err(ConfigError::invalid(field, "域名无效"));
         }
         if label.starts_with('-') || label.ends_with('-') {
-            return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+            return Err(ConfigError::invalid(field, "域名无效"));
         }
         if !label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(ConfigError::invalid(field, format!("域名 {raw:?} 无效")));
+            return Err(ConfigError::invalid(field, "域名无效"));
         }
     }
     Ok(if wildcard { format!("*.{base}") } else { base })

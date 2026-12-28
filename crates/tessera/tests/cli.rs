@@ -193,6 +193,32 @@ fn check_site_invalid_config_does_not_leak_secret() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("S3CR3T"), "secret leaked: {err}");
     assert!(!err.contains("postgres://user"), "DSN leaked: {err}");
+
+    // Type mismatch in TOML (serde error normally echoes the value) must not
+    // leak the secret DSN either.
+    std::fs::write(
+        site.join("site.toml"),
+        "id = \"leaky\"\nbase_url = \"https://leaky.example.com\"\n[[domains]]\nhost = \"leaky.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T-TYPE@db/app\"\n",
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("S3CR3T"), "secret leaked: {err}");
+    assert!(!err.contains("postgres://"), "DSN leaked: {err}");
+    assert!(err.contains("TOML"), "safe reason expected: {err}");
+
+    // Legacy [site] format must still explain the flat-format migration.
+    std::fs::write(
+        site.join("site.toml"),
+        "[site]\nid = \"leaky\"\nbase_url = \"https://leaky.example.com\"\n[[site.domains]]\nhost = \"leaky.example.com\"\n",
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("[site]"), "legacy hint missing: {err}");
+    assert!(err.contains("扁平格式"), "legacy hint missing: {err}");
 }
 
 #[test]

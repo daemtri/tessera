@@ -80,7 +80,7 @@ sites/<id>/
 
 每站点可写数据位于 `<data_dir>/sites/<id>/`，不放入站点目录。`site.toml`、`index.js`、`index.wasm`、`lib/`、`templates/` 等服务端文件永不静态暴露。
 
-请求按 Host 匹配站点；`/api/healthz` 为宿主保留接口。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 404；`/api/*` 未命中固定返回 JSON 404。
+请求按 Host 匹配站点；`/api/healthz` 为宿主保留接口。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 根静态挂载 `404.html` / 纯文本 404；`/api/*` 未命中固定返回 JSON 404。
 
 - 每个站点拥有独立 worker 线程与 runtime；同一站点的请求与定时任务串行执行，站点间互不影响。
 - 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
@@ -200,7 +200,7 @@ app.notFound(function (ctx) {
 - `app.get` / `app.post` / `app.put` / `app.patch` / `app.delete` / `app.head` / `app.options` / `app.any(path, handler)`：精确路径匹配；`/api/healthz` 保留。
 - `app.static(prefix, dir)`：挂载站点内静态目录；仅 `GET`/`HEAD`，支持 clean URL（`<path>`、`<path>/index.html`、`<path>.html`）与 `ETag`/`Last-Modified`/304。
 - `app.every(ms, handler)` 与 `app.cron("分 时 日 月 周", handler)`：5 段本地时间 cron；同站点串行不重叠，单次执行受 `runtime_timeout` 限制。
-- `app.notFound(handler)`：用于非 `/api` 的 `GET`/`HEAD` 未命中请求。
+- `app.notFound(handler)`：用于非 `/api` 的 `GET`/`HEAD` 未命中请求；未注册时回退根静态挂载（前缀 `/`）的 `404.html`（404、HTML、`Cache-Control: no-cache`，HEAD 无 body），否则纯文本 404。
 
 处理器 `ctx` 字段：`method`、`path`、`host`、`headers`、`query`、`body`（JSON 请求体解析结果，否则 `null`）、`bodyText`、`bodyError`。响应方式：
 
@@ -224,7 +224,7 @@ Wasm 站点的 `site.toml` 可额外配置：
 ```toml
 [wasm]
 max_memory_bytes = 67108864     # 默认 64 MiB
-fuel = 50000000                 # 可选；始终启用 fuel 计量，未设置时默认 1_000_000_000_000
+fuel = 50000000                 # 可选；未设置时不设 fuel 上限（仍受 runtime_timeout 约束）
 
 [wasm.env]                      # 显式注入，不继承宿主环境变量
 APP_ENV = "production"
@@ -246,7 +246,7 @@ mounts = [
 - **`wasi:config/store`（只读）**：绑定 `wasi:config/store@0.2.0-rc.1`，将扁平 `[settings]` 暴露给组件，仅提供 `get` / `get-all` 读取接口。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
 - **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
-- **资源限制**：线性内存受 `max_memory_bytes` 限制；始终启用 fuel 计量，`fuel` 未设置时默认上限 `1_000_000_000_000`（实例化与每个请求前重置为该预算）；实例化/初始化与请求处理受 `runtime_timeout` 限制。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
+- **资源限制**：线性内存受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
 
 ## 安全与限制
 

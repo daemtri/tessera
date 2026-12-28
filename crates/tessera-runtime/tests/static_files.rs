@@ -240,6 +240,69 @@ fn prefix_boundary_and_longest_match() {
 }
 
 #[test]
+fn root_mount_serves_legacy_404_html_for_get_and_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path();
+    std::fs::create_dir_all(site.join("public")).unwrap();
+    std::fs::write(site.join("public/404.html"), "<h1>missing</h1>").unwrap();
+    let files = StaticFiles::new(
+        site,
+        &[StaticMount {
+            prefix: "/".into(),
+            dir: "public".into(),
+        }],
+    )
+    .unwrap();
+
+    let get = files
+        .serve_404(&req(Method::GET, "/missing", &[]), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(get.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get.headers.get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(get.headers.get("cache-control").unwrap(), "no-cache");
+    assert_eq!(get.body, Bytes::from_static(b"<h1>missing</h1>"));
+
+    let head = files
+        .serve_404(&req(Method::HEAD, "/missing", &[]), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        head.headers.get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(head.headers.get("cache-control").unwrap(), "no-cache");
+    assert!(head.body.is_empty());
+
+    // Only a root mount participates; absent 404.html falls through.
+    let non_root = StaticFiles::new(
+        site,
+        &[StaticMount {
+            prefix: "/static".into(),
+            dir: "public".into(),
+        }],
+    )
+    .unwrap();
+    assert!(
+        non_root
+            .serve_404(&req(Method::GET, "/missing", &[]), None)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_file(site.join("public/404.html")).unwrap();
+    assert!(
+        files
+            .serve_404(&req(Method::GET, "/missing", &[]), None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn invalid_mounts_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let site = dir.path();

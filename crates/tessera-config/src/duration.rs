@@ -12,7 +12,7 @@ pub fn parse_duration(raw: &str) -> Result<Duration, ConfigError> {
     if duration < MIN_RUNTIME_TIMEOUT || duration > MAX_RUNTIME_TIMEOUT {
         return Err(ConfigError::invalid(
             "runtime_timeout",
-            format!("时长 {raw:?} 必须在 10ms–10m 之间"),
+            "时长必须在 10ms–10m 之间",
         ));
     }
     Ok(duration)
@@ -29,10 +29,7 @@ pub(crate) fn parse_duration_unbounded(raw: &str) -> Result<Duration, ConfigErro
         return Ok(Duration::ZERO);
     }
     if input.starts_with('-') || input.starts_with('+') {
-        return Err(ConfigError::invalid(
-            "duration",
-            format!("时长 {raw:?} 无效（不能带正负号）"),
-        ));
+        return Err(ConfigError::invalid("duration", "时长无效（不能带正负号）"));
     }
 
     let bytes = input.as_bytes();
@@ -47,10 +44,7 @@ pub(crate) fn parse_duration_unbounded(raw: &str) -> Result<Duration, ConfigErro
             index += 1;
         }
         if !saw_digit {
-            return Err(ConfigError::invalid(
-                "duration",
-                format!("时长 {raw:?} 无效"),
-            ));
+            return Err(ConfigError::invalid("duration", "时长无效"));
         }
         let int_part = &input[number_start..index];
 
@@ -64,10 +58,7 @@ pub(crate) fn parse_duration_unbounded(raw: &str) -> Result<Duration, ConfigErro
                 index += 1;
             }
             if frac_digits == 0 {
-                return Err(ConfigError::invalid(
-                    "duration",
-                    format!("时长 {raw:?} 无效"),
-                ));
+                return Err(ConfigError::invalid("duration", "时长无效"));
             }
             frac_part = &input[frac_start..index];
         }
@@ -83,25 +74,19 @@ pub(crate) fn parse_duration_unbounded(raw: &str) -> Result<Duration, ConfigErro
             "m" => 60_000_000_000,
             "h" => 3_600_000_000_000,
             "" => {
-                return Err(ConfigError::invalid(
-                    "duration",
-                    format!("时长 {raw:?} 缺少单位"),
-                ));
+                return Err(ConfigError::invalid("duration", "时长缺少单位"));
             }
             _ => {
-                return Err(ConfigError::invalid(
-                    "duration",
-                    format!("时长 {raw:?} 包含不支持的单调单位 {unit:?}"),
-                ));
+                return Err(ConfigError::invalid("duration", "时长包含不支持的单位"));
             }
         };
 
         let int_value: u128 = int_part
             .parse()
-            .map_err(|_| ConfigError::invalid("duration", format!("时长 {raw:?} 超出范围")))?;
+            .map_err(|_| ConfigError::invalid("duration", "时长超出范围"))?;
         let mut component = int_value
             .checked_mul(unit_nanos)
-            .ok_or_else(|| ConfigError::invalid("duration", format!("时长 {raw:?} 超出范围")))?;
+            .ok_or_else(|| ConfigError::invalid("duration", "时长超出范围"))?;
 
         if frac_digits > 0 {
             // Only up to nanosecond precision is meaningful; ignore extra
@@ -109,22 +94,20 @@ pub(crate) fn parse_duration_unbounded(raw: &str) -> Result<Duration, ConfigErro
             let keep = frac_digits.min(9);
             let frac_value: u128 = frac_part[..keep]
                 .parse()
-                .map_err(|_| ConfigError::invalid("duration", format!("时长 {raw:?} 无效")))?;
+                .map_err(|_| ConfigError::invalid("duration", "时长无效"))?;
             let scale = 10u128.pow(keep as u32);
             component = component
                 .checked_add(frac_value * unit_nanos / scale)
-                .ok_or_else(|| {
-                    ConfigError::invalid("duration", format!("时长 {raw:?} 超出范围"))
-                })?;
+                .ok_or_else(|| ConfigError::invalid("duration", "时长超出范围"))?;
         }
 
         total_nanos = total_nanos
             .checked_add(component)
-            .ok_or_else(|| ConfigError::invalid("duration", format!("时长 {raw:?} 超出范围")))?;
+            .ok_or_else(|| ConfigError::invalid("duration", "时长超出范围"))?;
     }
 
     let secs = u64::try_from(total_nanos / 1_000_000_000)
-        .map_err(|_| ConfigError::invalid("duration", format!("时长 {raw:?} 超出范围")))?;
+        .map_err(|_| ConfigError::invalid("duration", "时长超出范围"))?;
     let nanos = (total_nanos % 1_000_000_000) as u32;
     Ok(Duration::new(secs, nanos))
 }

@@ -5,13 +5,19 @@ mod registry;
 mod reload;
 mod router;
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use router::normalize_host;
+
+/// Maximum time to wait after a shutdown signal for in-flight connections and
+/// requests to drain. Bounded so a stalled client (for example a partial POST
+/// body that never completes) cannot prevent process exit; 5s covers normal
+/// handlers (the default `runtime_timeout` is 2s) while keeping exit prompt.
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Host-level configuration assembled from `config.toml` and CLI overrides.
 #[derive(Debug, Clone)]
@@ -40,7 +46,14 @@ pub enum HostError {
 pub struct Host {
     config: Arc<HostConfig>,
     registry: Arc<registry::SiteRegistry>,
-    watcher: Mutex<Option<reload::ReloadWatcher>>,
+    watcher: Arc<Mutex<Option<reload::ReloadWatcher>>>,
+}
+
+fn stop_watcher(watcher: &Mutex<Option<reload::ReloadWatcher>>) {
+    let watcher = watcher.lock().unwrap_or_else(|err| err.into_inner()).take();
+    if let Some(watcher) = watcher {
+        watcher.stop();
+    }
 }
 
 /// Scan the sites directory, build runtimes and return a ready host.
@@ -57,7 +70,7 @@ pub fn build_host(config: HostConfig) -> Result<Host, HostError> {
     Ok(Host {
         config,
         registry,
-        watcher: Mutex::new(Some(watcher)),
+        watcher: Arc::new(Mutex::new(Some(watcher))),
     })
 }
 
@@ -70,17 +83,16 @@ impl Host {
     /// Stop all site runtimes and watchers. Safe to call more than once.
     pub fn shutdown(&self) {
         self.registry.shutdown();
-        let watcher = self
-            .watcher
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take();
-        if let Some(watcher) = watcher {
-            watcher.stop();
-        }
+        stop_watcher(&self.watcher);
     }
 
     /// Bind the configured listener and serve until `shutdown` resolves.
+    ///
+    /// On a shutdown signal the listener stops accepting, the watcher stops
+    /// immediately, and site runtimes receive a graceful shutdown (already
+    /// executing handlers can finish replying). Waiting for open connections
+    /// is bounded by [`SHUTDOWN_DRAIN_TIMEOUT`] so a stalled client cannot hang
+    /// process exit.
     pub async fn serve(
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
@@ -93,10 +105,56 @@ impl Host {
         if let Ok(addr) = listener.local_addr() {
             tracing::info!(listen = %addr, "tessera host listening");
         }
-        let result = axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown)
-            .await;
-        self.shutdown();
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_graceful = notify.clone();
+        let graceful = async move {
+            shutdown.await;
+            notify_graceful.notify_one();
+        };
+        let serve_fut = axum::serve(listener, self.router())
+            .with_graceful_shutdown(graceful)
+            .into_future();
+        tokio::pin!(serve_fut);
+
+        let registry = self.registry.clone();
+        let watcher = self.watcher.clone();
+        let cleanup_registry = registry.clone();
+        let cleanup_watcher = watcher.clone();
+        let cleanup = async move {
+            notify.notified().await;
+            cleanup_registry.shutdown();
+            stop_watcher(&cleanup_watcher);
+        };
+
+        let mut signalled = false;
+        let result = tokio::select! {
+            result = &mut serve_fut => result,
+            _ = cleanup => {
+                signalled = true;
+                Ok(())
+            }
+        };
+
+        let result = if signalled {
+            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut serve_fut).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
+                        "graceful shutdown timed out; forcing exit"
+                    );
+                    Ok(())
+                }
+            }
+        } else {
+            result
+        };
+
+        // Idempotent cleanup; also covers the server ending without a signal
+        // and guarantees everything is stopped before serve returns.
+        registry.shutdown();
+        stop_watcher(&watcher);
         result.map_err(|err| HostError::Io(format!("server error: {err}")))
     }
 }
@@ -201,5 +259,107 @@ mod tests {
             result.is_ok(),
             "graceful shutdown should succeed: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_request_body_shutdown_is_bounded_and_cleans_up() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let dir = sites.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("site.toml"),
+            "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.js"),
+            br#"app.get("/", function(){ return "x"; });"#,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let host = build_host(HostConfig {
+            listen: addr,
+            base_url: None,
+            sites_root: sites,
+            data_dir: root.path().join("data"),
+            trust_proxy: false,
+            version: "2.0.0".into(),
+            watch_debounce: Duration::from_millis(50),
+        })
+        .unwrap();
+        let registry = host.registry.clone();
+        let watcher = host.watcher.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let serve_task = tokio::spawn(async move {
+            host.serve(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut stream = loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => break stream,
+                Err(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "server did not bind"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        // Send headers plus a partial body, then leave the connection open so
+        // the request body read can never complete on its own.
+        stream
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: app.example.com\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        let _ = shutdown_tx.send(());
+        let result =
+            tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(1), serve_task)
+                .await
+                .expect("Host::serve must return within the shutdown bound")
+                .unwrap();
+        assert!(
+            result.is_ok(),
+            "graceful shutdown should succeed: {result:?}"
+        );
+        assert!(
+            started.elapsed() <= SHUTDOWN_DRAIN_TIMEOUT,
+            "shutdown took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(registry.is_shutdown(), "registry must be shut down");
+        assert!(
+            watcher.lock().unwrap().is_none(),
+            "watcher must be stopped during shutdown"
+        );
+        let slot = registry.resolve("app.example.com").unwrap();
+        let runtime = slot.runtime.as_ref().unwrap();
+        let request = tessera_runtime::RuntimeRequest {
+            method: http::Method::GET,
+            uri: "/".parse().unwrap(),
+            host: "app.example.com".into(),
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        };
+        let err = runtime.handle(request).await.unwrap_err();
+        assert!(
+            matches!(err, tessera_runtime::RuntimeError::Unavailable(_)),
+            "runtime must be stopped: {err:?}"
+        );
+        drop(stream);
     }
 }

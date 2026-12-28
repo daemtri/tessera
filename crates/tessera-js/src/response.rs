@@ -190,6 +190,10 @@ fn insert_static(headers: &mut HeaderMap, name: &'static str, value: &'static st
     );
 }
 
+pub(crate) fn not_found_response() -> RuntimeResponse {
+    text_fixed(StatusCode::NOT_FOUND, "404 Not Found")
+}
+
 pub(crate) fn handler_error_response(is_api: bool) -> RuntimeResponse {
     if is_api {
         json_fixed(

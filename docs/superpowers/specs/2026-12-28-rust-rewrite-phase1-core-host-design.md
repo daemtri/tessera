@@ -312,7 +312,7 @@ APP_ENV = "production"
 mounts = [
   # site:<rel> 相对站点目录；强制 writable=false；路径必须存在且不得越界
   { guest = "/public", path = "site:public", writable = false },
-  # data:<rel> 相对每站点数据目录 <data_dir>/sites/<id>/；目录自动创建；可写
+  # data:<rel> 相对每站点数据目录 <data_dir>/sites/<id>/；目录自动创建；默认只读，仅显式 writable = true 时可写
   { guest = "/data", path = "data:cache", writable = true },
 ]
 ```
@@ -321,7 +321,7 @@ mounts = [
 
 - **网络（默认开放，无限制）**：通过标准 WASI Preview 2 `wasi:sockets`（`network`、`instance-network`、`tcp-create-socket`、`udp-create-socket`、`tcp`、`udp`、`ip-name-lookup`）提供 TCP 连接/监听/接受、收发、UDP 绑定/发送/接收与 DNS 解析。宿主对 WASI 上下文启用 `inherit_network()` 与地址解析（`allow_ip_name_lookup(true)`），**不设目标/地址/端口白名单，不拦截私有/回环/链路本地/云元数据 IP，不限制协议类别**；仅保留资源上限与超时保护。不暴露原始 IP 包/ICMP。
 - **出站 HTTP(S)（默认开放）**：通过标准 `wasi:http/outgoing-handler`（`wasmtime-wasi-http` 默认 send-request 实现）访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验，重定向按 WASI HTTP 语义处理；请求/响应体与操作时间受宿主资源上限约束。
-- **文件系统（默认不挂载）**：通过标准 WASI Preview 2 `wasi:filesystem` preopen 目录提供；只允许 `site:<相对路径>`（只读，`writable=true` 报配置错误）与 `data:<相对路径>`（映射到 `<data_dir>/sites/<id>/`，目录自动创建、可读写）；禁止空/重复 `guest`、`..`、绝对宿主路径与任意宿主机路径；canonicalize 后必须位于对应根内；guest 路径以 `/` 开头（如 `/public`、`/data`）。
+- **文件系统（默认不挂载）**：通过标准 WASI Preview 2 `wasi:filesystem` preopen 目录提供；只允许 `site:<相对路径>`（只读，`writable=true` 报配置错误）与 `data:<相对路径>`（映射到 `<data_dir>/sites/<id>/`，目录自动创建、默认只读，仅显式 `writable=true` 时可写）；禁止空/重复 `guest`、`..`、绝对宿主路径与任意宿主机路径；canonicalize 后必须位于对应根内；guest 路径以 `/` 开头（如 `/public`、`/data`）。
 - **环境变量（默认不继承）**：仅 `[wasm.env]` 字符串键值显式注入 WASI environment；禁止从宿主进程环境读取或透传。
 - **站点配置（只读）**：通过标准 `wasi:config/store`（`wasmtime-wasi-config` 52.0.1）把 `site.toml` 的 `[settings]` 暴露给 Wasm 组件；仅支持读取（`get`/`get-all`），写入/删除返回只读错误。值转换规则：嵌套表用 `.` 连接键名扁平化（如 `database.host`），字符串原样，布尔值 `true`/`false`，整数/浮点数十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store；修改 `[settings]` 触发热重载后新实例读取新值。`[settings]` 与 JS `app.settings` 是同一份只读配置，不包含宿主环境变量、密钥文件或 DSN 等未写入 `[settings]` 的内容。
 - **标准 I/O 与其他 WASI**：无 args；stdin 为空；stdout/stderr 捕获到 `tracing`（单请求 ≤64 KiB，截断并标记）；WASI clocks/random 可用；不自动预打开任何目录；`wasi:cli/terminal-*` 不提供（stdout/stderr 为普通流）。

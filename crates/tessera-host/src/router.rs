@@ -122,6 +122,9 @@ async fn handle_inner(
         return (resp, site);
     };
 
+    if state.registry.is_shutdown() {
+        return (unavailable(is_api), site);
+    }
     if let Some(length) = content_length(&req)
         && length > MAX_REQUEST_BODY as u64
     {
@@ -129,7 +132,7 @@ async fn handle_inner(
     }
 
     let (parts, body) = req.into_parts();
-    let body = match read_body_limited(body, MAX_REQUEST_BODY).await {
+    let body = match read_body_limited(body, MAX_REQUEST_BODY, &state.registry).await {
         Ok(body) => body,
         Err(BodyReadError::TooLarge) => return (payload_too_large(is_api), site),
         Err(BodyReadError::Io) => {
@@ -140,6 +143,7 @@ async fn handle_inner(
             };
             return (resp, site);
         }
+        Err(BodyReadError::Shutdown) => return (unavailable(is_api), site),
     };
 
     let runtime_req = RuntimeRequest {
@@ -289,12 +293,28 @@ fn healthz_response(method: &Method, version: &str) -> Response {
 enum BodyReadError {
     TooLarge,
     Io,
+    Shutdown,
 }
 
-async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, BodyReadError> {
+async fn read_body_limited(
+    body: Body,
+    limit: usize,
+    registry: &SiteRegistry,
+) -> Result<Bytes, BodyReadError> {
     let mut body = body;
     let mut collected = Vec::new();
-    while let Some(frame) = body.frame().await {
+    let mut shutdown = registry.subscribe_shutdown();
+    if *shutdown.borrow() {
+        return Err(BodyReadError::Shutdown);
+    }
+    loop {
+        let frame = tokio::select! {
+            _ = shutdown.changed() => return Err(BodyReadError::Shutdown),
+            frame = body.frame() => frame,
+        };
+        let Some(frame) = frame else {
+            break;
+        };
         let frame = frame.map_err(|_| BodyReadError::Io)?;
         if let Ok(data) = frame.into_data() {
             let new_len = collected.len().saturating_add(data.len());
@@ -305,6 +325,14 @@ async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, BodyReadEr
         }
     }
     Ok(Bytes::from(collected))
+}
+
+fn unavailable(is_api: bool) -> Response {
+    if is_api {
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "服务不可用")
+    } else {
+        text_error(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
+    }
 }
 
 fn convert_runtime_response(response: RuntimeResponse) -> Result<Response, ()> {

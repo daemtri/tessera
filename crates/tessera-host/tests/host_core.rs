@@ -818,6 +818,30 @@ fn malformed_site_toml_does_not_log_secret_values() {
         "id = \"keyleak\"\nbase_url = \"https://keyleak.example.com\"\n[[domains]]\nhost = \"keyleak.example.com\"\naccess_key_secret = \"S3CR3T-KEY\n",
     )
     .unwrap();
+    let mismatch_dir = sites.join("typemismatch");
+    std::fs::create_dir_all(&mismatch_dir).unwrap();
+    std::fs::write(
+        mismatch_dir.join("index.js"),
+        "app.get(\"/\", function(){ return 1; });",
+    )
+    .unwrap();
+    std::fs::write(
+        mismatch_dir.join("site.toml"),
+        "id = \"typemismatch\"\nbase_url = \"https://typemismatch.example.com\"\n[[domains]]\nhost = \"typemismatch.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T-TYPE@db/app\"\n",
+    )
+    .unwrap();
+    let legacy_dir = sites.join("legacyfmt");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(
+        legacy_dir.join("index.js"),
+        "app.get(\"/\", function(){ return 1; });",
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_dir.join("site.toml"),
+        "[site]\nid = \"legacyfmt\"\nbase_url = \"https://legacyfmt.example.com\"\n[[site.domains]]\nhost = \"legacyfmt.example.com\"\n",
+    )
+    .unwrap();
 
     let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let writer_buffer = buffer.clone();
@@ -840,6 +864,14 @@ fn malformed_site_toml_does_not_log_secret_values() {
     assert!(
         !logs.contains("postgres://user"),
         "DSN leaked into logs: {logs}"
+    );
+    assert!(
+        logs.contains("TOML 解析失败"),
+        "safe TOML error category expected in logs: {logs}"
+    );
+    assert!(
+        logs.contains("[site]") && logs.contains("扁平格式"),
+        "legacy format hint expected in logs: {logs}"
     );
 }
 

@@ -261,6 +261,53 @@ fn wasm_tables_rejected_on_js_site_and_duration_limits_enforced() {
 }
 
 #[test]
+fn sanitized_errors_hide_toml_and_url_secrets_and_expose_safe_reasons() {
+    // TOML/serde type-mismatch messages can echo offending values; sanitized
+    // output and Display must only expose a safe category/position.
+    let mismatched = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T@db/app\"\n";
+    let err = parse_site_config("demo", mismatched, SiteEntryKind::Js).unwrap_err();
+    let sanitized = err.sanitized();
+    assert!(sanitized.contains("TOML"), "{sanitized}");
+    assert!(!sanitized.contains("S3CR3T"), "{sanitized}");
+    assert!(!sanitized.contains("postgres://"), "{sanitized}");
+    assert!(!err.to_string().contains("S3CR3T"), "{err}");
+
+    let app_mismatch = "[[server]]\nlisten = \"https://user:S3CR3T@example.com\"\n";
+    let err = parse_app_config(app_mismatch, Path::new("/tmp/tessera")).unwrap_err();
+    let sanitized = err.sanitized();
+    assert!(
+        matches!(err, ConfigError::Toml(_)),
+        "expected Toml variant: {err:?}"
+    );
+    assert!(sanitized.contains("TOML"), "{sanitized}");
+    assert!(!sanitized.contains("S3CR3T"), "{sanitized}");
+
+    // Invalid errors keep their safe reason (field path + explanation) while
+    // never echoing URL userinfo.
+    let err = parse_app_config(
+        "[server]\nbase_url = \"https://user:S3CR3T@example.com\"\n",
+        Path::new("/tmp/tessera"),
+    )
+    .unwrap_err();
+    let sanitized = err.sanitized();
+    assert!(sanitized.contains("server.base_url"), "{sanitized}");
+    assert!(sanitized.contains("用户信息"), "{sanitized}");
+    assert!(!sanitized.contains("S3CR3T"), "{sanitized}");
+    assert!(!sanitized.contains("user"), "{sanitized}");
+
+    // Legacy format hint is preserved in sanitized output for CLI/host logs.
+    let err = parse_site_config(
+        "demo",
+        "[site]\nid = \"demo\"\nbase_url = \"http://x.example.com\"\n[[site.domains]]\nhost = \"x.example.com\"\n",
+        SiteEntryKind::Js,
+    )
+    .unwrap_err();
+    let sanitized = err.sanitized();
+    assert!(sanitized.contains("[site]"), "{sanitized}");
+    assert!(sanitized.contains("扁平格式"), "{sanitized}");
+}
+
+#[test]
 fn site_basic_fields_validation_and_normalization() {
     let source = r#"
 id = "demo"

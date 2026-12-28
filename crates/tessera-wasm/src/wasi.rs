@@ -241,6 +241,72 @@ fn canonicalize_dir(path: &Path, label: &str) -> Result<PathBuf, WasmError> {
     Ok(canonical)
 }
 
+/// Create `relative` under the canonical `root` one component at a time,
+/// refusing to traverse or create through any symbolic link. This keeps a
+/// guest-created symlink inside a writable data directory from redirecting
+/// mount directory creation outside the per-site data root.
+fn create_confined_dir(root: &Path, relative: &Path) -> Result<PathBuf, WasmError> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return Err(WasmError::Load(format!(
+                "wasm data mount path {relative:?} must be a relative path without . or .."
+            )));
+        };
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WasmError::Load(format!(
+                        "wasm data mount path {relative:?} traverses a symbolic link"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(WasmError::Load(format!(
+                        "wasm data mount path {relative:?} is not a directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => {
+                        return Err(WasmError::Load(format!(
+                            "failed to create wasm data mount {}: {create_err}",
+                            current.display()
+                        )));
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&current).map_err(|err| {
+                    WasmError::Load(format!(
+                        "failed to inspect wasm data mount {}: {err}",
+                        current.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(WasmError::Load(format!(
+                        "wasm data mount path {relative:?} is not a confined directory"
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(WasmError::Load(format!(
+                    "failed to inspect wasm data mount {}: {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    let canonical = canonicalize_dir(&current, "data mount")?;
+    if !canonical.starts_with(root) {
+        return Err(WasmError::Load(format!(
+            "wasm data mount path {relative:?} escapes data directory"
+        )));
+    }
+    Ok(canonical)
+}
+
 /// Resolve and validate `[wasm.fs]` mounts against `site_dir` and `data_dir`.
 pub(crate) fn resolve_mounts(config: &WasmConfig) -> Result<Vec<ResolvedMount>, WasmError> {
     if config.wasm.mounts.is_empty() {
@@ -297,20 +363,7 @@ pub(crate) fn resolve_mounts(config: &WasmConfig) -> Result<Vec<ResolvedMount>, 
                         canonical
                     }
                 };
-                let candidate = root.join(&mount.path);
-                std::fs::create_dir_all(&candidate).map_err(|err| {
-                    WasmError::Load(format!(
-                        "failed to create wasm data mount {}: {err}",
-                        candidate.display()
-                    ))
-                })?;
-                let canonical = canonicalize_dir(&candidate, "data mount")?;
-                if !canonical.starts_with(&root) {
-                    return Err(WasmError::Load(format!(
-                        "wasm data mount {:?} escapes data directory",
-                        mount.guest
-                    )));
-                }
+                let canonical = create_confined_dir(&root, &mount.path)?;
                 let perms = if mount.writable {
                     FsPerms::ReadWrite
                 } else {

@@ -98,6 +98,7 @@ pub(crate) struct SiteRegistry {
     failures: Mutex<HashMap<String, String>>,
     last_rescan: Mutex<Option<Instant>>,
     shutdown: AtomicBool,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 enum SpawnFailure {
@@ -134,6 +135,7 @@ impl SiteRegistry {
             ))
         })?;
 
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let registry = Self {
             config: config.clone(),
             state: RwLock::new(RegistryState::default()),
@@ -141,6 +143,7 @@ impl SiteRegistry {
             failures: Mutex::new(HashMap::new()),
             last_rescan: Mutex::new(None),
             shutdown: AtomicBool::new(false),
+            shutdown_tx,
         };
 
         let mut slots = BTreeMap::new();
@@ -268,14 +271,19 @@ impl SiteRegistry {
         read_lock(&self.state).hosts.contains_key(host)
     }
 
-    fn is_shutdown(&self) -> bool {
+    pub(crate) fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub(crate) fn shutdown(&self) {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
+        let _ = self.shutdown_tx.send(true);
         let slots: Vec<Arc<SiteSlot>> = {
             let state = read_lock(&self.state);
             state.slots.values().cloned().collect()
@@ -1040,6 +1048,7 @@ mod tests {
         let mut slots = BTreeMap::new();
         slots.insert("app".to_string(), slot);
         let (hosts, default_slot) = build_routing(&slots);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         SiteRegistry {
             config,
             state: RwLock::new(RegistryState {
@@ -1051,6 +1060,7 @@ mod tests {
             failures: Mutex::new(HashMap::new()),
             last_rescan: Mutex::new(None),
             shutdown: AtomicBool::new(false),
+            shutdown_tx,
         }
     }
 

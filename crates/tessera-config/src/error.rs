@@ -5,7 +5,7 @@ use std::path::Path;
 pub enum ConfigError {
     #[error("{path}: {message}")]
     Invalid { path: String, message: String },
-    #[error("解析 TOML 失败: {0}")]
+    #[error("解析 TOML 失败（语法或类型错误）")]
     Toml(#[from] toml::de::Error),
     #[error("读取 {path} 失败: {source}")]
     Io {
@@ -38,9 +38,12 @@ impl ConfigError {
     /// values and other content that may contain secrets or DSNs.
     pub fn sanitized(&self) -> String {
         match self {
-            Self::Invalid { path, .. } => path.clone(),
-            Self::Toml(source) => source.message().to_string(),
-            Self::Io { path, .. } => path.clone(),
+            Self::Invalid { path, message } => format!("{path}: {message}"),
+            Self::Toml(source) => match source.span() {
+                Some(span) => format!("TOML 解析失败（语法或类型错误，位置 {}）", span.start),
+                None => "TOML 解析失败（语法或类型错误）".to_string(),
+            },
+            Self::Io { path, .. } => format!("读取 {path} 失败"),
         }
     }
 }
