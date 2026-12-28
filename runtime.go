@@ -1610,24 +1610,43 @@ func (inst *runtimeInstance) timerFired(id uint64, spec timerSpec) {
 		if closed {
 			return
 		}
-		inst.executeTimerTask(spec)
-		inst.scheduleTimer(spec)
+		inst.startTimerTaskOperation(spec)
 	})
 }
 
-func (inst *runtimeInstance) executeTimerTask(spec timerSpec) {
-	inst.setPhase("timer", spec.desc)
-	defer inst.setPhase("", "")
-	_, err := inst.runJS(func() (goja.Value, error) {
-		_, err := spec.handler(goja.Undefined())
-		return nil, err
+func (inst *runtimeInstance) startTimerTaskOperation(spec timerSpec) {
+	op := newRuntimeOperation(inst, inst.timeout, "timer", spec.desc, func(res runtimeHandlerResult) {
+		if errors.Is(res.err, errRuntimeTimeout) {
+			inst.log.Error("定时任务执行超时", "site", inst.siteID, "task", spec.desc)
+		} else if res.err != nil && !errors.Is(res.err, errRuntimeStopped) {
+			inst.log.Error("定时任务执行失败", "site", inst.siteID, "task", spec.desc, "err", res.err)
+		}
+		inst.timersMu.Lock()
+		closed := inst.timersClosed
+		inst.timersMu.Unlock()
+		if !closed {
+			inst.scheduleTimer(spec)
+		}
 	})
-	if err == nil {
+	if op.isDone() {
 		return
 	}
-	if errors.Is(err, errRuntimeTimeout) {
-		inst.log.Error("定时任务执行超时", "site", inst.siteID, "task", spec.desc)
-		return
+	_, err := inst.runOperationJS(op, func() (goja.Value, error) {
+		value, err := spec.handler(goja.Undefined())
+		if err != nil {
+			op.complete(runtimeHandlerResult{err: err})
+			return nil, nil
+		}
+		if runtimeIsPromise(value) {
+			inst.attachOperationPromise(op, value, func(goja.Value) runtimeHandlerResult {
+				return runtimeHandlerResult{}
+			})
+			return nil, nil
+		}
+		op.complete(runtimeHandlerResult{})
+		return nil, nil
+	})
+	if err != nil && !op.isDone() {
+		op.complete(runtimeHandlerResult{err: err})
 	}
-	inst.log.Error("定时任务执行失败", "site", inst.siteID, "task", spec.desc, "err", err)
 }

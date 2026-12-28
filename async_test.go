@@ -155,6 +155,143 @@ app.get("/api/ok", function () {
 	}
 }
 
+func TestRuntimeAsyncTimer(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+app.every(15, async function () {
+  await Promise.resolve();
+  console.log("async-tick");
+});
+app.get("/api/ok", function () { return { ok: true }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Logger = logger })
+	waitFor(t, 2*time.Second, func() bool { return strings.Count(logBuf.String(), "async-tick") >= 2 })
+	rt.Stop()
+	before := strings.Count(logBuf.String(), "async-tick")
+	time.Sleep(60 * time.Millisecond)
+	if after := strings.Count(logBuf.String(), "async-tick"); after != before {
+		t.Fatalf("timer kept firing after Stop: before=%d after=%d\n%s", before, after, logBuf.String())
+	}
+}
+
+func TestRuntimeAsyncTimerFailureContinues(t *testing.T) {
+	t.Run("rejection", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		dir := writeRuntimeSite(t, map[string]string{
+			"index.js": `
+app.every(20, async function () {
+  console.log("tick-fail");
+  await Promise.reject(new Error("timer-boom"));
+});
+app.get("/api/ok", function () { return { ok: true }; });`,
+		})
+		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Logger = logger })
+		waitFor(t, 2*time.Second, func() bool {
+			out := logBuf.String()
+			return strings.Contains(out, "定时任务执行失败") && strings.Count(out, "tick-fail") >= 2
+		})
+		if out := logBuf.String(); !strings.Contains(out, "timer-boom") || !strings.Contains(out, "task=every(20ms)") {
+			t.Fatalf("timer rejection log missing details:\n%s", out)
+		}
+		if rec := runtimeRequest(rt, http.MethodGet, "/api/ok", "", ""); rec.Code != http.StatusOK {
+			t.Fatalf("/api/ok after timer rejection => %d", rec.Code)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		dir := writeRuntimeSite(t, map[string]string{
+			"index.js": `
+app.every(20, async function () {
+  console.log("tick-timeout");
+  await new Promise(function () {});
+});
+app.get("/api/ok", function () { return { ok: true }; });`,
+		})
+		rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+			c.Logger = logger
+			c.Timeout = 80 * time.Millisecond
+		})
+		waitFor(t, 3*time.Second, func() bool {
+			out := logBuf.String()
+			return strings.Contains(out, "定时任务执行超时") && strings.Count(out, "tick-timeout") >= 2
+		})
+		if rec := runtimeRequest(rt, http.MethodGet, "/api/ok", "", ""); rec.Code != http.StatusOK {
+			t.Fatalf("/api/ok after timer timeout => %d", rec.Code)
+		}
+	})
+}
+
+func TestRuntimeStopCancelsAsyncHandler(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+app.get("/api/wait", async function () {
+  console.log("waiting");
+  await new Promise(function () {});
+  return { ok: true };
+});`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Logger = logger })
+	done := make(chan int, 1)
+	go func() {
+		done <- runtimeRequest(rt, http.MethodGet, "/api/wait", "", "").Code
+	}()
+	waitFor(t, time.Second, func() bool { return strings.Contains(logBuf.String(), "waiting") })
+	start := time.Now()
+	rt.Stop()
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Fatalf("Stop took too long: %v", elapsed)
+	}
+	select {
+	case code := <-done:
+		if code != http.StatusInternalServerError && code != http.StatusGatewayTimeout {
+			t.Fatalf("cancelled async handler => %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled async handler request did not finish")
+	}
+}
+
+func TestRuntimeReloadCancelsInFlightAsync(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+app.get("/api/wait", async function () {
+  console.log("old-waiting");
+  await new Promise(function () {});
+  return { v: 1 };
+});
+app.get("/api/v", function () { return { v: 1 }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.Logger = logger
+		c.WatchInterval = 20 * time.Millisecond
+	})
+	rt.StartWatcher()
+	done := make(chan int, 1)
+	go func() {
+		done <- runtimeRequest(rt, http.MethodGet, "/api/wait", "", "").Code
+	}()
+	waitFor(t, time.Second, func() bool { return strings.Contains(logBuf.String(), "old-waiting") })
+	writeRuntimeFileChanged(t, dir, "index.js", `app.get("/api/v", function () { return { v: 2 }; });`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/v", "", "")
+		return rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `"v":2`)
+	})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("old in-flight async handler was not canceled on reload")
+	}
+}
+
 func TestRuntimeAsyncResponseGetterError(t *testing.T) {
 	var logBuf syncBuffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))

@@ -203,13 +203,12 @@ func (inst *runtimeInstance) startHandlerOperation(op *runtimeOperation, handler
 	}
 }
 
-func (inst *runtimeInstance) attachHandlerPromise(op *runtimeOperation, value goja.Value) {
+func (inst *runtimeInstance) attachOperationPromise(op *runtimeOperation, value goja.Value, resolve func(goja.Value) runtimeHandlerResult) {
 	onFulfilled := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if op.isDone() {
 			return goja.Undefined()
 		}
-		resp, err := inst.safeResponseFromValue(call.Argument(0))
-		op.complete(runtimeHandlerResult{resp: resp, err: err})
+		op.complete(resolve(call.Argument(0)))
 		return goja.Undefined()
 	})
 	onRejected := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
@@ -222,6 +221,13 @@ func (inst *runtimeInstance) attachHandlerPromise(op *runtimeOperation, value go
 	if _, err := inst.awaitPromise(goja.Undefined(), value, onFulfilled, onRejected); err != nil && !op.isDone() {
 		op.complete(runtimeHandlerResult{err: err})
 	}
+}
+
+func (inst *runtimeInstance) attachHandlerPromise(op *runtimeOperation, value goja.Value) {
+	inst.attachOperationPromise(op, value, func(v goja.Value) runtimeHandlerResult {
+		resp, err := inst.safeResponseFromValue(v)
+		return runtimeHandlerResult{resp: resp, err: err}
+	})
 }
 
 // postRuntimeJob schedules fn on the event loop without waiting for it.
