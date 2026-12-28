@@ -1,3 +1,4 @@
+mod acme;
 mod deploy;
 mod dns;
 mod state;
