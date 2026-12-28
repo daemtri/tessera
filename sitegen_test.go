@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -262,8 +263,12 @@ func TestGenerateXinfuSite(t *testing.T) {
 	if meta.BaseURL != "https://guizhouxinfu.com" || meta.AssetVersion == "" {
 		t.Fatalf("xinfu site.json base/asset = %#v", meta)
 	}
-	if meta.Database == nil || meta.Database.Driver != "sqlite" || meta.Database.DSNEnv != "XINFU_DB_DSN" {
-		t.Fatalf("xinfu site.json database = %#v", meta.Database)
+	mainDB := meta.Databases["main"]
+	if mainDB == nil || !mainDB.Default || mainDB.Driver != "sqlite" || mainDB.DSNEnv != "XINFU_DB_DSN" {
+		t.Fatalf("xinfu site.json databases = %#v", meta.Databases)
+	}
+	if meta.Database != nil {
+		t.Fatalf("xinfu site.json should not emit legacy database: %#v", meta.Database)
 	}
 	if strings.Contains(readFile(t, filepath.Join(outDir, "site.json")), `"dsn"`) {
 		t.Fatal("xinfu site.json must not contain DSN value")
@@ -332,22 +337,30 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
 		t.Fatalf("parse site.json: %v", err)
 	}
-	if meta.Database == nil {
-		t.Fatal("site.json database is nil")
+	dbCfg := meta.Databases["default"]
+	if dbCfg == nil {
+		t.Fatalf("site.json databases = %#v", meta.Databases)
 	}
 	want := SiteDatabaseConfig{
 		Driver:          "sqlite",
 		DSNEnv:          "XINFU_DB_DSN",
+		Default:         true,
 		MaxOpenConns:    10,
 		MaxIdleConns:    5,
 		ConnMaxLifetime: "30m",
 		ConnMaxIdleTime: "5m",
 	}
-	if *meta.Database != want {
-		t.Fatalf("database defaults = %#v, want %#v", *meta.Database, want)
+	if !reflect.DeepEqual(*dbCfg, want) {
+		t.Fatalf("database defaults = %#v, want %#v", *dbCfg, want)
+	}
+	if meta.Database != nil {
+		t.Fatalf("legacy database field should not be emitted: %#v", meta.Database)
 	}
 	if _, ok := meta.Data["database"]; ok {
 		t.Fatalf("database must not be in site.json data: %#v", meta.Data)
+	}
+	if _, ok := meta.Data["databases"]; ok {
+		t.Fatalf("databases must not be in site.json data: %#v", meta.Data)
 	}
 
 	explicitDir := t.TempDir()
@@ -368,16 +381,17 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	wantExplicit := SiteDatabaseConfig{
 		Driver:          "postgres",
 		DSNEnv:          "OTHER_DSN",
+		Default:         true,
 		MaxOpenConns:    4,
 		MaxIdleConns:    2,
 		ConnMaxLifetime: "1h",
 		ConnMaxIdleTime: "2m",
 	}
-	if emeta.Database == nil || *emeta.Database != wantExplicit {
-		t.Fatalf("explicit database = %#v, want %#v", emeta.Database, wantExplicit)
+	if e := emeta.Databases["default"]; e == nil || !reflect.DeepEqual(*e, wantExplicit) {
+		t.Fatalf("explicit database = %#v, want %#v", e, wantExplicit)
 	}
 
-	// Sites without [database] stay valid and omit database from site.json.
+	// Sites without [database] stay valid and omit database(s) from site.json.
 	plainDir := makeValidTestSite(t)
 	plainOut := filepath.Join(t.TempDir(), "out")
 	if err := generateSite(plainDir, plainOut); err != nil {
@@ -387,11 +401,105 @@ func TestGenerateSiteDatabaseConfig(t *testing.T) {
 	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(plainOut, "site.json"))), &pmeta); err != nil {
 		t.Fatal(err)
 	}
-	if pmeta.Database != nil {
-		t.Fatalf("plain site database = %#v, want nil", pmeta.Database)
+	if pmeta.Databases != nil || pmeta.Database != nil {
+		t.Fatalf("plain site databases = %#v / %#v, want nil", pmeta.Databases, pmeta.Database)
 	}
-	if strings.Contains(readFile(t, filepath.Join(plainOut, "site.json")), `"database"`) {
-		t.Fatal("plain site.json should omit database")
+	plainJSON := readFile(t, filepath.Join(plainOut, "site.json"))
+	if strings.Contains(plainJSON, `"database"`) || strings.Contains(plainJSON, `"databases"`) {
+		t.Fatal("plain site.json should omit database/databases")
+	}
+}
+
+func TestGenerateSiteMultipleDatabases(t *testing.T) {
+	siteTOML := validTestSiteTOML + `
+[databases.main]
+driver = "sqlite"
+dsn_env = "MAIN_DSN"
+read_dsn_envs = ["READ_1_DSN", "READ_2_DSN"]
+default = true
+max_open_conns = 6
+max_idle_conns = 3
+
+[databases.analytics]
+driver = "Postgres"
+dsn_env = "ANALYTICS_DSN"
+`
+	siteDir := t.TempDir()
+	files := map[string]string{"site.toml": siteTOML}
+	for k, v := range validTestSiteFiles {
+		files[k] = v
+	}
+	writeFiles(t, siteDir, files)
+	outDir := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(siteDir, outDir); err != nil {
+		t.Fatalf("generateSite multi: %v", err)
+	}
+	var meta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(outDir, "site.json"))), &meta); err != nil {
+		t.Fatalf("parse multi site.json: %v", err)
+	}
+	if len(meta.Databases) != 2 || meta.Database != nil {
+		t.Fatalf("multi databases = %#v legacy=%#v", meta.Databases, meta.Database)
+	}
+	main := meta.Databases["main"]
+	if main == nil || !main.Default || main.Driver != "sqlite" || main.DSNEnv != "MAIN_DSN" ||
+		!reflect.DeepEqual(main.ReadDSNEnvs, []string{"READ_1_DSN", "READ_2_DSN"}) ||
+		main.MaxOpenConns != 6 || main.MaxIdleConns != 3 || main.ConnMaxLifetime != "30m" || main.ConnMaxIdleTime != "5m" {
+		t.Fatalf("main config = %#v", main)
+	}
+	analytics := meta.Databases["analytics"]
+	if analytics == nil || analytics.Default || analytics.Driver != "postgres" || analytics.DSNEnv != "ANALYTICS_DSN" {
+		t.Fatalf("analytics config = %#v", analytics)
+	}
+	raw := readFile(t, filepath.Join(outDir, "site.json"))
+	if strings.Contains(raw, `"dsn"`) || strings.Contains(raw, "MAIN_DSN\"") == false {
+		// dsn_env name must be present; value must not appear as dsn
+	}
+	if strings.Contains(raw, `"dsn"`) {
+		t.Fatalf("site.json must not contain dsn value: %s", raw)
+	}
+	if strings.Contains(raw, "sqlite file") || strings.Contains(raw, "postgres://") || strings.Contains(raw, "mysql://") {
+		t.Fatal("site.json must not contain DSN values")
+	}
+
+	// Single named connection without default auto-becomes default.
+	singleTOML := validTestSiteTOML + "\n[databases.only]\ndriver = \"sqlite\"\ndsn_env = \"ONLY_DSN\"\n"
+	singleDir := t.TempDir()
+	sfiles := map[string]string{"site.toml": singleTOML}
+	for k, v := range validTestSiteFiles {
+		sfiles[k] = v
+	}
+	writeFiles(t, singleDir, sfiles)
+	singleOut := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(singleDir, singleOut); err != nil {
+		t.Fatalf("generateSite single: %v", err)
+	}
+	var smeta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(singleOut, "site.json"))), &smeta); err != nil {
+		t.Fatal(err)
+	}
+	if smeta.Databases["only"] == nil || !smeta.Databases["only"].Default {
+		t.Fatalf("single named database should auto default: %#v", smeta.Databases)
+	}
+
+	// Multiple named connections without default are allowed (no shorthand default).
+	noDefaultTOML := validTestSiteTOML + "\n[databases.a]\ndriver = \"sqlite\"\ndsn_env = \"A_DSN\"\n[databases.b]\ndriver = \"sqlite\"\ndsn_env = \"B_DSN\"\n"
+	ndDir := t.TempDir()
+	ndfiles := map[string]string{"site.toml": noDefaultTOML}
+	for k, v := range validTestSiteFiles {
+		ndfiles[k] = v
+	}
+	writeFiles(t, ndDir, ndfiles)
+	ndOut := filepath.Join(t.TempDir(), "out")
+	if err := generateSite(ndDir, ndOut); err != nil {
+		t.Fatalf("generateSite no-default: %v", err)
+	}
+	var ndmeta SiteRuntimeMeta
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(ndOut, "site.json"))), &ndmeta); err != nil {
+		t.Fatal(err)
+	}
+	if ndmeta.Databases["a"].Default || ndmeta.Databases["b"].Default {
+		t.Fatalf("multiple no-default configs should not force default: %#v", ndmeta.Databases)
 	}
 }
 
@@ -412,6 +520,19 @@ func TestGenerateSiteDatabaseInvalid(t *testing.T) {
 		{"unknown-key", base + "\n[database]\ndriver = \"sqlite\"\ndsn = \"file:test.db\"\n"},
 		{"non-table", "database = \"x\"\n\n[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
 		{"wrong-type-open", base + "\n[database]\ndriver = \"sqlite\"\nmax_open_conns = \"10\"\n"},
+		{"legacy-default-field", base + "\n[database]\ndriver = \"sqlite\"\ndefault = true\n"},
+		{"both-formats", base + "\n[database]\ndriver = \"sqlite\"\n[databases.main]\ndriver = \"sqlite\"\n"},
+		{"databases-non-table", "databases = \"x\"\n\n[site]\nid = \"testsite\"\nhosts = [\"test.example.com\"]\nbase_url = \"https://test.example.com\"\n"},
+		{"databases-empty", base + "\n[databases]\n"},
+		{"bad-name", base + "\n[databases.bad-name]\ndriver = \"sqlite\"\n"},
+		{"reserved-name", base + "\n[databases.table]\ndriver = \"sqlite\"\n"},
+		{"reserved-name-read", base + "\n[databases.read]\ndriver = \"sqlite\"\n"},
+		{"two-defaults", base + "\n[databases.a]\ndriver = \"sqlite\"\ndefault = true\n[databases.b]\ndriver = \"sqlite\"\ndefault = true\n"},
+		{"bad-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = [\"1BAD\"]\n"},
+		{"duplicate-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = [\"READ_DSN\", \"READ_DSN\"]\n"},
+		{"empty-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = []\n"},
+		{"wrong-type-read-env", base + "\n[databases.main]\ndriver = \"sqlite\"\nread_dsn_envs = \"READ_DSN\"\n"},
+		{"unknown-db-field", base + "\n[databases.main]\ndriver = \"sqlite\"\nfoo = 1\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

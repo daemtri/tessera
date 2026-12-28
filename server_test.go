@@ -689,13 +689,16 @@ func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
 	writeSite(t, root, "site-a", SiteRuntimeMeta{
 		ID:    "site-a",
 		Hosts: []string{"a.com"},
-		Database: &SiteDatabaseConfig{
-			Driver:          "sqlite",
-			DSNEnv:          "XINFU_DB_DSN",
-			MaxOpenConns:    10,
-			MaxIdleConns:    5,
-			ConnMaxLifetime: "30m",
-			ConnMaxIdleTime: "5m",
+		Databases: map[string]*SiteDatabaseConfig{
+			"main": {
+				Driver:          "sqlite",
+				DSNEnv:          "XINFU_DB_DSN",
+				Default:         true,
+				MaxOpenConns:    10,
+				MaxIdleConns:    5,
+				ConnMaxLifetime: "30m",
+				ConnMaxIdleTime: "5m",
+			},
 		},
 	}, map[string]string{
 		"index.js": `app.get("/", function () { return { ok: true }; });`,
@@ -722,13 +725,17 @@ func TestSiteRegistryRescanRefreshesDatabaseConfig(t *testing.T) {
 	meta := SiteRuntimeMeta{
 		ID:    "site-a",
 		Hosts: []string{"a.com"},
-		Database: &SiteDatabaseConfig{
-			Driver:          "sqlite",
-			DSNEnv:          "OTHER_DB_DSN",
-			MaxOpenConns:    3,
-			MaxIdleConns:    1,
-			ConnMaxLifetime: "1h",
-			ConnMaxIdleTime: "1m",
+		Databases: map[string]*SiteDatabaseConfig{
+			"main": {
+				Driver:          "sqlite",
+				DSNEnv:          "OTHER_DB_DSN",
+				ReadDSNEnvs:     []string{"READ_DSN_1", "READ_DSN_2"},
+				Default:         true,
+				MaxOpenConns:    3,
+				MaxIdleConns:    1,
+				ConnMaxLifetime: "1h",
+				ConnMaxIdleTime: "1m",
+			},
 		},
 	}
 	raw, err := json.MarshalIndent(meta, "", "  ")

@@ -27,28 +27,31 @@ type SiteMeta struct {
 }
 
 type SiteDatabaseConfig struct {
-	Driver          string `json:"driver" toml:"driver"`
-	DSNEnv          string `json:"dsn_env" toml:"dsn_env"`
-	MaxOpenConns    int    `json:"max_open_conns" toml:"max_open_conns"`
-	MaxIdleConns    int    `json:"max_idle_conns" toml:"max_idle_conns"`
-	ConnMaxLifetime string `json:"conn_max_lifetime" toml:"conn_max_lifetime"`
-	ConnMaxIdleTime string `json:"conn_max_idle_time" toml:"conn_max_idle_time"`
+	Driver          string   `json:"driver" toml:"driver"`
+	DSNEnv          string   `json:"dsn_env" toml:"dsn_env"`
+	ReadDSNEnvs     []string `json:"read_dsn_envs,omitempty" toml:"read_dsn_envs"`
+	Default         bool     `json:"default,omitempty" toml:"default"`
+	MaxOpenConns    int      `json:"max_open_conns" toml:"max_open_conns"`
+	MaxIdleConns    int      `json:"max_idle_conns" toml:"max_idle_conns"`
+	ConnMaxLifetime string   `json:"conn_max_lifetime" toml:"conn_max_lifetime"`
+	ConnMaxIdleTime string   `json:"conn_max_idle_time" toml:"conn_max_idle_time"`
 }
 
 type SiteSource struct {
-	Site     SiteMeta
-	Data     map[string]any
-	Database *SiteDatabaseConfig
+	Site      SiteMeta
+	Data      map[string]any
+	Databases map[string]*SiteDatabaseConfig
 }
 
 type SiteRuntimeMeta struct {
-	ID           string              `json:"id"`
-	Hosts        []string            `json:"hosts"`
-	Default      bool                `json:"default"`
-	BaseURL      string              `json:"base_url,omitempty"`
-	AssetVersion string              `json:"asset_version,omitempty"`
-	Data         map[string]any      `json:"data,omitempty"`
-	Database     *SiteDatabaseConfig `json:"database,omitempty"`
+	ID           string                         `json:"id"`
+	Hosts        []string                       `json:"hosts"`
+	Default      bool                           `json:"default"`
+	BaseURL      string                         `json:"base_url,omitempty"`
+	AssetVersion string                         `json:"asset_version,omitempty"`
+	Data         map[string]any                 `json:"data,omitempty"`
+	Databases    map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
+	Database     *SiteDatabaseConfig            `json:"database,omitempty"`
 }
 
 var siteIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -116,18 +119,14 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 		return nil, fmt.Errorf("%s 不再支持 [[pages]]；请在站点 index.js 中注册路由并渲染模板", tomlPath)
 	}
 
-	var database *SiteDatabaseConfig
-	if rawDB, exists := raw["database"]; exists {
-		var err error
-		database, err = parseSiteDatabaseConfig(tomlPath, rawDB)
-		if err != nil {
-			return nil, err
-		}
+	databases, err := parseSiteDatabases(tomlPath, raw)
+	if err != nil {
+		return nil, err
 	}
 
 	data := make(map[string]any, len(raw))
 	for key, value := range raw {
-		if key == "site" || key == "database" {
+		if key == "site" || key == "database" || key == "databases" {
 			continue
 		}
 		if reservedPageFields[key] {
@@ -143,21 +142,86 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 			BaseURL: baseURL,
 			Default: defaultSite,
 		},
-		Data:     data,
-		Database: database,
+		Data:      data,
+		Databases: databases,
 	}, nil
 }
 
-var databaseDSNEnvRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	databaseDSNEnvRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	databaseNameRe        = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	reservedDatabaseNames = map[string]bool{
+		"table": true, "raw": true, "exec": true, "transaction": true, "read": true,
+		"write": true, "connection": true, "name": true, "length": true, "prototype": true,
+		"constructor": true, "call": true, "apply": true, "bind": true, "arguments": true,
+		"caller": true, "toString": true, "valueOf": true, "hasOwnProperty": true, "__proto__": true,
+	}
+)
 
-func parseSiteDatabaseConfig(tomlPath string, raw any) (*SiteDatabaseConfig, error) {
+func parseSiteDatabases(tomlPath string, raw map[string]any) (map[string]*SiteDatabaseConfig, error) {
+	rawLegacy, hasLegacy := raw["database"]
+	rawMulti, hasMulti := raw["databases"]
+	if hasLegacy && hasMulti {
+		return nil, fmt.Errorf("%s 不能同时配置 [database] 与 [databases]", tomlPath)
+	}
+	if hasLegacy {
+		cfg, err := parseSiteConnectionConfig(tomlPath, "[database]", rawLegacy, false)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Default = true
+		return map[string]*SiteDatabaseConfig{"default": cfg}, nil
+	}
+	if !hasMulti {
+		return nil, nil
+	}
+	dbMap, ok := rawMulti.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s [databases] 必须是表", tomlPath)
+	}
+	if len(dbMap) == 0 {
+		return nil, fmt.Errorf("%s [databases] 不能为空", tomlPath)
+	}
+	names := make([]string, 0, len(dbMap))
+	for name := range dbMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make(map[string]*SiteDatabaseConfig, len(dbMap))
+	defaultCount := 0
+	for _, name := range names {
+		if !databaseNameRe.MatchString(name) || reservedDatabaseNames[name] {
+			return nil, fmt.Errorf("%s [databases] 连接名 %q 无效或为保留名", tomlPath, name)
+		}
+		cfg, err := parseSiteConnectionConfig(tomlPath, "[databases."+name+"]", dbMap[name], true)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Default {
+			defaultCount++
+		}
+		out[name] = cfg
+	}
+	if defaultCount > 1 {
+		return nil, fmt.Errorf("%s [databases] 最多只能有一个 default = true", tomlPath)
+	}
+	if len(out) == 1 && defaultCount == 0 {
+		out[names[0]].Default = true
+	}
+	return out, nil
+}
+
+func parseSiteConnectionConfig(tomlPath, label string, raw any, allowDefault bool) (*SiteDatabaseConfig, error) {
 	dbMap, ok := raw.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("%s [database] 必须是表", tomlPath)
+		return nil, fmt.Errorf("%s %s 必须是表", tomlPath, label)
 	}
 	allowed := map[string]bool{
-		"driver": true, "dsn_env": true, "max_open_conns": true,
+		"driver": true, "dsn_env": true, "read_dsn_envs": true, "max_open_conns": true,
 		"max_idle_conns": true, "conn_max_lifetime": true, "conn_max_idle_time": true,
+	}
+	if allowDefault {
+		allowed["default"] = true
 	}
 	keys := make([]string, 0, len(dbMap))
 	for key := range dbMap {
@@ -166,72 +230,111 @@ func parseSiteDatabaseConfig(tomlPath string, raw any) (*SiteDatabaseConfig, err
 	sort.Strings(keys)
 	for _, key := range keys {
 		if !allowed[key] {
-			return nil, fmt.Errorf("%s [database] 包含未知字段 %q", tomlPath, key)
+			return nil, fmt.Errorf("%s %s 包含未知字段 %q", tomlPath, label, key)
 		}
 	}
 
 	driver, err := rawString(dbMap, "driver", true)
 	if err != nil {
-		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 	driver = strings.ToLower(driver)
 	switch driver {
 	case "mysql", "postgres", "sqlite":
 	default:
-		return nil, fmt.Errorf("%s [database].driver %q 无效（支持 mysql、postgres、sqlite）", tomlPath, driver)
+		return nil, fmt.Errorf("%s %s.driver %q 无效（支持 mysql、postgres、sqlite）", tomlPath, label, driver)
 	}
 
 	dsnEnv, err := rawString(dbMap, "dsn_env", false)
 	if err != nil {
-		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 	if dsnEnv == "" {
 		dsnEnv = "XINFU_DB_DSN"
 	}
 	if !databaseDSNEnvRe.MatchString(dsnEnv) {
-		return nil, fmt.Errorf("%s [database].dsn_env %q 无效", tomlPath, dsnEnv)
+		return nil, fmt.Errorf("%s %s.dsn_env %q 无效", tomlPath, label, dsnEnv)
+	}
+
+	readEnvs, err := rawOptionalEnvList(dbMap, "read_dsn_envs")
+	if err != nil {
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 
 	maxOpen, ok, err := rawOptionalInt(dbMap, "max_open_conns")
 	if err != nil {
-		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 	if !ok {
 		maxOpen = 10
 	}
 	if maxOpen <= 0 {
-		return nil, fmt.Errorf("%s [database].max_open_conns 必须为正整数", tomlPath)
+		return nil, fmt.Errorf("%s %s.max_open_conns 必须为正整数", tomlPath, label)
 	}
 	maxIdle, ok, err := rawOptionalInt(dbMap, "max_idle_conns")
 	if err != nil {
-		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 	if !ok {
 		maxIdle = 5
 	}
 	if maxIdle < 0 {
-		return nil, fmt.Errorf("%s [database].max_idle_conns 不能为负数", tomlPath)
+		return nil, fmt.Errorf("%s %s.max_idle_conns 不能为负数", tomlPath, label)
 	}
 	if maxIdle > maxOpen {
-		return nil, fmt.Errorf("%s [database].max_idle_conns 不能大于 max_open_conns", tomlPath)
+		return nil, fmt.Errorf("%s %s.max_idle_conns 不能大于 max_open_conns", tomlPath, label)
 	}
 
 	lifetime, err := rawOptionalDuration(dbMap, "conn_max_lifetime", "30m")
 	if err != nil {
-		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 	idleTime, err := rawOptionalDuration(dbMap, "conn_max_idle_time", "5m")
 	if err != nil {
-		return nil, fmt.Errorf("%s [database].%v", tomlPath, err)
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
+	}
+	def, err := rawBool(dbMap, "default")
+	if err != nil {
+		return nil, fmt.Errorf("%s %s.%v", tomlPath, label, err)
 	}
 	return &SiteDatabaseConfig{
 		Driver:          driver,
 		DSNEnv:          dsnEnv,
+		ReadDSNEnvs:     readEnvs,
+		Default:         def,
 		MaxOpenConns:    maxOpen,
 		MaxIdleConns:    maxIdle,
 		ConnMaxLifetime: lifetime,
 		ConnMaxIdleTime: idleTime,
 	}, nil
+}
+
+func rawOptionalEnvList(m map[string]any, key string) ([]string, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	list, err := rawStrings(m, key)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, fmt.Errorf("%s 不能为空数组", key)
+	}
+	out := make([]string, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, rawEnv := range list {
+		env := strings.TrimSpace(rawEnv)
+		if !databaseDSNEnvRe.MatchString(env) {
+			return nil, fmt.Errorf("%s 中的环境变量名 %q 无效", key, rawEnv)
+		}
+		if seen[env] {
+			return nil, fmt.Errorf("%s 中的环境变量名 %q 重复", key, env)
+		}
+		seen[env] = true
+		out = append(out, env)
+	}
+	return out, nil
 }
 
 func rawOptionalInt(m map[string]any, key string) (int, bool, error) {
@@ -422,7 +525,7 @@ func generateSite(siteDir, outDir string) error {
 		BaseURL:      src.Site.BaseURL,
 		AssetVersion: assetVersion,
 		Data:         src.Data,
-		Database:     src.Database,
+		Databases:    src.Databases,
 	}, "", "  ")
 	if err != nil {
 		return err

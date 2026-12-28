@@ -33,6 +33,7 @@ type runtimeConfig struct {
 	BaseURL       string
 	AssetVersion  string
 	SiteData      map[string]any
+	Databases     map[string]*SiteDatabaseConfig
 	Database      *SiteDatabaseConfig
 }
 
@@ -146,6 +147,7 @@ func (rt *siteRuntime) Load() error {
 		loadCfg.BaseURL = meta.BaseURL
 		loadCfg.AssetVersion = meta.AssetVersion
 		loadCfg.SiteData = meta.Data
+		loadCfg.Databases = meta.Databases
 		loadCfg.Database = meta.Database
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return failWith(err)
@@ -445,6 +447,26 @@ type runtimeInstance struct {
 	db           *runtimeDB
 }
 
+func defaultRuntimeDatabaseConfig(cfg runtimeConfig) *SiteDatabaseConfig {
+	if len(cfg.Databases) > 0 {
+		names := make([]string, 0, len(cfg.Databases))
+		for name := range cfg.Databases {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if cfg.Databases[name] != nil && cfg.Databases[name].Default {
+				return cfg.Databases[name]
+			}
+		}
+		if len(names) == 1 {
+			return cfg.Databases[names[0]]
+		}
+		return nil
+	}
+	return cfg.Database
+}
+
 func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtimeInstance, error) {
 	tpl, _, err := loadSiteTemplates(realSiteDir)
 	if err != nil {
@@ -471,7 +493,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		doneCh:       make(chan struct{}),
 		timerCancels: make(map[uint64]*time.Timer),
 		ops:          make(map[*runtimeOperation]struct{}),
-		db:           newRuntimeDB(cfg.Database, cfg.SiteID, cfg.Logger),
+		db:           newRuntimeDB(defaultRuntimeDatabaseConfig(cfg), cfg.SiteID, cfg.Logger),
 	}
 	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.vm.SetAsyncContextTracker(&runtimeAsyncContextTracker{inst: inst})
