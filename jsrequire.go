@@ -17,12 +17,14 @@ type jsModule struct {
 }
 
 type moduleLoader struct {
-	vm        *goja.Runtime
-	siteDir   string
-	cache     map[string]*jsModule
-	files     map[string]struct{}
-	snapshots map[string]string
-	loading   bool
+	vm          *goja.Runtime
+	siteDir     string
+	cache       map[string]*jsModule
+	builtins    map[string]goja.Value
+	loadBuiltin func(name string) (goja.Value, error)
+	files       map[string]struct{}
+	snapshots   map[string]string
+	loading     bool
 }
 
 func newModuleLoader(vm *goja.Runtime, siteDir string) *moduleLoader {
@@ -30,9 +32,33 @@ func newModuleLoader(vm *goja.Runtime, siteDir string) *moduleLoader {
 		vm:        vm,
 		siteDir:   siteDir,
 		cache:     make(map[string]*jsModule),
+		builtins:  make(map[string]goja.Value),
 		files:     make(map[string]struct{}),
 		snapshots: make(map[string]string),
 	}
+}
+
+func isBuiltinModuleSpec(spec string) bool {
+	switch spec {
+	case "http", "hash", "crypto", "jwt", "url":
+		return true
+	}
+	return false
+}
+
+func (l *moduleLoader) loadBuiltinModule(spec string) (goja.Value, error) {
+	if v, ok := l.builtins[spec]; ok {
+		return v, nil
+	}
+	if l.loadBuiltin == nil {
+		return nil, fmt.Errorf("内置模块 %q 不可用", spec)
+	}
+	v, err := l.loadBuiltin(spec)
+	if err != nil {
+		return nil, err
+	}
+	l.builtins[spec] = v
+	return v, nil
 }
 
 func (l *moduleLoader) record(path string) {
@@ -145,6 +171,13 @@ func (l *moduleLoader) loadModule(absPath string) (goja.Value, error) {
 		spec, ok := arg.Export().(string)
 		if !ok {
 			panic(l.vm.NewGoError(errors.New("require 需要字符串模块路径")))
+		}
+		if isBuiltinModuleSpec(spec) {
+			val, err := l.loadBuiltinModule(spec)
+			if err != nil {
+				panic(l.vm.NewGoError(err))
+			}
+			return val
 		}
 		resolved, err := l.resolveModule(filepath.Dir(absPath), spec)
 		if err != nil {

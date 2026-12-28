@@ -35,11 +35,13 @@ type SiteCertificateMeta struct {
 }
 
 type SiteMeta struct {
-	ID           string                `toml:"id"`
-	Hosts        []string              `toml:"hosts"`
-	BaseURL      string                `toml:"base_url"`
-	Default      bool                  `toml:"default"`
-	Certificates []SiteCertificateMeta `toml:"-"`
+	ID               string                `toml:"id"`
+	Hosts            []string              `toml:"hosts"`
+	BaseURL          string                `toml:"base_url"`
+	Default          bool                  `toml:"default"`
+	Certificates     []SiteCertificateMeta `toml:"-"`
+	RuntimeTimeoutMs int64                 `toml:"-"`
+	Settings         map[string]any        `toml:"-"`
 }
 
 type SiteDatabaseConfig struct {
@@ -59,14 +61,16 @@ type SiteSource struct {
 }
 
 type SiteRuntimeMeta struct {
-	ID           string                         `json:"id"`
-	Hosts        []string                       `json:"hosts"`
-	Default      bool                           `json:"default"`
-	BaseURL      string                         `json:"base_url,omitempty"`
-	AssetVersion string                         `json:"asset_version,omitempty"`
-	Databases    map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
-	Database     *SiteDatabaseConfig            `json:"database,omitempty"`
-	Certificates []SiteCertificateMeta          `json:"certificates,omitempty"`
+	ID               string                         `json:"id"`
+	Hosts            []string                       `json:"hosts"`
+	Default          bool                           `json:"default"`
+	BaseURL          string                         `json:"base_url,omitempty"`
+	AssetVersion     string                         `json:"asset_version,omitempty"`
+	RuntimeTimeoutMs int64                          `json:"runtime_timeout_ms,omitempty"`
+	Settings         map[string]any                 `json:"settings,omitempty"`
+	Databases        map[string]*SiteDatabaseConfig `json:"databases,omitempty"`
+	Database         *SiteDatabaseConfig            `json:"database,omitempty"`
+	Certificates     []SiteCertificateMeta          `json:"certificates,omitempty"`
 }
 
 var (
@@ -454,9 +458,35 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 	}
 	for key := range siteRaw {
 		switch key {
-		case "id", "base_url", "default", "domains", "certificates":
+		case "id", "base_url", "default", "domains", "certificates", "runtime_timeout", "settings":
 		default:
 			return nil, fmt.Errorf("%s [site] 包含未知字段 %q", tomlPath, key)
+		}
+	}
+	var runtimeTimeoutMs int64
+	if _, exists := siteRaw["runtime_timeout"]; exists {
+		rawTimeout, err := rawString(siteRaw, "runtime_timeout", true)
+		if err != nil {
+			return nil, fmt.Errorf("%s [site].runtime_timeout 必须是字符串", tomlPath)
+		}
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d < 10*time.Millisecond || d > 10*time.Minute {
+			return nil, fmt.Errorf("%s [site].runtime_timeout %q 无效（需为 10ms–10m 的时长）", tomlPath, rawTimeout)
+		}
+		runtimeTimeoutMs = d.Milliseconds()
+	}
+	var settings map[string]any
+	if rawSettings, exists := siteRaw["settings"]; exists {
+		table, ok := rawSettings.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s [site.settings] 必须是表", tomlPath)
+		}
+		encoded, err := json.Marshal(table)
+		if err != nil {
+			return nil, fmt.Errorf("%s [site.settings] 无法序列化为 JSON: %w", tomlPath, err)
+		}
+		if err := json.Unmarshal(encoded, &settings); err != nil {
+			return nil, fmt.Errorf("%s [site.settings] 无效: %w", tomlPath, err)
 		}
 	}
 	id, err := rawString(siteRaw, "id", true)
@@ -516,11 +546,13 @@ func loadSiteSource(siteDir string) (*SiteSource, error) {
 
 	return &SiteSource{
 		Site: SiteMeta{
-			ID:           id,
-			Hosts:        hosts,
-			BaseURL:      baseURL,
-			Default:      defaultSite,
-			Certificates: certificates,
+			ID:               id,
+			Hosts:            hosts,
+			BaseURL:          baseURL,
+			Default:          defaultSite,
+			Certificates:     certificates,
+			RuntimeTimeoutMs: runtimeTimeoutMs,
+			Settings:         settings,
 		},
 		Databases: databases,
 	}, nil
@@ -902,13 +934,15 @@ func generateSite(siteDir, outDir string) error {
 	}
 
 	metaBytes, err := json.MarshalIndent(SiteRuntimeMeta{
-		ID:           src.Site.ID,
-		Hosts:        src.Site.Hosts,
-		Default:      src.Site.Default,
-		BaseURL:      src.Site.BaseURL,
-		AssetVersion: assetVersion,
-		Databases:    src.Databases,
-		Certificates: src.Site.Certificates,
+		ID:               src.Site.ID,
+		Hosts:            src.Site.Hosts,
+		Default:          src.Site.Default,
+		BaseURL:          src.Site.BaseURL,
+		AssetVersion:     assetVersion,
+		RuntimeTimeoutMs: src.Site.RuntimeTimeoutMs,
+		Settings:         src.Site.Settings,
+		Databases:        src.Databases,
+		Certificates:     src.Site.Certificates,
 	}, "", "  ")
 	if err != nil {
 		return err

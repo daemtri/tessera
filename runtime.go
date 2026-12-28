@@ -32,6 +32,7 @@ type runtimeConfig struct {
 	WatchInterval time.Duration
 	BaseURL       string
 	AssetVersion  string
+	Settings      map[string]any
 	Databases     map[string]*SiteDatabaseConfig
 	Database      *SiteDatabaseConfig
 }
@@ -145,6 +146,10 @@ func (rt *siteRuntime) Load() error {
 		}
 		loadCfg.BaseURL = meta.BaseURL
 		loadCfg.AssetVersion = meta.AssetVersion
+		if meta.RuntimeTimeoutMs > 0 {
+			loadCfg.Timeout = time.Duration(meta.RuntimeTimeoutMs) * time.Millisecond
+		}
+		loadCfg.Settings = meta.Settings
 		loadCfg.Databases = meta.Databases
 		loadCfg.Database = meta.Database
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -412,6 +417,7 @@ type runtimeInstance struct {
 	maxBody      int64
 	baseURL      string
 	assetVersion string
+	settings     map[string]any
 	vm           *goja.Runtime
 	loader       *moduleLoader
 	tpl          *template.Template
@@ -472,6 +478,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		maxBody:      cfg.MaxBody,
 		baseURL:      cfg.BaseURL,
 		assetVersion: cfg.AssetVersion,
+		settings:     cfg.Settings,
 		vm:           vm,
 		loader:       loader,
 		tpl:          tpl,
@@ -483,6 +490,7 @@ func newRuntimeInstance(cfg runtimeConfig, siteDir, realSiteDir string) (*runtim
 		ops:          make(map[*runtimeOperation]struct{}),
 		db:           newRuntimeDatabases(normalizeRuntimeDatabases(cfg), cfg.SiteID, cfg.Logger),
 	}
+	loader.loadBuiltin = inst.loadBuiltinModule
 	inst.refCond = sync.NewCond(&inst.refMu)
 	inst.vm.SetAsyncContextTracker(&runtimeAsyncContextTracker{inst: inst})
 	inst.installRuntimeConsole()
@@ -742,6 +750,13 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 	if err := set("assetVersion", inst.assetVersion); err != nil {
 		return err
 	}
+	settingsVal, err := inst.runtimeSettingsValue()
+	if err != nil {
+		return err
+	}
+	if err := set("settings", settingsVal); err != nil {
+		return err
+	}
 	if err := set("static", func(call goja.FunctionCall) goja.Value {
 		inst.requireLoadingPhase()
 		prefix := inst.jsStringArg(call, 0, "prefix")
@@ -816,6 +831,36 @@ func (inst *runtimeInstance) installRuntimeApp() error {
 		return err
 	}
 	return inst.vm.Set("app", appObj)
+}
+
+func (inst *runtimeInstance) runtimeSettingsValue() (goja.Value, error) {
+	settings := inst.settings
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return nil, fmt.Errorf("序列化站点 settings: %w", err)
+	}
+	const script = `(function (raw) {
+  function deepFreeze(v) {
+    if (v && typeof v === "object") {
+      Object.keys(v).forEach(function (k) { deepFreeze(v[k]); });
+      Object.freeze(v);
+    }
+    return v;
+  }
+  return deepFreeze(JSON.parse(raw));
+})`
+	fnVal, err := inst.vm.RunString(script)
+	if err != nil {
+		return nil, err
+	}
+	fn, ok := goja.AssertFunction(fnVal)
+	if !ok {
+		return nil, errors.New("settings 初始化函数无效")
+	}
+	return fn(goja.Undefined(), inst.vm.ToValue(string(raw)))
 }
 
 func (inst *runtimeInstance) requireLoadingPhase() {
