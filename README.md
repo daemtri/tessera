@@ -1016,6 +1016,21 @@ server {
 
 ## 15. 已验证与未验证
 
+以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.10.0）：
+
+- 内联 DNS provider 测试：`[site.certificates.<name>.dns]` 解析 Aliyun/DNSPod 默认值、自定义环境变量名/endpoint/TTL、provider 字段隔离、未知字段/非法 env/endpoint/TTL/旧顶层 `dns_provider` 拒绝、`site.json` 脱敏 `dns` 输出；聚合构造 `SSLCertTarget.DNS`、多账号凭证隔离；fake HTTP server 覆盖 Aliyun/DNSPod 自定义 endpoint/Host/签名/TTL 与错误不泄漏密钥。
+- 站点设置与运行时超时测试：`[site] runtime_timeout` 默认/75ms/非法范围（5ms、11m、abc 等）、`[site.settings]` 标量/数组/嵌套表转 JSON、`site.json` 输出；`app.settings` 深度冻结（加载/处理器可见、写入忽略/严格抛错）、registry 重扫在 `settings`/`runtime_timeout_ms` 变化时重建 runtime 并使用新超时；处理器/notFound/定时任务/DB/HTTP 共享总超时。
+- 内置 CommonJS 工具库测试：`hash` 标准向量/HMAC/编码；`crypto` AES-CBC/GCM 往返与篡改/错误密钥、RSA/ECDSA 签验、随机字节/UUID/timingSafeEqual、编解码；`jwt` HS/RS/ES 签验、exp/nbf/iss/aud、拒绝 `alg:none` 与算法混淆（HS 拒绝 PEM）；`url` 解析/格式化/查询编码解码/percentEncode；`http` `httptest` GET/POST/JSON/query/header/多值头/状态码/gzip/重定向（含 301/302/303/307/308 与跨 origin 删敏感头）/超时/操作总超时/请求与响应大小限制/TLS 默认拒绝与自定义 CA/跳过校验/加载阶段调用报错/日志不泄漏请求内容。
+- 反向代理测试：`app.proxy` 加载阶段注册、非法配置/函数值/重复 pattern/运行期调用报错、exact/prefix 边界/regex 顺序/methods 过滤优先级、代理覆盖 JS 路由/静态/notFound 且宿主 `/api/healthz` 优先；路径/查询/请求与响应头/Host/preserveHost/X-Forwarded-*/hop-by-hop 改写；错误响应与自定义响应/日志脱敏；四种负载均衡、备份与主备切换、健康检查阈值/首轮探测/连续失败与恢复/随 Stop 与热重载停止旧协程；重试状态/transport 错误/非幂等默认不重试/配置 POST 重放请求体/退避/耗尽；响应头超时/空闲超时/客户端取消；SSE 立即刷新与分块周期刷新；WebSocket 双向升级与禁用 426；TLS 自签默认拒绝/跳过校验/自定义 CA/serverName/mTLS；gzip 协商与避免双重压缩；maxBodyBytes 已知长度与分块 413；直接 Go 转发证明（JS 处理器/notFound 计数 0、阻塞 JS 不影响代理、代理不受 JS 超时限制、Stop 取消在途代理请求）。
+- 本地构建/冒烟（v1.10.0）：`go test ./... -count=1`（`ok xinfu.site 17.805s`）、`go vet ./...`、`CGO_ENABLED=0 go build ./...`、`build.ps1 -Version 1.10.0` 通过；`dist/sites/guizhouxinfu/site.json` 证书为规范化脱敏 `dns:{type:"aliyun",access_key_id_env:"ALIBABA_CLOUD_ACCESS_KEY_ID",access_key_secret_env:"ALIBABA_CLOUD_ACCESS_KEY_SECRET",endpoint:"https://alidns.aliyuncs.com",ttl:600}` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`，无 `dns_provider`/`data`/密钥值/DSN；本地临时 SQLite 冒烟（127.0.0.1:18092–18094）：`/api/healthz` 返回 `1.10.0`，`xinfu-site -version` 输出 `1.10.0`，6 个页面 200，`/nope`/`/site.json`/`/lib/site-data.js`/`/lib/pages.js`/`/index.js` 404，`/static/css/site.css` 200；`POST /api/contact` 返回 `{"id":"XF-20261228-7B9EA9","ok":true}` 并写入临时 SQLite 1 行；缺少阿里云凭证时仅记录该证书错误，HTTP 服务正常。
+
+2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.10.0** 并验证：
+
+- 部署：`dist/xinfu-site-linux-amd64` 上传替换 `/mnt/app/website/xinfu-site`（SHA256 `F4874E8F5A488A8F91E6373508CEFB5352187F082EE2516695108DCE8EEE0914`）；站点包上传解压至 `/mnt/app/website/sites/guizhouxinfu/`（SHA256 `5444DCAF61E7B6D9AABE7257681695C23133063624D27621AB63D96B76DEA9B2`）；部署前备份 `config.toml`、`site.json`、`ssl-state.json`、二进制与站点包到 `/mnt/app/website/backups/v1.10.0/`；`site.json` 证书已输出脱敏内联 `dns:{type:"aliyun",access_key_id_env:"ALIBABA_CLOUD_ACCESS_KEY_ID",access_key_secret_env:"ALIBABA_CLOUD_ACCESS_KEY_SECRET",endpoint:"https://alidns.aliyuncs.com",ttl:600}` 与 `deploy:{driver:"aliyun-alb",listener_id:"lsn-5rt44j9d9ib4xkqjse",region:"cn-hangzhou",default:true}`；`config.toml`、`aliyun.env`、`data/`、`ssl-state.json` 保持不变。
+- 服务：systemd `xinfu-site` active，启动日志 `静态站点服务已启动 addr=0.0.0.0:8080 version=1.10.0 sites_root=/mnt/app/website/sites data_dir=/mnt/app/website/data`；`/mnt/app/website/xinfu-site -version` 输出 `1.10.0`；部署后 `journalctl -u xinfu-site -p warning` 无记录。
+- 页面与静态安全：`https://guizhouxinfu.com/api/healthz` 返回 `version:1.10.0`；`/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy`、`/sitemap.xml`、`/robots.txt`、`/static/css/site.css` 200；`/nope`、`/site.json`、`/lib/site-data.js` 404。
+- 线上数据与证书：`/mnt/app/website/data/contact.db` `contact_messages` 保持 6 行（未新增写入）；`data/ssl-state.json` 目标 key `guizhouxinfu/website` 与证书标识 `29367949-cn-hangzhou` 保持不变；ALB `list-listener-certificates --listener-id lsn-5rt44j9d9ib4xkqjse` 返回默认证书 `29367949-cn-hangzhou`（`Status: Associated`、`IsDefault: true`）。
+
 以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.9.0）：
 
 - 配置/生成器测试：`config.toml` 仅接受 `[sites]`/`[acme]`（`email`/`directory`），拒绝 `[alb]`、`[[certificates]]`、`[acme].region` 并给迁移提示；证书 `dns_provider`（`aliyun`/`dnspod`）与 `deploy`（`aliyun-alb`/`local`）校验、`site.json` 输出、旧 `alb_default` 拒绝、同 listener 默认证书校验、多证书分组输出测试。
@@ -1092,7 +1107,8 @@ v1.4.0 历史记录：曾部署同一 ECS + ALB 并验证 JS 路由动态页面�
 
 - `api.guizhouxinfu.com` 的 DNS 解析记录与 ALB 按 Host 转发到 API 服务的规则尚未配置（API 服务部署时补充；泛域名证书已可覆盖该域名）。
 - 独立证书（多 `[site.certificates.<name>]` + ALB 扩展 SNI 证书关联/解绑）由单元测试与客户端接口契约测试覆盖，尚未在线上监听实际挂载多张独立证书验证。
-- 腾讯云 DNSPod provider 与 `local` 部署驱动由单元测试/契约测试覆盖，尚未在生产环境实际签发或使用（生产使用阿里云 Alidns + `aliyun-alb`）。
+- 腾讯云 DNSPod provider、自定义 DNS endpoint / TTL / 多账号环境变量与 `local` 部署驱动由单元测试/契约测试覆盖，尚未在生产环境实际触发签发或使用（生产当前为阿里云 Alidns 默认 endpoint/env 名 + `aliyun-alb`）。
+- 反向代理 `app.proxy`、`app.settings`、`runtime_timeout` 与内置 `http`/`hash`/`crypto`/`jwt`/`url` 库已由单元测试、本地 httptest 服务与构建产物冒烟覆盖，但馨抚官网当前未启用反向代理或外部 HTTP 调用，尚未在线上真实流量验证这些可选功能与第三方上游的兼容性。
 - Linux arm64 二进制仅交叉编译，未在 ARM 主机运行。
 - 未在 Firefox、Safari 真机上测试（样式使用了 `text-wrap: balance`、`backdrop-filter` 等现代 CSS 特性，旧浏览器会平稳降级）。
 - 高德地图搜索链接仅作为外部跳转，未验证具体坐标标注效果。
