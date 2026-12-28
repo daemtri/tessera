@@ -7,7 +7,7 @@ Tessera 是一个用 Go 编写的多站点 Web 托管服务：单二进制、TOM
 ## 特性
 
 - **单二进制、多站点**：一个进程按 Host 路由多个站点；未知 Host 触发站点目录重扫，新站点默认 1 秒内自动发现。
-- **目录即站点**：`sites/<id>/site.toml` 是唯一配置源（无 `site.json` 中间产物）；支持热重载，加载失败保留旧 runtime。
+- **目录即站点**：`sites/<id>/` 就是一个完整站点，`site.toml` 是站点的唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **服务端 JS**：`index.js` 加载时执行一次，请求与定时任务复用同一 goja runtime；支持 `async`/`await`/Promise、模板渲染、`app.every` / `app.cron`。
 - **反向代理**：`app.proxy(pattern, config)` 加载期声明，命中后 Go 直接转发（负载均衡、健康检查、重试、路径/头改写、TLS/mTLS、WebSocket/SSE、gzip、请求体限制）。
 - **内置工具库**：`http`、`hash`、`crypto`、`jwt`、`url`；无需 Node.js/npm。
@@ -153,8 +153,8 @@ default = true
 - 证书凭据和数据库 DSN 都直接写在 `site.toml`；生产环境仅将真实密钥保存在服务器 `site.toml`（`chmod 600`），不要提交到 Git。
 - DNS provider：`aliyun` 用 `access_key_id`/`access_key_secret`，`dnspod` 用 `secret_id`/`secret_key`；可选 `endpoint`、`ttl`（60–86400，默认 600）。
 - `aliyun-alb` 需要 `listener_id`；同一 `listener_id` 必须有且仅有一个 `default = true`。`local` 写入 `<data>/certs/<siteID>/<certName>/`。
-- `[database]` 旧格式仍兼容（等价于名为 `default` 的默认连接）；`read_dsns` 只读轮询失败会回退主库。
-- 未知字段、非法值、冲突配置在生成或启动时报错；旧环境变量字段（`*_env`、`dsn_env`、`read_dsn_envs`）已移除。
+- 支持多个命名数据库连接；`read_dsns` 只读轮询失败会回退主库。
+- 未知字段、非法值或冲突配置会在生成或启动时报错。
 
 ## 站点运行时
 

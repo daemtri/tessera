@@ -93,14 +93,14 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (
 
 - 只保存清洗后的称呼/公司/手机/邮箱/咨询方向/需求描述、参考编号、同意标记（`1`）与 UTC ISO 提交时间；不记录 IP、User-Agent、请求头等。
 - 保留期限 1 年：`index.js` 注册每日 cron `"17 3 * * *"` 调用 `contact.cleanup`（async），删除 `created_at < now - 365 天` 的记录；清理失败只记录 `清理联系表单失败` 日志，不影响后续调度。
-- 联系页、隐私说明与 `lib/pages.js` metadata 已同步更新：准确说明表单提交后会保存联系信息仅用于业务沟通、保存期限 1 年且到期自动删除、可通过办公地址或负责人查阅/更正/删除；成功面板显示“提交成功”与参考编号；不再出现旧版不持久化表述。
+- 联系页、隐私说明与 `lib/pages.js` metadata 说明：表单提交后会保存联系信息仅用于业务沟通，保存期限 1 年且到期自动删除；可通过办公地址或负责人查阅、更正或删除；成功面板显示“提交成功”与参考编号。
 
 ---
 
 ## 内容维护
 
-- **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点内容数据**：编辑 `sites/guizhouxinfu/lib/site-data.js`（JS 模块，不再放 `site.toml`）。`site.toml` 只保留 Go 配置（`[site]` 域名/证书、`[databases.*]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点；开发时也可依赖 JS 模块热重载（约 1 秒）。
-- **修改域名 / 证书配置**：编辑 `sites/guizhouxinfu/site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（配置 `zone`、`extra_domains`、内联 `[site.certificates.<name>.dns]`（`type`、直接凭据、`endpoint`、`ttl`）、`deploy`；`aliyun-alb` 配 `listener_id`/`region`/`default`/直接凭据，`local` 写固定 `<data>/certs/...`）；重新生成并上传站点、重启服务后生效。旧顶层 `dns_provider` 已移除并报错提示迁移。ACME 邮箱/目录只编辑 `config.toml` 的 `[acme]`，不再走环境变量。
+- **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点内容数据**：编辑 `sites/guizhouxinfu/lib/site-data.js`。`site.toml` 只保留站点配置（`[site]` 域名/证书、`[databases.*]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点；开发时也可依赖 JS 模块热重载（约 1 秒）。
+- **修改域名 / 证书配置**：编辑 `sites/guizhouxinfu/site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（配置 `zone`、`extra_domains`、内联 `[site.certificates.<name>.dns]`（`type`、直接凭据、`endpoint`、`ttl`）、`deploy`；`aliyun-alb` 配 `listener_id`/`region`/`default`/直接凭据，`local` 写固定 `<data>/certs/...`）；重新生成并上传站点、重启服务后生效。ACME 邮箱/目录编辑 `config.toml` 的 `[acme]`。
 - **修改站点设置 / 运行时超时 / 反向代理**：在 `site.toml` 的 `[site.settings]` 添加只读配置（`app.settings`，深度冻结）、`[site] runtime_timeout` 配置处理器/notFound/定时任务及 `app.db`/`http`/`await` 共享总超时（默认 2s，10ms–10m）；在 `index.js`/模块加载阶段调用 `app.proxy(pattern, config)` 注册反向代理；重新生成站点并上传后由 watcher/重启生效。代理配置/payload 不写入日志。
 - **修改页面文案/结构**：编辑 `sites/guizhouxinfu/templates/*.html`（`layout.html` 为公共片段）；模板在运行时通过 `ctx.render` 渲染，修改模板文件后热重载生效（约 1 秒），生产建议重新生成上传。
 - **修改页面路由/页面数据**：`lib/pages.js` 负责路由处理器、标题/描述/JSON-LD 与 `withSiteData` 合并；页面内容数据统一维护在 `lib/site-data.js`，由 `lib/pages.js` `require("./site-data")` 后在每个 `ctx.render` 调用中传入（含 404 页面）。
