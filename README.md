@@ -2,13 +2,13 @@
 
 贵州馨抚网络科技有限公司贵阳第二分公司企业官网。项目采用**站点 JS 驱动页面渲染 + Go 多站点静态资源托管 + 常驻站点 JS 运行时 + GORM 数据库**架构：
 
-- 每个站点拥有独立源码目录 `sites/<id>/`（`site.toml`、根目录 `index.js`、服务端 JS 模块、`templates/`、`static/`、可选 `public/`），不共享模板；`site.toml` **只存 Go 侧站点配置**（`[site]` 与 `[databases.<name>]`），页面内容数据（Company/Services/Interests 等）放在站点 JS 模块 `lib/site-data.js`，由 JS 路由合并后传给 `ctx.render`；
-- Go **不再在构建期渲染页面模板**，也不再生成 `[[pages]]` 页面、`sitemap.xml`、`robots.txt`；构建器只负责打包/复制 `index.js`、JS 模块、模板、静态资源并生成 `site.json`（含站点路由/资源版本/脱敏数据库配置，不含页面内容数据）；
+- 每个站点拥有独立源码目录 `sites/<id>/`（`site.toml`、根目录 `index.js`、服务端 JS 模块、`templates/`、`static/`、可选 `public/`），不共享模板；`site.toml` **只存 Go 侧站点配置**（`[site]` 含 `[[site.domains]]`/`[site.certificates.<name>]`，加可选 `[databases.<name>]`），页面内容数据（Company/Services/Interests 等）放在站点 JS 模块 `lib/site-data.js`，由 JS 路由合并后传给 `ctx.render`；
+- Go **不再在构建期渲染页面模板**，也不再生成 `[[pages]]` 页面、`sitemap.xml`、`robots.txt`；构建器只负责打包/复制 `index.js`、JS 模块、模板、静态资源并生成 `site.json`（含站点路由域名、证书目标、资源版本与脱敏数据库配置，不含页面内容数据）；
 - 宿主启动时为每个站点加载一次根目录 `index.js` 并保持常驻 goja runtime；由 JS 在加载阶段注册 HTTP 路由、`app.notFound`、定时任务与静态文件目录；
 - 页面（如首页、服务、关于、隐私、404）全部由 `index.js` 注册的路由处理器执行逻辑并调用 Go 提供的模板引擎方法 `ctx.render(templateName, data[, status])` 渲染 `templates/*.html`；
 - 站点可以是纯静态文件（`index.js` 只调用 `app.static`），也可以是带动态路由/定时任务的站点；处理器、notFound 与定时任务支持 `async`/`await` 和 Promise，可访问 GORM 风格的 `app.db`（MySQL/PostgreSQL/SQLite，事务与链式 CRUD）；
 - 支持站点内相对 `require` 模块、模板/JS 文件自动热重载、未知 Host 触发站点目录重扫；馨抚官网联系表单通过 `async` 处理器写入生产 SQLite，保留 1 年并每日自动清理；
-- 自动 SSL 证书管理（ACME DNS-01 + 阿里云 DNS/CAS/ALB，多证书/通配符）保持不变。
+- 自动 SSL 证书管理（ACME DNS-01 + 阿里云 DNS/CAS/ALB，多证书/通配符）不变；域名与证书目标统一配置在各站点 `site.toml`，启动时从所有站点 `site.json` 汇总。
 
 > **登记信息与合规口径**
 > - 网站中的企业名称、统一社会信用代码、类型、负责人、成立日期、经营场所与经营范围，均依据用户提供的营业执照（副本）整理。
@@ -22,7 +22,7 @@
 
 ## 1. 功能与技术特点
 
-- **构建器不渲染页面**：`site.toml` 只保留 Go 侧配置 `[site]` 与可选 `[databases.<name>]`，拒绝顶层内容数据；`templates/**`、`static/**`、可选 `public/**` 与 JS 模块（含 `lib/site-data.js`）按约定复制到产物；不再构建期生成页面 HTML、`sitemap.xml`、`robots.txt`。
+- **构建器不渲染页面**：`site.toml` 只保留 Go 侧配置 `[site]`（`id`/`base_url`/`default`/`[[site.domains]]`/`[site.certificates.<name>]`）与可选 `[databases.<name>]`，拒绝顶层内容数据；`templates/**`、`static/**`、可选 `public/**` 与 JS 模块（含 `lib/site-data.js`）按约定复制到产物；不再构建期生成页面 HTML、`sitemap.xml`、`robots.txt`。
 - **常驻站点 JS 运行时**：每站点一个独立 goja runtime + 单事件循环；宿主启动时执行站点根目录 `index.js` 一次；全局变量、模块缓存与内存状态跨请求保留；站点间完全隔离。
 - **JS 注册能力**：
   - 静态目录：`app.static(prefix, dir)`
@@ -37,7 +37,7 @@
 - **相对模块加载**：`require("./lib/contact")` 仅加载站点内相对 `.js` 文件（自动补 `.js` 或目录 `index.js`），支持 CommonJS 语义、模块缓存与循环引用；仅在加载阶段可用；不暴露 `fs`、网络、`process` 或 Node 内置模块。
 - **自动热重载**：每站点后台轮询 `index.js`、依赖模块、`templates/**` 与 `site.json`（默认 1 秒）；变化时构建全新 runtime，成功才替换并停止旧定时任务与旧数据库连接池（先停旧再启新）；失败保留旧 runtime 与旧状态。未知 Host 触发站点目录重扫（默认最多每秒一次），新站点免重启发现。
 - **静态文件安全**：静态目录完全由 JS 注册；`os.OpenRoot` 阻止路径穿越与符号链接逃逸；拒绝目录列表；`site.json`、根 `index.js`、`templates/`、`lib/` 等 `public/` 之外的所有服务端文件永不静态暴露；`/api`、`/api/*` 不进入静态回退。
-- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`（`[site]`/`[databases]`，拒绝内容数据）、根 `index.js`，复制模板/静态/JS 模块（含 `lib/site-data.js`）并生成 `site.json`（含 `base_url`、`asset_version` 与脱敏 `databases`，不含 `data`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
+- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`（`[site]` 域名/证书配置与 `[databases]`，拒绝内容数据与旧 `hosts`）、根 `index.js`，复制模板/静态/JS 模块（含 `lib/site-data.js`）并生成 `site.json`（含 `hosts`、`certificates`、`base_url`、`asset_version` 与脱敏 `databases`，不含 `data`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
 - **联系表单持久化**：`sites/guizhouxinfu/lib/contact.js` 以 `async` 处理器注册 `POST /api/contact`，校验后写入 SQLite 表 `contact_messages` 并返回 `XF-YYYYMMDD-XXXXXX` 参考编号；16KB 按 UTF-8 字节计算；蜜罐/校验失败不写库；数据库失败返回 500 文案；每日 cron 自动清理超过 1 年的记录；不记录 IP/User-Agent。
 - **安全与性能**：CSP 等安全响应头；文本响应自动 gzip；渲染页面默认 `Cache-Control: no-cache`；带内容指纹的 CSS/JS 长期缓存；HTTP→HTTPS 301/308 重定向（`/api/healthz` 豁免）。
 - **SEO**：页面模板由 JS 传入 `Title/Desc/Canonical/JSONLD` 等；`/sitemap.xml`、`/robots.txt` 由站点 JS 路由动态输出（馨抚站点示例）。
@@ -73,7 +73,7 @@
 ```text
 .
 ├── main.go                      # 入口：参数（含 -generate/-out/-sites-dir）、HTTP 服务、SSL 协程、优雅关闭
-├── sitegen.go                   # 站点打包器：site.toml/[databases] 校验、模板/静态/JS 模块复制、site.json（asset_version/databases）
+├── sitegen.go                   # 站点打包器：site.toml 域名/证书/[databases] 校验、资源复制、site.json（hosts/certificates/asset_version/databases）
 ├── runtime.go                   # 常驻站点 runtime：事件循环、app 注册、路由、ctx/响应、静态目录、定时任务、热重载
 ├── async.go                     # Promise/async 操作生命周期、2 秒超时/取消、DB Promise 桥接、async 上下文跟踪
 ├── db.go                        # 每站点多命名数据库连接管理器、主库/只读连接池、轮询与回退、延迟打开/关闭
@@ -83,7 +83,7 @@
 ├── jsscheduler.go               # 5 段 cron 解析/Next 与定时任务校验
 ├── server.go                    # 多站点 Host 路由、registry 重扫/并发加载、healthz
 ├── middleware.go                # 安全响应头、gzip、HTTP→HTTPS 重定向、base-url 规范化、JSON 输出
-├── config.go                    # config.toml 解析、多证书配置、[sites].root、SSL/Root 解析
+├── config.go                    # 应用 config.toml 解析（[sites]/[acme]/[alb]）、站点证书汇总校验、SSL/Root 解析
 ├── aliyun.go / aliyun_test.go   # 阿里云 RPC 客户端（DNS/CAS/ALB）及测试
 ├── acme.go / acme_test.go       # ACME DNS-01 证书签发及测试
 ├── ssl.go / ssl_test.go         # SSL 状态机、多证书续期与 ALB 默认/扩展证书同步及测试
@@ -94,7 +94,7 @@
 │   └── fetch-fonts.mjs          # 按站点实际用字抓取并生成字体子集（需 Node 18+ 与外网，仅维护字体时使用）
 ├── sites/
 │   └── guizhouxinfu/            # 独立站点源（不与其他站点共享模板）
-│       ├── site.toml            # 仅 Go 配置：[site] 元数据 + [databases.main]（无内容数据）
+│       ├── site.toml            # 仅 Go 配置：[site]（含 domains/certificates）+ [databases.main]（无内容数据）
 │       ├── index.js             # 服务端 JS 唯一入口（站点根目录，必须存在）
 │       ├── lib/
 │       │   ├── contact.js       # 联系表单 async 处理：校验、SQLite 持久化、1 年清理
@@ -117,7 +117,7 @@
 ├── data/                          # SSL 状态（ssl-state.json、acme-account.key）与联系表单 SQLite（contact.db、WAL 文件）
 └── sites/
     └── guizhouxinfu/
-        ├── site.json              # id/hosts/default/base_url/asset_version/databases(脱敏)
+        ├── site.json              # id/hosts/default/base_url/asset_version/databases(脱敏)/certificates
         ├── index.js               # 服务端 JS 入口（永不静态暴露）
         ├── lib/
         │   ├── contact.js         # 服务端模块
@@ -160,7 +160,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 打开 <http://127.0.0.1:18086>。也可以使用构建产物：
 
 ```powershell
-.\build.ps1 -Version 1.7.0
+.\build.ps1 -Version 1.8.0
 .\dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
 ```
 
@@ -169,14 +169,14 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 ### 4.2 生成器行为
 
 - 输出结构：
-  - `site.json`：`id`、`hosts`、`default`、`base_url`、`asset_version`，配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；不包含页面内容数据 `data`；
+  - `site.json`：`id`、`hosts`（由 `[[site.domains]]` 派生）、`default`、`base_url`、`asset_version`，配置了证书时包含 `certificates` 数组（`name`/`zone`/已展开的 `domains`/`alb_default`），配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；不包含页面内容数据 `data`；
   - 站点根 `index.js` 与所有服务端 JS 模块（站点源中除 `templates/`、`static/`、`public/` 外的 `.js`，如 `lib/pages.js`、`lib/site-data.js`、`lib/contact.js`，保持相对路径，拒绝符号链接/特殊文件）；
   - `templates/**`：原样复制（可不存在/为空；只允许普通 `.html` 文件，发现非 `.html`/符号链接/特殊文件报错）；
   - `public/**`：源 `static/**` 复制到 `public/static/**`（若存在），可选源 `public/**` 原样复制到 `public/**`（若存在）；两源输出路径冲突报错；
   - 不生成页面 HTML、`sitemap.xml`、`robots.txt`（由站点 JS 路由或源 `public/` 提供）。
 - `asset_version`：完成复制后对 `public/**` 全部文件按相对路径排序计算 SHA-256 前 10 位十六进制，写入 `site.json`；模板通过 `{{.AssetVersion}}` 使用。
-- 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]` 或顶层内容数据（如 `Company`/`Services`/`Interests`）报错并提示内容数据放在站点 JS 模块中。
-- 校验：非法/重复 Host、`base_url` 非法或末尾 `/`、顶层内容数据、TOML 未知 `[site]`/`[databases.<name>]` 字段、driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
+- 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]`、顶层内容数据（如 `Company`/`Services`/`Interests`）或旧 `[site].hosts` 报错并提示迁移。
+- 校验：非法/重复/通配符路由域名、`base_url` 主机不在 `domains`、未定义/未绑定证书分组、非法证书名/zone/`extra_domains`、重复 SAN、SAN 不在 zone、SAN 超过 100、单站点多个 `alb_default`、顶层内容数据、TOML 未知 `[site]`/`[[site.domains]]`/`[site.certificates.<name>]`/`[databases.<name>]` 字段、driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
 - 输出使用临时目录替换旧输出，失败保留旧输出；输出根目录权限 `0755`（Unix）。
 - 生成模式不读取 `config.toml`、不读取环境变量/凭证、不连接数据库、不启动 HTTP、不访问网络。
 
@@ -184,14 +184,26 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 
 ## 5. 站点源格式 `site.toml`
 
-`site.toml` **只给 Go 使用**，仅包含 `[site]` 元数据与可选的 `[databases.<name>]` 数据库配置，不再有 `[[pages]]`，也**不承载页面内容数据**：
+`site.toml` **只给 Go 使用**，仅包含 `[site]`（路由域名与证书分组）与可选的 `[databases.<name>]` 数据库配置，不再有 `[[pages]]`，也**不承载页面内容数据**：
 
 ```toml
 [site]
 id = "guizhouxinfu"                 # ^[a-z0-9][a-z0-9_-]{0,31}$
-hosts = ["guizhouxinfu.com", "www.guizhouxinfu.com"]
-base_url = "https://guizhouxinfu.com"   # 以 http(s):// 开头，不能以 / 结尾
+base_url = "https://guizhouxinfu.com"   # 以 http(s):// 开头，不能以 / 结尾；主机须属于 domains
 default = true                      # 未知 Host 的兜底站点；多个站点时最多一个 true
+
+[[site.domains]]                    # 路由域名，至少 1 项；不允许通配符/端口/协议/路径/IP
+host = "guizhouxinfu.com"
+certificate = "website"             # 可选；绑定到证书分组；省略则不申请证书（仍可由通配符证书覆盖）
+
+[[site.domains]]
+host = "www.guizhouxinfu.com"
+certificate = "website"
+
+[site.certificates.website]         # 可选；可配置多个证书分组
+zone = "guizhouxinfu.com"           # 该组域名所属阿里云 DNS Zone（非通配符）
+extra_domains = ["*.guizhouxinfu.com"]  # 可选；仅加入证书 SAN、不参与路由（如通配符）
+alb_default = true                  # 可选；ALB 443 默认证书，全局最多一个；配置 listener 时须恰好一个
 
 [databases.main]                    # 可选；可配置多个命名连接
 driver = "sqlite"                   # mysql | postgres | sqlite
@@ -223,11 +235,12 @@ module.exports = {
 
 约束说明：
 
-- `[site]` 只允许 `id`、`hosts`、`base_url`、`default`；未知字段报错；出现 `[[pages]]` 报错；出现任何顶层内容数据键报错（提示放入站点 JS 模块）。
+- `[site]` 只允许 `id`、`base_url`、`default`、`domains`、`certificates`；未知字段报错；出现 `[[pages]]` 报错；出现任何顶层内容数据键报错（提示放入站点 JS 模块）；出现旧 `hosts` 报错并提示改用 `[[site.domains]]`。
+- `[[site.domains]]` 仅允许 `host`（必填）与 `certificate`（可选）字段；`host` 自动转小写、去末尾 `.`，拒绝通配符、协议、端口、路径、IP 与重复；`base_url` 的 hostname 必须是本站点 `domains` 之一。
+- `[site.certificates.<name>]` 分组名匹配 `^[a-z][a-z0-9_-]{0,31}$`；仅允许 `zone`（必填）、`extra_domains`（可选非空字符串数组）、`alb_default`（可选布尔）；证书最终 SAN = 绑定的路由域名（按 `domains` 声明顺序）+ `extra_domains`，去重后 1–100 个且全部位于 `zone` 或其子域；每个分组必须至少绑定一个域名；同一域名不能出现在多个证书；单站点最多一个 `alb_default = true`。
 - `[databases.<name>]` 允许字段：`driver`（必填）、`dsn_env`、`read_dsn_envs`、`default`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 与 `read_dsn_envs` 每项需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，`read_dsn_envs` 非空且不重复；连接名需匹配 `^[a-z][a-z0-9_]{0,31}$` 且不能是保留名（`table/raw/exec/transaction/read/write/connection/name/length/prototype/constructor/call/apply/bind/arguments/caller/toString/valueOf/hasOwnProperty/__proto__`）。
 - 默认连接：`[database]` 旧格式等价于名为 `default` 的默认连接（允许 `read_dsn_envs`，不允许 `default` 字段），不能与 `[databases]` 同时出现；`[databases]` 仅一个连接且未写 `default` 时自动成为默认（显式 `default = false` 则不自动）；多个 `default=true` 报错；多个连接均未设置 default 时允许存在但无默认连接。
-- `site.json` 输出 `databases` 脱敏映射；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
-- `hosts` 至少一项，必须是不带协议/端口/通配符的合法域名，自动转小写并去末尾 `.`，重复报错。
+- `site.json` 输出 `databases` 脱敏映射与展开后的 `certificates`；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
 - 页面路由、页面标题/描述/JSON-LD、模板选择与内容数据全部在站点 JS（`lib/pages.js`、`lib/site-data.js`）中定义；模板通过 `{{.Company.Name}}`、`{{range .Services}}` 等访问 JS 合并传入的数据。
 
 ---
@@ -457,8 +470,8 @@ const out = await app.db.transaction(async function (tx) {
 ### 7.1 一键构建（推荐）
 
 ```powershell
-# Windows PowerShell（在项目根目录执行；默认版本 1.7.0）
-.\build.ps1 -Version 1.7.0
+# Windows PowerShell（在项目根目录执行；默认版本 1.8.0）
+.\build.ps1 -Version 1.8.0
 ```
 
 脚本会：
@@ -471,17 +484,17 @@ const out = await app.db.transaction(async function (tx) {
 | `dist/xinfu-site-windows-amd64.exe` | Windows x64 |
 | `dist/xinfu-site-linux-amd64` | Linux x64（常见云服务器） |
 | `dist/xinfu-site-linux-arm64` | Linux ARM64（ARM 云主机） |
-| `dist/sites/<id>/` | 每个站点的运行产物（`site.json`（含脱敏 `databases`）、`index.js`、JS 模块、`templates/`、`public/`） |
+| `dist/sites/<id>/` | 每个站点的运行产物（`site.json`（含 `hosts`/`certificates`/脱敏 `databases`）、`index.js`、JS 模块、`templates/`、`public/`） |
 
 ### 7.2 手动构建与生成
 
 ```bash
 # 当前平台二进制
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.7.0" -o xinfu-site .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.8.0" -o xinfu-site .
 
 # Linux amd64 交叉编译
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags "-s -w -X main.version=1.7.0" -o dist/xinfu-site-linux-amd64 .
+  go build -trimpath -ldflags "-s -w -X main.version=1.8.0" -o dist/xinfu-site-linux-amd64 .
 
 # 生成站点
 ./xinfu-site -generate sites/guizhouxinfu -out dist/sites/guizhouxinfu
@@ -505,11 +518,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 | `-generate` | — | 空 | 静态生成模式：站点源目录（需同时指定 `-out`） |
 | `-out` | — | 空 | 静态生成模式：输出目录 |
 | `-config` | `XF_CONFIG` | 空 | 应用配置文件路径；未指定时读取**可执行文件同目录**的 `config.toml` |
-| `-ssl-domain` | `XF_SSL_DOMAIN` | 空 | 旧版兼容：仅在无 `config.toml` 时生效，自动 SSL 主域名（同时覆盖 `www.<域名>`） |
-| `-ssl-email` | `XF_SSL_EMAIL` | 空 | 旧版兼容：Let's Encrypt 账户联系邮箱，可选 |
-| `-alb-listener-id` | `XF_ALB_LISTENER_ID` | 空 | 旧版兼容：自动更新默认证书的 ALB HTTPS 监听 ID；留空时只签发并上传 CAS |
-| `-ssl-region` | `XF_SSL_REGION` | `cn-hangzhou` | 旧版兼容：阿里云地域 |
-| `-ssl-acme-directory` | `XF_SSL_ACME_DIRECTORY` | 空 | 旧版兼容：ACME 目录地址；为空使用 Let's Encrypt 生产环境 |
+| `-ssl-email` | `XF_SSL_EMAIL` | 空 | 应用级默认值（无 `config.toml` 时生效）：Let's Encrypt 账户联系邮箱，可选 |
+| `-alb-listener-id` | `XF_ALB_LISTENER_ID` | 空 | 应用级默认值（无 `config.toml` 时生效）：自动更新默认证书的 ALB HTTPS 监听 ID；留空时只签发并上传 CAS |
+| `-ssl-region` | `XF_SSL_REGION` | `cn-hangzhou` | 应用级默认值（无 `config.toml` 时生效）：阿里云地域 |
+| `-ssl-acme-directory` | `XF_SSL_ACME_DIRECTORY` | 空 | 应用级默认值（无 `config.toml` 时生效）：ACME 目录地址；为空使用 Let's Encrypt 生产环境 |
 | `-version` | — | — | 打印版本号后退出（优先于 `-generate`） |
 
 自动 SSL 还需要环境变量凭证（不通过命令行参数传递；AK/SK 不写入 `config.toml` 或仓库）：
@@ -530,7 +542,7 @@ XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_p
 
 ### 8.1 `config.toml`
 
-应用级 TOML 配置文件，默认放在**可执行文件同目录**（线上为 `/mnt/app/website/config.toml`），**不要放到 `/etc`**。包含站点根目录配置与自动 SSL 配置：
+应用级 TOML 配置文件，默认放在**可执行文件同目录**（线上为 `/mnt/app/website/config.toml`），**不要放到 `/etc`**。仅包含站点根目录与自动 SSL 基础设施配置，**不包含域名/证书目标**（域名与证书目标在站点 `site.toml`）：
 
 ```toml
 [sites]
@@ -543,21 +555,17 @@ region = "cn-hangzhou"
 
 [alb]
 listener_id = "lsn-5rt44j9d9ib4xkqjse"
-
-[[certificates]]
-name = "wildcard"
-domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]
-zone = "guizhouxinfu.com"
-default = true
 ```
 
 配置解析规则：
 
-- 未知字段（包括 `[sites]`、`[acme]`、`[alb]`、`[[certificates]]`）报错。
+- 未知字段（`[sites]`、`[acme]`、`[alb]` 之外的顶层字段或未知键）报错。
+- 出现 `[[certificates]]` 直接报错，提示将域名/证书配置迁移到站点 `site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`。
 - 配置文件解析/校验失败：记录 ERROR 日志；SSL 跳过自动管理，站点根目录回退默认 `<可执行文件目录>/sites`，**静态站点仍继续启动**。
-- `[[certificates]]` 可以为空或省略：此时自动 SSL 关闭（配置了 `listener_id` 但 0 个证书也按无 SSL 处理）。
+- 自动 SSL 目标全部来自 `<sites-root>/*/site.json` 的 `certificates`；没有站点配置证书时自动 SSL 关闭（即使配置了 `listener_id`）。
 - 站点根目录优先级：`-sites-dir` / `XF_SITES_DIR` → `-config` / 同目录 `config.toml` 的 `[sites].root`（相对配置文件目录）→ 无配置时 `<可执行文件目录>/sites`。
-- 读取优先级（自动 SSL）：`-config` 指定路径 → 可执行文件同目录 `config.toml` → 无配置文件时回退旧 `-ssl-domain` 单证书参数 → 都没有则关闭自动 SSL。
+- 自动 SSL 读取优先级：`-config` 指定路径 → 可执行文件同目录 `config.toml` → 无配置文件时使用 `-ssl-email`/`-alb-listener-id`/`-ssl-region`/`-ssl-acme-directory` 应用级参数；域名/证书目标始终来自站点元数据。
+- 修改站点域名/证书配置后需重新生成站点并重启服务生效（站点 `site.json` 热重载不重配 SSL 管理器）。
 
 ---
 
@@ -576,33 +584,33 @@ default = true
 
 无需修改 Go 二进制：
 
-1. 新建独立目录 `sites/<id>/`：`site.toml`（仅 Go 配置：`[site]` + 可选 `[databases.<name>]`）、根 `index.js`、可选 JS 模块（含内容数据模块如 `lib/site-data.js`）、可选 `templates/*.html`、可选 `static/**`（→ `public/static/**`）与可选 `public/**`（静态文件）。
+1. 新建独立目录 `sites/<id>/`：`site.toml`（仅 Go 配置：`[site]` 含 `[[site.domains]]`/可选 `[site.certificates.<name>]`，加可选 `[databases.<name>]`）、根 `index.js`、可选 JS 模块（含内容数据模块如 `lib/site-data.js`）、可选 `templates/*.html`、可选 `static/**`（→ `public/static/**`）与可选 `public/**`（静态文件）。
 2. 纯静态站点：`index.js` 只需 `app.static("/", "public");`；动态站点在 `index.js` 注册路由，用 `ctx.render` 渲染模板，可按需注册 `app.every`/`app.cron`/`app.notFound`；需要数据库时在 `site.toml` 添加 `[databases.<name>]`（可按需配置 `read_dsn_envs`），在服务器环境变量中提供主库/只读 DSN，并在 `index.js`/模块中使用 `async`/`await` + `app.db` / `app.db("name")` / `.read` / `.write`。
 3. 生成并上传：
    ```powershell
-   .\build.ps1 -Version 1.7.0
+   .\build.ps1 -Version 1.8.0
    # 或仅生成该站点：
    go run . -generate sites\<id> -out dist\sites\<id>
    ```
    将 `dist/sites/<id>/` 整体上传到服务器 `<sites-root>/<id>/`（线上为 `/mnt/app/website/sites/<id>/`）。
-4. 域名与证书：将新域名解析到 ALB，并在 `config.toml` 的 `[[certificates]]` 中补充域名（或新建证书目标）以覆盖新 Host；等待自动 SSL 检查或重启服务。
-5. 新站点目录上传后，未知 Host 请求触发重扫即可发现并加载（默认节流 1 秒）；重启 `xinfu-site` 也可立即生效。若配置了 `[databases.<name>]`，在新站点的 systemd 环境文件中设置主库及可选只读 DSN 环境变量（SQLite 路径需位于可写目录）。
+4. 域名与证书：在站点 `site.toml` 的 `[[site.domains]]` 添加一个或多个路由域名；需要自动证书时添加 `[site.certificates.<name>]`（配置 `zone`、可选 `extra_domains` 通配符、`alb_default`），并在对应 `[[site.domains]]` 通过 `certificate = "<name>"` 绑定；将路由域名 DNS 解析到 ALB 后重启 `xinfu-site`，SSL 管理器在启动时汇总所有站点证书目标并按需签发/同步。
+5. 新站点目录上传后，未知 Host 请求触发重扫即可发现并加载（默认节流 1 秒）；重启 `xinfu-site` 可立即生效并完成自动 SSL 目标汇总。若配置了 `[databases.<name>]`，在新站点的 systemd 环境文件中设置主库及可选只读 DSN 环境变量（SQLite 路径需位于可写目录）。
 6. 验证：`curl -H 'Host: <新域名>' http://127.0.0.1:8080/` 与 `/api/healthz`；如使用数据库，验证 `app.db` 路由写入/查询成功，并在环境变量缺失时确认静态页面仍可访问。
-7. 移除站点：删除 `<sites-root>/<id>/site.json`（或整个目录）后触发未知 Host 重扫（或重启服务），对应 runtime/watcher/定时任务/数据库连接池停止；如证书已不需要，同步调整 `config.toml`。
+7. 移除站点：删除 `<sites-root>/<id>/site.json`（或整个目录）后触发未知 Host 重扫（或重启服务），对应 runtime/watcher/定时任务/数据库连接池停止；站点不再参与 SSL 目标汇总（需重启服务生效），历史证书与 ALB 绑定不会自动删除。
 
 ---
 
 ## 10. 站点数据流
 
 ```text
-sites/<id>/site.toml([site]+[databases.<name>]) + templates/ + static/ + public/ + index.js + lib/*.js(含 site-data.js)
+sites/<id>/site.toml([site]+domains+certificates+[databases.<name>]) + templates/ + static/ + public/ + index.js + lib/*.js(含 site-data.js)
         │  xinfu-site -generate sites/<id> -out <out>
         ▼
-<out>/site.json{id,hosts,default,base_url,asset_version,databases(脱敏)}
+<out>/site.json{id,hosts,default,base_url,asset_version,databases(脱敏),certificates}
       + index.js + JS 模块 + templates/ + public/{static/**, ...}
         │  部署到 <sites-root>/<id>/；主库/只读 DSN 通过环境变量注入（默认 XINFU_DB_DSN 等）
         ▼
-宿主启动：扫描 site.json → 创建站点 runtime → 解析 templates/*.html → 执行 index.js
+宿主启动：扫描 site.json → 汇总所有站点 certificates 为 SSL 目标 → 创建站点 runtime → 解析 templates/*.html → 执行 index.js
         │  app.static / app.get... / app.notFound / app.every / app.cron
         │  databases 配置仅保存元数据，首次 DB 操作才惰性打开各连接的主库/只读 GORM 池
         ▼
@@ -675,34 +683,32 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created_at ON contact_messages (
 
 程序内置多证书自动管理（`config.go` / `acme.go` / `ssl.go` / `aliyun.go`）：使用 Let's Encrypt ACME DNS-01 签发证书，调用阿里云接口增删验证 TXT 记录、上传证书到 CAS，并自动维护 ALB HTTPS 监听的**默认证书**与**扩展（SNI）证书**；后台协程每 12 小时检查一次，每张证书到期前 30 天独立自动续签。不需要外部脚本或 cron。
 
-业务配置（`[sites]`、`[acme]`、`[alb]`、`[[certificates]]`）见第 8.1 节；字段说明：
+**配置归属**：应用 `config.toml` 只提供 `[sites]`、`[acme]`、`[alb]` 基础设施配置（见第 8.1 节）；域名与证书目标属于站点，配置在 `site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（见第 5 节）。启动时程序扫描 `<sites-root>/*/site.json`，把各站点的 `certificates` 聚合为 SSL 目标并校验：
 
-| 字段 | 必填 | 说明 |
+| 站点字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `sites.root` | 否 | 站点根目录，相对 `config.toml` 所在目录；默认 `sites` |
-| `acme.email` | 否 | ACME 账户联系邮箱 |
-| `acme.directory` | 否 | ACME 目录地址，留空用 Let's Encrypt 生产环境 |
-| `acme.region` | 否 | 阿里云地域，默认 `cn-hangzhou` |
-| `alb.listener_id` | 否 | 要维护证书的 ALB HTTPS 监听 ID；留空时只签发/上传 CAS（首签引导） |
-| `certificates[].name` | 是 | 证书目标唯一名称（字母、数字、下划线、短横线，1–32 位），用于状态文件 key 与 CAS 证书名前缀 |
-| `certificates[].domains` | 是 | 域名列表，1–100 个；支持普通域名、子域名与最左标签通配符 `*.` |
-| `certificates[].zone` | 是 | 该证书域名所属的阿里云 DNS Zone；同一证书内所有域名须属于该 Zone 或其子域（跨 Zone 请拆成多张证书） |
-| `certificates[].default` | 否 | 是否为 ALB 443 监听默认证书；配置了 `alb.listener_id` 且至少有一个证书时必须有且仅有一个 `true` |
+| `site.domains[].host` | 是 | 路由域名，精确域名（不支持通配符），也用于 Host 匹配 |
+| `site.domains[].certificate` | 否 | 绑定到某证书分组；绑定的 host 自动进入该证书 SAN |
+| `site.certificates.<name>.zone` | 是 | 该组域名所属阿里云 DNS Zone；同组所有 SAN 须属于该 Zone 或其子域（跨 Zone 拆成多张证书） |
+| `site.certificates.<name>.extra_domains` | 否 | 仅加入证书 SAN 的额外域名（如 `*.guizhouxinfu.com` 通配符），不参与路由 |
+| `site.certificates.<name>.alb_default` | 否 | 是否为 ALB 443 监听默认证书；全局最多一个 `true`，配置了 `alb.listener_id` 且有证书目标时必须恰好一个 |
 
-三种模式通过 `[[certificates]]` 组合配置：
+聚合校验规则：每个证书分组至少绑定一个站点域名；证书最终 SAN 为绑定域名（按 `site.domains` 顺序）+ `extra_domains`，去重后 1–100 个且都在 `zone` 内；同一域名不能出现在多个证书；跨站点域名/证书标识不得重复；任一站点 `site.json` 缺失/非法/冲突时启动记录 ERROR 并跳过自动 SSL，HTTP 站点继续运行。修改域名/证书配置需重新生成站点并重启服务生效。
 
-- **共用证书（SAN）**：一个 `[[certificates]]` 写多个域名：`domains = ["guizhouxinfu.com", "www.guizhouxinfu.com", "api.guizhouxinfu.com"]`，`default = true`；
-- **不共用证书**：多个 `[[certificates]]`；`default = true` 作为默认证书，其余绑定为 ALB 443 扩展（SNI）证书；
-- **泛域名证书**：`*.` 不包含主域，需一起写：`domains = ["guizhouxinfu.com", "*.guizhouxinfu.com"]`。
+三种模式通过站点证书配置组合：
+
+- **共用证书（SAN）**：多个 `[[site.domains]]` 绑定同一个 `certificate = "website"`，或在该分组添加 `extra_domains`；`alb_default = true`；
+- **不共用证书**：站点内多个 `[site.certificates.<name>]` 分组（或跨站点证书）；`alb_default = true` 作为默认证书，其余绑定为 ALB 443 扩展（SNI）证书；
+- **泛域名证书**：`*.` 不包含主域，需一起配置；例如 `site.domains` 绑定主域、`extra_domains = ["*.guizhouxinfu.com"]`（或直接把通配符列入额外 SAN）。
 
 **证书生命周期与状态**
 
 1. 启动时与每 12 小时逐证书检查；单张失败不影响其他证书与网站运行。
 2. 需要签发/续期时：生成 ACME 订单 → 经 Alidns 添加 `_acme-challenge` TXT（主域与 `*.` 多条 TXT 共存）→ 查询权威 NS 确认生效 → 完成 DNS-01 验证并清理 TXT → 生成 ECDSA P-256 私钥与 CSR → 完成订单。
-3. 新证书（完整链）与私钥上传到阿里云 CAS（名称 `<name>-<UTC时间>`），按目标原子写入 `data/ssl-state.json`（v2 格式，0600）后再同步 ALB。
+3. 新证书（完整链）与私钥上传到阿里云 CAS（名称 `<siteID>-<certName>-<UTC时间>`），按目标复合标识 `<siteID>/<certName>` 原子写入 `data/ssl-state.json`（v2 格式，0600）后再同步 ALB。
 4. **默认证书目标**：调用 ALB `UpdateListenerAttribute` 切换默认证书。
 5. **扩展（SNI）证书目标**：先 `AssociateAdditionalCertificatesWithListener` 关联新证书并轮询确认 `Associated`，再 `DissociateAdditionalCertificatesFromListener` 解绑旧证书并轮询确认移除；列表查询自动处理 `NextToken` 分页；失败时下周期只重试同步不重复签发，不解绑默认证书或其他目标使用中的证书。
-6. 旧版 v1 单证书状态文件视为无状态并重新签发为 v2；CAS 历史证书不自动删除。
+6. 旧版 v1 单证书状态文件视为无状态并重新签发为 v2；旧 `[[certificates]]` 的裸名称状态 key 不再匹配新复合标识，会重新签发；CAS 历史证书不自动删除。
 7. `acme-account.key` 与 `ssl-state.json` 均保存在 `-data` 目录（0600），证书私钥不落盘。
 
 **凭证与 RAM 权限**
@@ -750,17 +756,17 @@ set -a; . /mnt/app/website/aliyun.env; set +a
 
 部署/升级步骤：
 
-1. 本地执行 `.\build.ps1 -Version 1.7.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含脱敏 `databases.main`、无 `data` 与 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`lib/site-data.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
+1. 本地执行 `.\build.ps1 -Version 1.8.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含 `hosts`、`certificates`、脱敏 `databases.main`、无 `data` 与 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`lib/site-data.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
 2. 上传 `dist/xinfu-site-linux-amd64` 与站点包到服务器，替换二进制并将站点产物放到 `/mnt/app/website/sites/<id>/`。
-3. 如首次启用 `[sites]`：在 `/mnt/app/website/config.toml` 增加 `[sites] root = "sites"`（保留原有 `[acme]`、`[alb]`、`[[certificates]]` 不变）。
+3. 如升级旧配置：从 `/mnt/app/website/config.toml` 移除 `[[certificates]]`（保留 `[sites]`、`[acme]`、`[alb]`）；将域名/证书配置写入各站点 `site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]` 后重新生成站点（旧 `[site].hosts` 与 `-ssl-domain` 已移除）。如首次启用 `[sites]`：在 `config.toml` 增加 `[sites] root = "sites"`。
 4. 配置数据库环境变量：在 `/mnt/app/website/aliyun.env`（0600）添加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（已存在则不重复添加；不要输出/提交文件内容）；若站点配置了 `read_dsn_envs` 或额外命名连接，同时添加对应只读/额外连接 DSN 环境变量；确认 `data/` 目录对运行用户可写（systemd `ReadWritePaths=/mnt/app/website/data`）。
 5. `systemctl restart xinfu-site`，确认服务 active、日志无配置/站点/SSL/JS/模板/数据库错误。
 6. 验证：
-   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.7.0`；
+   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.8.0`；
    - `/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200 动态渲染；`/nope` 为模板渲染的自定义 404；HTTP 返回 301 到 HTTPS；
    - `/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案；
    - `/sitemap.xml` 与 `/robots.txt` 由 JS 路由返回正确内容/Content-Type；
-   - `/static/css/site.css` 200 且长期缓存；`/site.json`、`/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/templates/home.html`、`/static/` 返回 404；
+   - `/static/css/site.css` 200 且长期缓存；`/site.json`、`/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/lib/site-data.js`、`/templates/home.html`、`/static/` 返回 404；
    - `POST /api/contact` 合法 JSON 返回 200 编号，非法字段 422，蜜罐/422 不写库，`GET /api/contact` 405 `Allow: POST`，`/api/unknown` 404 JSON；
    - 在服务器查询 `/mnt/app/website/data/contact.db` 的 `contact_messages` 表确认成功记录字段与编号一致，且没有 `leads.jsonl`；缺 DSN 的失败语义已由本地测试覆盖（静态页面 200、接口 500 文案）。
 
@@ -828,13 +834,14 @@ server {
 - 运行数据目录 `-data` 保存：自动 SSL 文件 `ssl-state.json`（多证书状态，0600）、`acme-account.key`（ACME 账户私钥，0600）；联系表单 SQLite 数据库 `contact.db`（WAL 模式可能伴随 `contact.db-wal`、`contact.db-shm`）。没有 `leads.jsonl`。
 - 联系表单数据保留 1 年，`index.js` 的每日 cron 自动删除超过 365 天的记录；如需提前删除某条记录，可按 `created_at`/`reference` 在 `contact.db` 手工执行 SQL 或按隐私说明通过办公地址/负责人处理。
 - 升级：替换二进制与站点产物、重启服务即可；`data/` 内的 SSL 状态与 `contact.db` 保持不动；首次启用联系表单持久化时必须添加 `XINFU_DB_DSN` 环境变量。
-- 备份：备份 `config.toml`、`data/ssl-state.json`、`data/acme-account.key`、`data/contact.db`（连同 WAL/SHM 文件，或在维护窗口先做 SQLite 在线备份；注意权限，不要提交到仓库）及站点目录（站点产物可由源码重新生成）。
+- 备份：备份 `config.toml`、站点 `site.toml`/`site.json`、`data/ssl-state.json`、`data/acme-account.key`、`data/contact.db`（连同 WAL/SHM 文件，或在维护窗口先做 SQLite 在线备份；注意权限，不要提交到仓库）及站点目录（站点产物可由源码重新生成）。
 
 ---
 
 ## 14. 内容维护
 
-- **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点内容数据**：编辑 `sites/guizhouxinfu/lib/site-data.js`（JS 模块，不再放 `site.toml`）。`site.toml` 只保留 Go 配置（`[site]`、`[databases.*]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点；开发时也可依赖 JS 模块热重载（约 1 秒）。
+- **修改 ICP 备案号 / 公司信息 / 服务 / 经营范围等站点内容数据**：编辑 `sites/guizhouxinfu/lib/site-data.js`（JS 模块，不再放 `site.toml`）。`site.toml` 只保留 Go 配置（`[site]` 域名/证书、`[databases.*]`）。修改后重新执行 `-generate`（或 `build.ps1`）并上传站点；开发时也可依赖 JS 模块热重载（约 1 秒）。
+- **修改域名 / 证书配置**：编辑 `sites/guizhouxinfu/site.toml` 的 `[[site.domains]]` 与 `[site.certificates.<name>]`（可配置一个或多个域名/证书分组、`extra_domains` 通配符、`alb_default`）；重新生成并上传站点、重启服务后生效。应用 `config.toml` 不再配置 `[[certificates]]` 或 `-ssl-domain`。
 - **修改页面文案/结构**：编辑 `sites/guizhouxinfu/templates/*.html`（`layout.html` 为公共片段）；模板在运行时通过 `ctx.render` 渲染，修改模板文件后热重载生效（约 1 秒），生产建议重新生成上传。
 - **修改页面路由/页面数据**：`lib/pages.js` 负责路由处理器、标题/描述/JSON-LD 与 `withSiteData` 合并；页面内容数据统一维护在 `lib/site-data.js`，由 `lib/pages.js` `require("./site-data")` 后在每个 `ctx.render` 调用中传入（含 404 页面）。
 - **修改页面路由/标题/描述/JSON-LD**：编辑 `sites/guizhouxinfu/lib/pages.js`，在 `index.js` 中注册/调整路由；sitemap/robots 也由该模块生成。
@@ -857,6 +864,15 @@ server {
 ---
 
 ## 15. 已验证与未验证
+
+以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.8.0）：
+
+- 站点域名/证书生成器测试：`[[site.domains]]` 单/多路由域名、无证书站点、多证书分组、`extra_domains` 通配符、`alb_default`、`certificate` 绑定 SAN 顺序；拒绝旧 `[site].hosts`、空/非法/通配符/重复 host、`base_url` 主机不在 domains、未定义/未绑定证书、非法名称/zone/extra、SAN 超出 zone/超过 100/重复、单站点多个 `alb_default` 等；`site.json` 输出 `hosts` 与展开的 `certificates` 且无 `data`/DSN。
+- 应用配置/站点证书聚合测试：`config.toml` 仅接受 `[sites]/[acme]/[alb]`，出现 `[[certificates]]` 报错提示迁移到 `site.toml`；多站点 `site.json` 聚合为 `SSLCertTarget`、复合标识 `siteID/certName`、listener 有/无默认证书规则、跨站点重复域名/站点 ID/证书名校验、无效/缺失 `site.json` 报错、无证书站点关闭自动 SSL；`resolveSSLConfig` 覆盖显式/自动发现配置、无配置时应用级参数 fallback、无效站点元数据报错。
+- SSL 测试：`SSLCertTarget.ID()`/`CASPrefix()`、状态与 CAS 名使用 `siteID/certName` 与 `siteID-certName-时间戳`、旧裸状态 key 不匹配并触发重签；原有续期、ALB 默认/扩展证书同步、失败重试测试回归通过。
+- 本地端到端冒烟（v1.8.0）：待执行（构建后记录页面/404/`site.json`/静态安全/联系表单 SQLite 结果）。
+
+2026-12-28 线上部署验证（v1.8.0）：待执行（部署后记录二进制/站点包 SHA256、`config.toml`/站点配置迁移、页面/404/静态安全/文案、证书与 ALB 默认证书状态、线上表单 SQLite 写入与现有记录保留结果）。
 
 以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.7.0）：
 
@@ -902,7 +918,7 @@ v1.4.0 历史记录：曾部署同一 ECS + ALB 并验证 JS 路由动态页面�
 **尚未验证 / 需要上线前处理：**
 
 - `api.guizhouxinfu.com` 的 DNS 解析记录与 ALB 按 Host 转发到 API 服务的规则尚未配置（API 服务部署时补充；泛域名证书已可覆盖该域名）。
-- 独立证书（多 `[[certificates]]` + ALB 扩展 SNI 证书关联/解绑）由单元测试与客户端接口契约测试覆盖，尚未在线上监听实际挂载多张独立证书验证。
+- 独立证书（多 `[site.certificates.<name>]` + ALB 扩展 SNI 证书关联/解绑）由单元测试与客户端接口契约测试覆盖，尚未在线上监听实际挂载多张独立证书验证。
 - Linux arm64 二进制仅交叉编译，未在 ARM 主机运行。
 - 未在 Firefox、Safari 真机上测试（样式使用了 `text-wrap: balance`、`backdrop-filter` 等现代 CSS 特性，旧浏览器会平稳降级）。
 - 高德地图搜索链接仅作为外部跳转，未验证具体坐标标注效果。
