@@ -10,6 +10,13 @@ pub(crate) enum ResponseKind {
     Json,
     Text,
     Empty,
+    Render,
+}
+
+#[derive(Debug)]
+pub(crate) struct RenderPayload {
+    pub(crate) template: String,
+    pub(crate) data: Value,
 }
 
 #[derive(Debug)]
@@ -18,6 +25,7 @@ pub(crate) struct ParsedResponse {
     pub(crate) status: StatusCode,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Bytes,
+    pub(crate) render: Option<RenderPayload>,
 }
 
 #[derive(Debug)]
@@ -48,6 +56,7 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
         Some("json") => ResponseKind::Json,
         Some("text") => ResponseKind::Text,
         Some("empty") => ResponseKind::Empty,
+        Some("render") => ResponseKind::Render,
         _ => return Err("invalid response kind".to_string()),
     };
     let status_num = obj
@@ -62,7 +71,7 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
 
     let headers = parse_headers(obj.get("headers"))?;
     let body = match kind {
-        ResponseKind::Empty => Bytes::new(),
+        ResponseKind::Empty | ResponseKind::Render => Bytes::new(),
         ResponseKind::Json | ResponseKind::Text => {
             let body_str = obj
                 .get("body")
@@ -71,12 +80,29 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
             Bytes::from(body_str.as_bytes().to_vec())
         }
     };
+    let render = if kind == ResponseKind::Render {
+        let template = obj
+            .get("template")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing render template".to_string())?
+            .to_string();
+        let data_str = obj
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing render data".to_string())?;
+        let data: Value =
+            serde_json::from_str(data_str).map_err(|_| "invalid render data".to_string())?;
+        Some(RenderPayload { template, data })
+    } else {
+        None
+    };
 
     Ok(Outcome::Success(ParsedResponse {
         kind,
         status,
         headers,
         body,
+        render,
     }))
 }
 
@@ -122,6 +148,9 @@ pub(crate) fn build_response(parsed: ParsedResponse) -> Result<RuntimeResponse, 
             insert_static(&mut headers, "cache-control", "no-store");
         }
         ResponseKind::Empty => {}
+        ResponseKind::Render => {
+            return Err("render response requires template rendering".to_string());
+        }
     }
 
     for (name, value) in parsed.headers {
@@ -141,6 +170,17 @@ pub(crate) fn build_response(parsed: ParsedResponse) -> Result<RuntimeResponse, 
         headers,
         body: parsed.body,
     })
+}
+
+pub(crate) fn html_response(status: StatusCode, body: String) -> RuntimeResponse {
+    let mut headers = HeaderMap::new();
+    insert_static(&mut headers, "content-type", "text/html; charset=utf-8");
+    insert_static(&mut headers, "cache-control", "no-cache");
+    RuntimeResponse {
+        status,
+        headers,
+        body: Bytes::from(body),
+    }
 }
 
 fn insert_static(headers: &mut HeaderMap, name: &'static str, value: &'static str) {

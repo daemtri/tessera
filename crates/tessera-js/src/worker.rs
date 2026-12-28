@@ -1,7 +1,9 @@
 //! Worker thread and SiteRuntime handle for a JS site.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Instant;
 
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tokio::sync::oneshot;
@@ -21,7 +23,7 @@ enum JsCommand {
 
 struct Inner {
     site_id: String,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
 }
 
 pub(crate) struct JsHandle {
@@ -29,11 +31,24 @@ pub(crate) struct JsHandle {
     tx: mpsc::Sender<JsCommand>,
 }
 
+fn execute_command(engine: &mut JsEngine, command: JsCommand) -> bool {
+    match command {
+        JsCommand::Request { req, reply } => {
+            let result = engine.handle(*req);
+            let _ = reply.send(result);
+            true
+        }
+        JsCommand::Shutdown => false,
+    }
+}
+
 pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
     let site_id = config.site_id.clone();
     let (tx, rx) = mpsc::channel::<JsCommand>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), JsError>>(1);
     let thread_name = format!("tessera-js-{site_id}");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_thread = shutdown.clone();
 
     std::thread::Builder::new()
         .name(thread_name)
@@ -48,13 +63,33 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
                     return;
                 }
             };
-            while let Ok(command) = rx.recv() {
-                match command {
-                    JsCommand::Request { req, reply } => {
-                        let result = engine.handle(*req);
-                        let _ = reply.send(result);
+            loop {
+                if shutdown_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                let command = match engine.next_timer_deadline() {
+                    Some(due) => {
+                        let now = Instant::now();
+                        if due <= now {
+                            engine.run_due_timers();
+                            continue;
+                        }
+                        let wait = due.saturating_duration_since(now);
+                        match rx.recv_timeout(wait) {
+                            Ok(command) => Some(command),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
                     }
-                    JsCommand::Shutdown => break,
+                    None => match rx.recv() {
+                        Ok(command) => Some(command),
+                        Err(_) => break,
+                    },
+                };
+                if let Some(command) = command
+                    && !execute_command(&mut engine, command)
+                {
+                    break;
                 }
             }
             drop(engine);
@@ -63,10 +98,7 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
 
     match init_rx.recv() {
         Ok(Ok(())) => {
-            let inner = Arc::new(Inner {
-                site_id,
-                shutdown: AtomicBool::new(false),
-            });
+            let inner = Arc::new(Inner { site_id, shutdown });
             Ok(Arc::new(JsHandle { inner, tx }))
         }
         Ok(Err(err)) => {

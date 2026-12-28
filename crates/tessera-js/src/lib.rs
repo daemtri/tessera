@@ -3,6 +3,7 @@
 mod context;
 mod module;
 mod response;
+mod timer;
 mod worker;
 
 use std::path::PathBuf;

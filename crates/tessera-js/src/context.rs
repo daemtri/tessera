@@ -4,6 +4,7 @@ use boa_engine::{
     Context, EngineError, JsError, JsNativeError, JsNativeErrorKind, JsResult, JsValue, Script,
     Source, context::ContextBuilder, job::SimpleJobExecutor, js_string,
 };
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -12,12 +13,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse};
+use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, StaticFiles, StaticMount};
+use tessera_template::{RenderBase, TemplateSet};
+use time::OffsetDateTime;
 
 use crate::JsConfig;
 use crate::JsError as LoadError;
 use crate::module::{self, HostState, Phase};
-use crate::response::{self, Outcome, truncate_chars};
+use crate::response::{self, Outcome, ResponseKind, truncate_chars};
+use crate::timer::CronSchedule;
 
 const PRELUDE_JS: &str = r###"
 (function (global, nativeLog, nativeResolve) {
@@ -28,6 +32,9 @@ const PRELUDE_JS: &str = r###"
   }
   var anyRoutes = Object.create(null);
   var notFoundHandler = null;
+  var staticMounts = [];
+  var timers = [];
+  var timerGeneration = 0;
   var loading = true;
   var generation = 0;
   var responseTag = Symbol("tessera.response");
@@ -226,8 +233,32 @@ const PRELUDE_JS: &str = r###"
     ctx.text = function (status, text, headers) {
       return makeMarker(responseTag, "text", status, text, headers);
     };
-    ctx.render = function () {
-      throw new Error("ctx.render is not available in this phase");
+    ctx.render = function (template, data, status) {
+      if (typeof template !== "string" || template.length === 0) {
+        throw new TypeError("template name must be a non-empty string");
+      }
+      var finalStatus = (status === undefined || status === null) ? 200 : checkStatus(status);
+      var payload = data;
+      if (payload === undefined || payload === null) {
+        payload = {};
+      }
+      if (typeof payload !== "object" || Array.isArray(payload)) {
+        throw new TypeError("render data must be an object");
+      }
+      var serialized;
+      try {
+        serialized = JSON.stringify(payload);
+      } catch (ignored) {
+        throw new Error("failed to serialize render data");
+      }
+      if (serialized === undefined) {
+        throw new Error("failed to serialize render data");
+      }
+      return makeMarker(
+        responseTag, "render", finalStatus,
+        { template: template, data: serialized },
+        null
+      );
     };
   }
 
@@ -262,6 +293,21 @@ const PRELUDE_JS: &str = r###"
           status: status,
           headers: headers,
           body: String(textValue)
+        };
+      }
+      if (kind === "render") {
+        var renderValue = value.value;
+        if (renderValue === null || typeof renderValue !== "object" ||
+            typeof renderValue.template !== "string" || typeof renderValue.data !== "string") {
+          throw new Error("invalid render response");
+        }
+        return {
+          ok: true,
+          kind: "render",
+          status: status,
+          headers: headers,
+          template: renderValue.template,
+          data: renderValue.data
         };
       }
       throw new Error("invalid response kind");
@@ -352,10 +398,66 @@ const PRELUDE_JS: &str = r###"
     if (path === "/api" || path.indexOf("/api/") === 0) {
       return { type: "api-not-found" };
     }
-    if ((method === "GET" || method === "HEAD") && notFoundHandler !== null) {
-      return { type: "handler", handler: notFoundHandler };
-    }
     return { type: "not-found" };
+  }
+
+  function finishTimerError(gen, err) {
+    if (gen !== timerGeneration) {
+      return;
+    }
+    global.__tessera_timer_outcome = JSON.stringify({ ok: false, error: errorSummary(err) });
+  }
+
+  function finishTimerSuccess(gen) {
+    if (gen !== timerGeneration) {
+      return;
+    }
+    global.__tessera_timer_outcome = JSON.stringify({ ok: true });
+  }
+
+  function handleTimerResult(gen, result) {
+    var then;
+    if (result !== null && (typeof result === "object" || typeof result === "function")) {
+      try {
+        then = result.then;
+      } catch (err) {
+        finishTimerError(gen, err);
+        return "done";
+      }
+    }
+    if (typeof then === "function") {
+      try {
+        Promise.resolve(result).then(
+          function () { finishTimerSuccess(gen); },
+          function (err) { finishTimerError(gen, err); }
+        );
+      } catch (err) {
+        finishTimerError(gen, err);
+        return "done";
+      }
+      return "pending";
+    }
+    finishTimerSuccess(gen);
+    return "done";
+  }
+
+  function runTimer(index) {
+    timerGeneration += 1;
+    var gen = timerGeneration;
+    global.__tessera_timer_outcome = null;
+    var timer = timers[index];
+    if (timer === undefined) {
+      finishTimerError(gen, new Error("timer not found"));
+      return "done";
+    }
+    var result;
+    try {
+      result = timer.handler();
+    } catch (err) {
+      finishTimerError(gen, err);
+      return "done";
+    }
+    return handleTimerResult(gen, result);
   }
 
   function dispatch(method, path, ctxJson) {
@@ -401,12 +503,43 @@ const PRELUDE_JS: &str = r###"
         return "done";
       }
       if (route.type === "not-found") {
-        finishSuccess(gen, makeMarker(
-          responseTag, "text", 404, "404 Not Found", null
-        ));
-        return "done";
+        return "fallback";
       }
       finishError(gen, new Error("invalid route state"));
+      return "done";
+    } catch (err) {
+      finishError(gen, err);
+      return "done";
+    }
+  }
+
+  function dispatchNotFound(ctxJson) {
+    generation += 1;
+    var gen = generation;
+    global.__tessera_outcome = null;
+    var ctx;
+    try {
+      ctx = JSON.parse(ctxJson);
+      attachContext(ctx);
+    } catch (err) {
+      finishError(gen, err);
+      return "done";
+    }
+    try {
+      var method = String(ctx.method || "").toUpperCase();
+      if ((method === "GET" || method === "HEAD") && notFoundHandler !== null) {
+        var result;
+        try {
+          result = notFoundHandler(ctx);
+        } catch (err) {
+          finishError(gen, err);
+          return "done";
+        }
+        return handleResult(gen, result);
+      }
+      finishSuccess(gen, makeMarker(
+        responseTag, "text", 404, "404 Not Found", null
+      ));
       return "done";
     } catch (err) {
       finishError(gen, err);
@@ -447,20 +580,56 @@ const PRELUDE_JS: &str = r###"
       }
       notFoundHandler = handler;
     };
-    app.static = function () {
-      throw new Error("app.static is not available in this phase");
+    app.static = function (prefix, dir) {
+      if (!loading) {
+        throw new Error("static mounts must be registered during load");
+      }
+      if (typeof prefix !== "string" || typeof dir !== "string") {
+        throw new TypeError("app.static requires string prefix and dir");
+      }
+      staticMounts.push({ prefix: prefix, dir: dir });
     };
-    app.every = function () {
-      throw new Error("app.every is not available in this phase");
+    app.every = function (ms, handler) {
+      if (!loading) {
+        throw new Error("timers must be registered during load");
+      }
+      if (typeof ms !== "number" || !Number.isFinite(ms) || !Number.isInteger(ms) || ms < 1) {
+        throw new TypeError("every interval must be an integer >= 1");
+      }
+      if (typeof handler !== "function") {
+        throw new TypeError("timer handler must be a function");
+      }
+      timers.push({ info: { kind: "every", ms: ms }, handler: handler });
     };
-    app.cron = function () {
-      throw new Error("app.cron is not available in this phase");
+    app.cron = function (expr, handler) {
+      if (!loading) {
+        throw new Error("timers must be registered during load");
+      }
+      if (typeof expr !== "string") {
+        throw new TypeError("cron expression must be a string");
+      }
+      if (typeof handler !== "function") {
+        throw new TypeError("timer handler must be a function");
+      }
+      timers.push({ info: { kind: "cron", expr: expr }, handler: handler });
     };
 
     global.app = app;
     global.console = makeConsole();
     global.__tessera_dispatch = dispatch;
+    global.__tessera_dispatch_not_found = dispatchNotFound;
     global.__tessera_make_require = makeRequire;
+    global.__tessera_static_mounts = function () {
+      return JSON.stringify(staticMounts);
+    };
+    global.__tessera_timers_info = function () {
+      var list = [];
+      for (var ti = 0; ti < timers.length; ti++) {
+        list.push(timers[ti].info);
+      }
+      return JSON.stringify(list);
+    };
+    global.__tessera_run_timer = runTimer;
     global.__tessera_finish_load = function () {
       loading = false;
       global.__tessera_loading = false;
@@ -478,10 +647,25 @@ delete globalThis.__tessera_native_log;
 delete globalThis.__tessera_native_resolve_module;
 "###;
 
+#[derive(Debug, Clone)]
+enum TimerSchedule {
+    Every(Duration),
+    Cron(CronSchedule),
+}
+
+struct Timer {
+    js_index: usize,
+    schedule: TimerSchedule,
+    next_due: Instant,
+}
+
 pub(crate) struct JsEngine {
     context: Context,
     executor: Rc<SimpleJobExecutor>,
     config: JsConfig,
+    templates: TemplateSet,
+    static_files: Option<StaticFiles>,
+    timers: Vec<Timer>,
 }
 
 enum JobRunOutcome {
@@ -563,6 +747,8 @@ impl Drop for DeadlineGuard {
 impl JsEngine {
     pub(crate) fn load(config: JsConfig) -> Result<Self, LoadError> {
         let (root, entry_path, source) = module::load_entry(&config.site_dir)?;
+        let templates = TemplateSet::load(&config.site_dir)
+            .map_err(|err| LoadError::Load(format!("failed to load templates: {err}")))?;
         let executor = Rc::new(SimpleJobExecutor::new());
         let context = ContextBuilder::new()
             .job_executor(executor.clone())
@@ -574,6 +760,9 @@ impl JsEngine {
             context,
             executor,
             config,
+            templates,
+            static_files: None,
+            timers: Vec::new(),
         };
         engine.configure_limits();
 
@@ -591,6 +780,8 @@ impl JsEngine {
         engine.eval_prelude()?;
         engine.boot(&root, &entry_path)?;
         engine.run_entry(&source, &entry_path, &root)?;
+        engine.static_files = engine.collect_static_mounts()?;
+        engine.timers = engine.collect_timers()?;
 
         if let Some(state) = engine.context.get_data::<HostState>() {
             state.phase.set(Phase::Ready);
@@ -733,6 +924,266 @@ impl JsEngine {
         script.evaluate(&mut self.context)
     }
 
+    fn eval_string(&mut self, code: &str) -> Result<String, LoadError> {
+        let value = match self.eval_raw(code) {
+            Ok(value) => value,
+            Err(err) => return Err(self.classify_load_error(&err)),
+        };
+        match value.as_string() {
+            Some(text) => Ok(text.to_std_string_lossy()),
+            None => Err(LoadError::Load(format!(
+                "js call {code} did not return a string"
+            ))),
+        }
+    }
+
+    fn collect_static_mounts(&mut self) -> Result<Option<StaticFiles>, LoadError> {
+        let raw = self.eval_string("__tessera_static_mounts()")?;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|err| LoadError::Load(format!("invalid static mounts: {err}")))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| LoadError::Load("static mounts are not a list".to_string()))?;
+        let mut mounts = Vec::with_capacity(items.len());
+        for item in items {
+            let prefix = item
+                .get("prefix")
+                .and_then(Value::as_str)
+                .ok_or_else(|| LoadError::Load("static mount is missing prefix".to_string()))?;
+            let dir = item
+                .get("dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| LoadError::Load("static mount is missing dir".to_string()))?;
+            mounts.push(StaticMount {
+                prefix: prefix.to_string(),
+                dir: dir.to_string(),
+            });
+        }
+        if mounts.is_empty() {
+            return Ok(None);
+        }
+        StaticFiles::new(&self.config.site_dir, &mounts)
+            .map(Some)
+            .map_err(|err| LoadError::Load(format!("failed to configure static files: {err}")))
+    }
+
+    fn collect_timers(&mut self) -> Result<Vec<Timer>, LoadError> {
+        let raw = self.eval_string("__tessera_timers_info()")?;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|err| LoadError::Load(format!("invalid timers: {err}")))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| LoadError::Load("timers are not a list".to_string()))?;
+        let now_local = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let now_utc_ts = OffsetDateTime::now_utc().unix_timestamp();
+        let now_instant = Instant::now();
+        let mut timers = Vec::with_capacity(items.len());
+        for (js_index, item) in items.iter().enumerate() {
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| LoadError::Load("timer is missing kind".to_string()))?;
+            let (schedule, next_due) = match kind {
+                "every" => {
+                    let ms = item
+                        .get("ms")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| LoadError::Load("every timer is missing ms".to_string()))?;
+                    if !ms.is_finite() || ms.fract() != 0.0 || ms < 1.0 || ms >= u64::MAX as f64 {
+                        return Err(LoadError::Load(format!("invalid every interval: {ms}")));
+                    }
+                    let interval = Duration::from_millis(ms as u64);
+                    let next_due = now_instant.checked_add(interval).ok_or_else(|| {
+                        LoadError::Load("every timer interval is too large".to_string())
+                    })?;
+                    (TimerSchedule::Every(interval), next_due)
+                }
+                "cron" => {
+                    let expr = item
+                        .get("expr")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| LoadError::Load("cron timer is missing expr".to_string()))?;
+                    let schedule = CronSchedule::parse(expr).map_err(|err| {
+                        LoadError::Load(format!("invalid cron expression {expr:?}: {err}"))
+                    })?;
+                    let next = schedule.next_after(now_local).ok_or_else(|| {
+                        LoadError::Load(format!(
+                            "cron expression has no upcoming occurrence: {expr:?}"
+                        ))
+                    })?;
+                    let delta = next.unix_timestamp().saturating_sub(now_utc_ts);
+                    let wait = Duration::from_secs(delta.max(0) as u64);
+                    let next_due = now_instant.checked_add(wait).ok_or_else(|| {
+                        LoadError::Load("cron timer wait is too large".to_string())
+                    })?;
+                    (TimerSchedule::Cron(schedule), next_due)
+                }
+                other => {
+                    return Err(LoadError::Load(format!("unknown timer kind: {other}")));
+                }
+            };
+            timers.push(Timer {
+                js_index,
+                schedule,
+                next_due,
+            });
+        }
+        Ok(timers)
+    }
+
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        self.timers.iter().map(|timer| timer.next_due).min()
+    }
+
+    pub(crate) fn run_due_timers(&mut self) {
+        let now = Instant::now();
+        let due_indices: Vec<usize> = self
+            .timers
+            .iter()
+            .enumerate()
+            .filter(|(_, timer)| timer.next_due <= now)
+            .map(|(index, _)| index)
+            .collect();
+        for index in due_indices {
+            let Some(timer) = self.timers.get(index) else {
+                continue;
+            };
+            let js_index = timer.js_index;
+            let schedule = timer.schedule.clone();
+            self.run_timer(js_index);
+            let after = Instant::now();
+            let next_due = match schedule {
+                TimerSchedule::Every(interval) => after.checked_add(interval),
+                TimerSchedule::Cron(schedule) => next_cron_due(&schedule, after),
+            };
+            if let Some(next_due) = next_due
+                && let Some(timer) = self.timers.get_mut(index)
+            {
+                timer.next_due = next_due;
+            }
+        }
+    }
+
+    fn run_timer(&mut self, js_index: usize) {
+        self.set_route(&format!("timer:{js_index}"));
+        self.configure_limits();
+        let deadline = Instant::now() + self.config.runtime_timeout;
+        let code = format!("__tessera_run_timer({js_index})");
+        let value = match self.eval_raw(&code) {
+            Ok(value) => value,
+            Err(err) => {
+                let summary = if is_runtime_limit_error(&err) {
+                    "timeout".to_string()
+                } else {
+                    truncate_chars(&err.to_string(), 512)
+                };
+                self.log_timer_error(js_index, &summary);
+                return;
+            }
+        };
+        let state = match value.as_string() {
+            Some(state) => state.to_std_string_lossy(),
+            None => {
+                self.log_timer_error(js_index, "timer returned an invalid state");
+                return;
+            }
+        };
+        match state.as_str() {
+            "done" => self.report_timer_outcome(js_index),
+            "pending" => self.drive_timer_pending(deadline, js_index),
+            other => self.log_timer_error(js_index, &format!("unknown timer state: {other}")),
+        }
+    }
+
+    fn drive_timer_pending(&mut self, deadline: Instant, js_index: usize) {
+        if Instant::now() >= deadline {
+            self.log_timer_error(js_index, "timeout");
+            return;
+        }
+        let stop = self.executor.get_cancellation_token();
+        let guard = DeadlineGuard::new(
+            move |value: bool| stop.store(value, Ordering::SeqCst),
+            deadline,
+        );
+        loop {
+            if guard.timed_out() || Instant::now() >= deadline {
+                self.log_timer_error(js_index, "timeout");
+                return;
+            }
+            let run_result = self.context.run_jobs();
+            if guard.timed_out() || Instant::now() >= deadline {
+                self.log_timer_error(js_index, "timeout");
+                return;
+            }
+            if let Err(err) = run_result {
+                let summary = if is_runtime_limit_error(&err) {
+                    "timeout".to_string()
+                } else {
+                    truncate_chars(&err.to_string(), 512)
+                };
+                self.log_timer_error(js_index, &summary);
+                return;
+            }
+            match self.read_timer_outcome() {
+                Ok(Some(raw)) => {
+                    self.report_timer_outcome_raw(js_index, &raw);
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.log_timer_error(js_index, &truncate_chars(&err.to_string(), 512));
+                    return;
+                }
+            }
+            let now = Instant::now();
+            if guard.timed_out() || now >= deadline {
+                self.log_timer_error(js_index, "timeout");
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+    }
+
+    fn read_timer_outcome(&mut self) -> JsResult<Option<String>> {
+        self.read_outcome_global("__tessera_timer_outcome")
+    }
+
+    fn report_timer_outcome(&mut self, js_index: usize) {
+        match self.read_timer_outcome() {
+            Ok(Some(raw)) => self.report_timer_outcome_raw(js_index, &raw),
+            Ok(None) => self.log_timer_error(js_index, "timer completed without an outcome"),
+            Err(err) => self.log_timer_error(js_index, &truncate_chars(&err.to_string(), 512)),
+        }
+    }
+
+    fn report_timer_outcome_raw(&self, js_index: usize, raw: &str) {
+        let outcome: Value = match serde_json::from_str(raw) {
+            Ok(value) => value,
+            Err(_) => {
+                self.log_timer_error(js_index, "timer returned an invalid outcome");
+                return;
+            }
+        };
+        if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let error = outcome
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        self.log_timer_error(js_index, error);
+    }
+
+    fn log_timer_error(&self, js_index: usize, error: &str) {
+        tracing::error!(
+            site = %self.config.site_id,
+            timer = js_index,
+            error = %truncate_chars(error, 512),
+            "js timer failed"
+        );
+    }
+
     fn set_route(&self, route: &str) {
         if let Some(state) = self.context.get_data::<HostState>() {
             *state.route.borrow_mut() = route.to_string();
@@ -760,19 +1211,29 @@ impl JsEngine {
             Ok(value) => value,
             Err(err) => return self.handle_eval_error(err, is_api, &route_label),
         };
-        let state = match dispatch_value.as_string() {
-            Some(state) => state.to_std_string_lossy(),
-            None => {
-                tracing::error!(
-                    site = %self.config.site_id,
-                    route = %route_label,
-                    "js dispatch returned an invalid state"
-                );
-                return Ok(response::handler_error_response(is_api));
-            }
+        let mut state = match self.parse_state(dispatch_value, &route_label) {
+            Some(state) => state,
+            None => return Ok(response::handler_error_response(is_api)),
         };
+        if state == "fallback" {
+            if let Some(resp) = self.serve_static(&req, &route_label) {
+                return Ok(resp);
+            }
+            let not_found_code = format!(
+                "__tessera_dispatch_not_found({})",
+                js_string_literal(&ctx_json)
+            );
+            let not_found_value = match self.eval_raw(&not_found_code) {
+                Ok(value) => value,
+                Err(err) => return self.handle_eval_error(err, is_api, &route_label),
+            };
+            state = match self.parse_state(not_found_value, &route_label) {
+                Some(state) => state,
+                None => return Ok(response::handler_error_response(is_api)),
+            };
+        }
         if state == "pending" {
-            return self.drive_pending(deadline, is_api, &route_label);
+            return self.drive_pending(deadline, is_api, &route_label, &path);
         }
         if state != "done" {
             tracing::error!(
@@ -782,7 +1243,48 @@ impl JsEngine {
             );
             return Ok(response::handler_error_response(is_api));
         }
-        self.finish_from_outcome(is_api, &route_label)
+        self.finish_from_outcome(is_api, &route_label, &path)
+    }
+
+    fn parse_state(&self, value: JsValue, route: &str) -> Option<String> {
+        match value.as_string() {
+            Some(state) => Some(state.to_std_string_lossy()),
+            None => {
+                tracing::error!(
+                    site = %self.config.site_id,
+                    route = %route,
+                    "js dispatch returned an invalid state"
+                );
+                None
+            }
+        }
+    }
+
+    fn serve_static(&self, req: &RuntimeRequest, route: &str) -> Option<RuntimeResponse> {
+        let static_files = self.static_files.as_ref()?;
+        match static_files.serve(req) {
+            Ok(Some(resp)) => {
+                if resp.body.len() > self.config.max_response_body {
+                    tracing::error!(
+                        site = %self.config.site_id,
+                        route = %route,
+                        "js static response body exceeded limit"
+                    );
+                    return Some(response::handler_error_response(false));
+                }
+                Some(resp)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::error!(
+                    site = %self.config.site_id,
+                    route = %route,
+                    error = %truncate_chars(&err.to_string(), 300),
+                    "static file serving failed"
+                );
+                Some(response::handler_error_response(false))
+            }
+        }
     }
 
     fn drive_pending(
@@ -790,6 +1292,7 @@ impl JsEngine {
         deadline: Instant,
         is_api: bool,
         route: &str,
+        path: &str,
     ) -> Result<RuntimeResponse, RuntimeError> {
         if Instant::now() >= deadline {
             return Err(self.timeout_failure(route));
@@ -811,7 +1314,7 @@ impl JsEngine {
                 return self.handle_eval_error(err, is_api, route);
             }
             match self.read_outcome() {
-                Ok(Some(raw)) => return self.finish_from_outcome_raw(&raw, is_api, route),
+                Ok(Some(raw)) => return self.finish_from_outcome_raw(&raw, is_api, route, path),
                 Ok(None) => {}
                 Err(err) => return self.handle_eval_error(err, is_api, route),
             }
@@ -825,7 +1328,11 @@ impl JsEngine {
     }
 
     fn read_outcome(&mut self) -> JsResult<Option<String>> {
-        let value = self.eval_raw("__tessera_outcome")?;
+        self.read_outcome_global("__tessera_outcome")
+    }
+
+    fn read_outcome_global(&mut self, name: &str) -> JsResult<Option<String>> {
+        let value = self.eval_raw(name)?;
         if value.is_null() || value.is_undefined() {
             return Ok(None);
         }
@@ -841,9 +1348,10 @@ impl JsEngine {
         &mut self,
         is_api: bool,
         route: &str,
+        path: &str,
     ) -> Result<RuntimeResponse, RuntimeError> {
         match self.read_outcome() {
-            Ok(Some(raw)) => self.finish_from_outcome_raw(&raw, is_api, route),
+            Ok(Some(raw)) => self.finish_from_outcome_raw(&raw, is_api, route, path),
             Ok(None) => {
                 tracing::error!(
                     site = %self.config.site_id,
@@ -861,6 +1369,7 @@ impl JsEngine {
         raw: &str,
         is_api: bool,
         route: &str,
+        path: &str,
     ) -> Result<RuntimeResponse, RuntimeError> {
         let outcome = match response::parse_outcome(raw) {
             Ok(outcome) => outcome,
@@ -884,7 +1393,48 @@ impl JsEngine {
                 );
                 Ok(response::handler_error_response(is_api))
             }
-            Outcome::Success(parsed) => {
+            Outcome::Success(mut parsed) => {
+                if parsed.kind == ResponseKind::Render {
+                    let Some(payload) = parsed.render.take() else {
+                        tracing::error!(
+                            site = %self.config.site_id,
+                            route = %route,
+                            "js render response is missing a payload"
+                        );
+                        return Ok(response::handler_error_response(is_api));
+                    };
+                    let base = RenderBase {
+                        base_url: self.config.base_url.clone(),
+                        asset_version: self.config.asset_version.clone(),
+                        current_path: path.to_string(),
+                        year: current_utc_year(),
+                    };
+                    let html = match self
+                        .templates
+                        .render(&payload.template, &payload.data, &base)
+                    {
+                        Ok(html) => html,
+                        Err(err) => {
+                            tracing::error!(
+                                site = %self.config.site_id,
+                                route = %route,
+                                template = %payload.template,
+                                error = %truncate_chars(&err.to_string(), 300),
+                                "template render failed"
+                            );
+                            return Ok(response::handler_error_response(is_api));
+                        }
+                    };
+                    if html.len() > self.config.max_response_body {
+                        tracing::error!(
+                            site = %self.config.site_id,
+                            route = %route,
+                            "js render response body exceeded limit"
+                        );
+                        return Ok(response::handler_error_response(is_api));
+                    }
+                    return Ok(response::html_response(parsed.status, html));
+                }
                 if parsed.body.len() > self.config.max_response_body {
                     tracing::error!(
                         site = %self.config.site_id,
@@ -927,6 +1477,18 @@ impl JsEngine {
         );
         Ok(response::handler_error_response(is_api))
     }
+}
+
+fn current_utc_year() -> i32 {
+    OffsetDateTime::now_utc().year()
+}
+
+fn next_cron_due(schedule: &CronSchedule, after: Instant) -> Option<Instant> {
+    let now_local = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let now_utc_ts = OffsetDateTime::now_utc().unix_timestamp();
+    let next = schedule.next_after(now_local)?;
+    let delta = next.unix_timestamp().saturating_sub(now_utc_ts).max(1) as u64;
+    after.checked_add(Duration::from_secs(delta))
 }
 
 fn error_text(err: &JsError) -> String {
