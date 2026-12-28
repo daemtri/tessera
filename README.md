@@ -30,14 +30,14 @@
   - 404 兜底：`app.notFound(handler)`
   - 定时任务：`app.every(ms, handler)` 与 5 段 `app.cron("分 时 日 月 周", handler)`
   - 站点数据/信息：`app.data`（`site.json.data` 的 JS 副本）、`app.baseURL`、`app.assetVersion`
-  - 数据库：`app.db`（仅配置 `[database]` 的站点存在）
+  - 数据库：`app.db`（配置了 `[databases.<name>]` 或兼容 `[database]` 的站点存在）
 - **async/await 与 Promise**：路由处理器、`app.notFound`、`app.every`/`app.cron` 回调都可以是 `async` 函数或返回原生 Promise；同一站点 JS 仍在单事件循环串行执行，数据库 I/O 在 Go worker goroutine 中运行，等待期间不会阻塞其他请求；每次处理器/定时任务总超时 2 秒（包含所有 `await` 与数据库查询），超时取消查询并忽略宿主旧结果；热重载/Stop 取消在途宿主操作与数据库查询并等待请求收尾。
-- **GORM 数据库 API**：`app.db` 提供 GORM 风格不可变链式 API：`table/where/select/order/limit/offset`、`find/first/count/pluck/create/update/delete`、`raw/exec`、`transaction`；全部终端操作返回 Promise；支持 MySQL、PostgreSQL、纯 Go SQLite（`CGO_ENABLED=0` 可构建）；DSN 只从 `site.toml` 指定的环境变量读取，延迟建池，连接失败不影响静态页面。
+- **GORM 多连接与读写分离**：`site.toml` 用 `[databases.<name>]` 配置多个命名连接（旧 `[database]` 兼容为默认连接），每个连接独立驱动/DSN/连接池与可选 `read_dsn_envs` 只读副本；`app.db` 是可调用函数对象，支持默认连接代理、`app.db("name")`/`app.db.name`、显式 `.read`/`.write` 句柄；读操作（`find/first/count/pluck/raw`）轮询只读池，全部失败回退主库并记录 WARN；写操作与事务始终走主库；支持 MySQL、PostgreSQL、纯 Go SQLite（`CGO_ENABLED=0` 可构建）；DSN 只从环境变量读取，延迟建池，缺 env/连接失败不影响静态页面与其他连接。
 - **运行时模板引擎**：Go 提供 `ctx.render(templateName, data[, status])`，使用 `html/template` 从站点 runtime 的 `templates/` 渲染；自动合并站点数据与 `BaseURL/AssetVersion/Year/Path/Canonical/OGImage` 基础变量；`JSONLD` 自动按安全 JS 注入；支持默认/自定义状态码（200–599）与 HTML 自动转义。
 - **相对模块加载**：`require("./lib/contact")` 仅加载站点内相对 `.js` 文件（自动补 `.js` 或目录 `index.js`），支持 CommonJS 语义、模块缓存与循环引用；仅在加载阶段可用；不暴露 `fs`、网络、`process` 或 Node 内置模块。
 - **自动热重载**：每站点后台轮询 `index.js`、依赖模块、`templates/**` 与 `site.json`（默认 1 秒）；变化时构建全新 runtime，成功才替换并停止旧定时任务与旧数据库连接池（先停旧再启新）；失败保留旧 runtime 与旧状态。未知 Host 触发站点目录重扫（默认最多每秒一次），新站点免重启发现。
 - **静态文件安全**：静态目录完全由 JS 注册；`os.OpenRoot` 阻止路径穿越与符号链接逃逸；拒绝目录列表；`site.json`、根 `index.js`、`templates/`、`lib/` 等 `public/` 之外的所有服务端文件永不静态暴露；`/api`、`/api/*` 不进入静态回退。
-- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml` 与根 `index.js`，复制模板/静态/JS 模块并生成 `site.json`（含 `base_url`、`asset_version`、`data` 与脱敏 `database`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
+- **静态生成器**：`xinfu-site -generate <siteDir> -out <outDir>` 校验 `site.toml`/`[databases]` 与根 `index.js`，复制模板/静态/JS 模块并生成 `site.json`（含 `base_url`、`asset_version`、`data` 与脱敏 `databases`）；不加载配置/环境变量、不连接数据库、不启动 HTTP、不访问网络。
 - **联系表单持久化**：`sites/guizhouxinfu/lib/contact.js` 以 `async` 处理器注册 `POST /api/contact`，校验后写入 SQLite 表 `contact_messages` 并返回 `XF-YYYYMMDD-XXXXXX` 参考编号；16KB 按 UTF-8 字节计算；蜜罐/校验失败不写库；数据库失败返回 500 文案；每日 cron 自动清理超过 1 年的记录；不记录 IP/User-Agent。
 - **安全与性能**：CSP 等安全响应头；文本响应自动 gzip；渲染页面默认 `Cache-Control: no-cache`；带内容指纹的 CSS/JS 长期缓存；HTTP→HTTPS 301/308 重定向（`/api/healthz` 豁免）。
 - **SEO**：页面模板由 JS 传入 `Title/Desc/Canonical/JSONLD` 等；`/sitemap.xml`、`/robots.txt` 由站点 JS 路由动态输出（馨抚站点示例）。
@@ -73,11 +73,11 @@
 ```text
 .
 ├── main.go                      # 入口：参数（含 -generate/-out/-sites-dir）、HTTP 服务、SSL 协程、优雅关闭
-├── sitegen.go                   # 站点打包器：site.toml/[database] 校验、模板/静态/JS 模块复制、site.json（data/asset_version/database）
+├── sitegen.go                   # 站点打包器：site.toml/[databases] 校验、模板/静态/JS 模块复制、site.json（data/asset_version/databases）
 ├── runtime.go                   # 常驻站点 runtime：事件循环、app 注册、路由、ctx/响应、静态目录、定时任务、热重载
 ├── async.go                     # Promise/async 操作生命周期、2 秒超时/取消、DB Promise 桥接、async 上下文跟踪
-├── db.go                        # 每站点 GORM 连接池（MySQL/PostgreSQL/SQLite）、延迟打开/关闭与查询辅助
-├── db_api.go                    # 暴露给 JS 的 app.db 链式 API、raw/exec 与事务
+├── db.go                        # 每站点多命名数据库连接管理器、主库/只读连接池、轮询与回退、延迟打开/关闭
+├── db_api.go                    # 暴露给 JS 的可调用 app.db、命名连接、显式 read/write、链式 API 与事务
 ├── templates.go                 # 运行时 html/template 加载与渲染（ctx.render）
 ├── jsrequire.go                 # 站点内相对 require 模块加载器
 ├── jsscheduler.go               # 5 段 cron 解析/Next 与定时任务校验
@@ -94,7 +94,7 @@
 │   └── fetch-fonts.mjs          # 按站点实际用字抓取并生成字体子集（需 Node 18+ 与外网，仅维护字体时使用）
 ├── sites/
 │   └── guizhouxinfu/            # 独立站点源（不与其他站点共享模板）
-│       ├── site.toml            # [site] 元数据 + [database] + 顶层站点数据（无 [[pages]]）
+│       ├── site.toml            # [site] 元数据 + [databases.main] + 顶层站点数据（无 [[pages]]）
 │       ├── index.js             # 服务端 JS 唯一入口（站点根目录，必须存在）
 │       ├── lib/
 │       │   ├── contact.js       # 联系表单 async 处理：校验、SQLite 持久化、1 年清理
@@ -116,7 +116,7 @@
 ├── data/                          # SSL 状态（ssl-state.json、acme-account.key）与联系表单 SQLite（contact.db、WAL 文件）
 └── sites/
     └── guizhouxinfu/
-        ├── site.json              # id/hosts/default/base_url/asset_version/data/database(脱敏)
+        ├── site.json              # id/hosts/default/base_url/asset_version/data/databases(脱敏)
         ├── index.js               # 服务端 JS 入口（永不静态暴露）
         ├── lib/
         │   ├── contact.js         # 服务端模块
@@ -158,23 +158,23 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 打开 <http://127.0.0.1:18086>。也可以使用构建产物：
 
 ```powershell
-.\build.ps1 -Version 1.5.0
+.\build.ps1 -Version 1.6.0
 .\dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18086 -sites-dir .\dist\sites -base-url https://guizhouxinfu.com
 ```
 
-> 未设置 `XINFU_DB_DSN` 时站点静态页面、sitemap、robots、404 仍正常运行；`POST /api/contact` 返回 500 文案且不会写入数据库。运行模式会创建 `-data` 指定的目录（默认 `data`），保存自动 SSL 的证书状态与 ACME 账户密钥；SQLite 数据库路径由站点的 `[database]`/环境变量决定，生产放在 `-data` 目录（`/mnt/app/website/data/contact.db`，WAL 模式伴随 `-wal`/`-shm` 文件）。
+> 未设置 `XINFU_DB_DSN` 时站点静态页面、sitemap、robots、404 仍正常运行；`POST /api/contact` 返回 500 文案且不会写入数据库。运行模式会创建 `-data` 指定的目录（默认 `data`），保存自动 SSL 的证书状态与 ACME 账户密钥；SQLite 数据库路径由站点的 `[databases.*]`/环境变量决定，生产放在 `-data` 目录（`/mnt/app/website/data/contact.db`，WAL 模式伴随 `-wal`/`-shm` 文件）。
 
 ### 4.2 生成器行为
 
 - 输出结构：
-  - `site.json`：`id`、`hosts`、`default`、`base_url`、`asset_version`、`data`（`site.toml` 顶层数据的 JSON，不含 `[database]`），配置了 `[database]` 时额外包含脱敏后的 `database`（`driver`/`dsn_env`/连接池参数，不含 DSN 值）；
+  - `site.json`：`id`、`hosts`、`default`、`base_url`、`asset_version`、`data`（`site.toml` 顶层数据的 JSON，不含数据库配置），配置了数据库时包含脱敏后的 `databases` 映射（`driver`/`dsn_env`/`read_dsn_envs`/`default`/连接池参数，不含 DSN 值；旧 `[database]` 规范化为 `databases.default`）；
   - 站点根 `index.js` 与所有服务端 JS 模块（站点源中除 `templates/`、`static/`、`public/` 外的 `.js`，保持相对路径，拒绝符号链接/特殊文件）；
   - `templates/**`：原样复制（可不存在/为空；只允许普通 `.html` 文件，发现非 `.html`/符号链接/特殊文件报错）；
   - `public/**`：源 `static/**` 复制到 `public/static/**`（若存在），可选源 `public/**` 原样复制到 `public/**`（若存在）；两源输出路径冲突报错；
   - 不生成页面 HTML、`sitemap.xml`、`robots.txt`（由站点 JS 路由或源 `public/` 提供）。
 - `asset_version`：完成复制后对 `public/**` 全部文件按相对路径排序计算 SHA-256 前 10 位十六进制，写入 `site.json`；模板通过 `{{.AssetVersion}}` 使用。
 - 必需站点根目录 `index.js`（普通文件，缺失报错）；`site.toml` 出现 `[[pages]]` 报错并提示改用 JS 路由与模板渲染。
-- 校验：非法/重复 Host、`base_url` 非法或末尾 `/`、保留字段冲突、TOML 未知 `[site]`/`[database]` 字段、driver 不在 `mysql|postgres|sqlite`、`dsn_env` 非合法环境变量名、连接池/时长非法、`[database]` 不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
+- 校验：非法/重复 Host、`base_url` 非法或末尾 `/`、保留字段冲突、TOML 未知 `[site]`/`[databases.<name>]` 字段、driver 不在 `mysql|postgres|sqlite`、`dsn_env`/`read_dsn_envs` 非合法环境变量名或重复、连接池/时长非法、连接名非法/保留名、多个 `default=true`、`[database]` 与 `[databases]` 同时出现、`[databases]` 为空或不是表、模板目录非 `.html`、静态输出路径冲突等返回错误并非零退出。
 - 输出使用临时目录替换旧输出，失败保留旧输出；输出根目录权限 `0755`（Unix）。
 - 生成模式不读取 `config.toml`、不读取环境变量/凭证、不连接数据库、不启动 HTTP、不访问网络。
 
@@ -182,7 +182,7 @@ go run . -addr 127.0.0.1:18086 -sites-dir .\.tmp\sites -base-url http://127.0.0.
 
 ## 5. 站点源格式 `site.toml`
 
-`site.toml` 包含 `[site]` 元数据、可选的 `[database]` 数据库配置与顶层站点数据（供 `app.data` 与模板自动合并使用），不再有 `[[pages]]`：
+`site.toml` 包含 `[site]` 元数据、可选的 `[databases.<name>]` 数据库配置与顶层站点数据（供 `app.data` 与模板自动合并使用），不再有 `[[pages]]`：
 
 ```toml
 [site]
@@ -191,13 +191,19 @@ hosts = ["guizhouxinfu.com", "www.guizhouxinfu.com"]
 base_url = "https://guizhouxinfu.com"   # 以 http(s):// 开头，不能以 / 结尾
 default = true                      # 未知 Host 的兜底站点；多个站点时最多一个 true
 
-[database]                          # 可选；配置后站点 JS 可用 app.db
+[databases.main]                    # 可选；可配置多个命名连接
 driver = "sqlite"                   # mysql | postgres | sqlite
-dsn_env = "XINFU_DB_DSN"            # 可选，默认 XINFU_DB_DSN；实际 DSN 只从该环境变量读取
-# max_open_conns = 10               # 可选默认 10
+dsn_env = "XINFU_DB_DSN"            # 可选，默认 XINFU_DB_DSN；主库/写库 DSN 环境变量
+# read_dsn_envs = ["XINFU_DB_READ_1_DSN", "XINFU_DB_READ_2_DSN"]  # 可选，只读副本 DSN 环境变量
+default = true                      # 可选；多连接时指定 app.db 默认连接（最多一个 true）
+# max_open_conns = 10               # 可选默认 10（主库及每个只读池分别应用）
 # max_idle_conns = 5                # 可选默认 5，且不能大于 max_open_conns
 # conn_max_lifetime = "30m"         # 可选默认 30m
 # conn_max_idle_time = "5m"         # 可选默认 5m
+
+# [databases.analytics]             # 其他命名连接
+# driver = "postgres"
+# dsn_env = "ANALYTICS_DB_DSN"
 
 [Company]
 Name = "贵州馨抚网络科技有限公司贵阳第二分公司"
@@ -213,7 +219,9 @@ Title = "软件定制与系统集成"
 约束说明：
 
 - `[site]` 只允许 `id`、`hosts`、`base_url`、`default`；未知字段报错；出现 `[[pages]]` 报错。
-- `[database]` 允许字段：`driver`（必填）、`dsn_env`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`。`[database]` 不进入 `app.data`/模板数据。
+- `[databases.<name>]` 允许字段：`driver`（必填）、`dsn_env`、`read_dsn_envs`、`default`、`max_open_conns`、`max_idle_conns`、`conn_max_lifetime`、`conn_max_idle_time`；未知字段/非法值/非表报错。`driver` 大小写不敏感并规范为小写 `mysql|postgres|sqlite`；`dsn_env` 与 `read_dsn_envs` 每项需匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，`read_dsn_envs` 非空且不重复；连接名需匹配 `^[a-z][a-z0-9_]{0,31}$` 且不能是保留名（`table/raw/exec/transaction/read/write/connection/name/length/prototype/constructor/call/apply/bind/arguments/caller/toString/valueOf/hasOwnProperty/__proto__`）。`[databases]` 不进入 `app.data`/模板数据。
+- 默认连接：`[database]` 旧格式等价于名为 `default` 的默认连接（允许 `read_dsn_envs`，不允许 `default` 字段），不能与 `[databases]` 同时出现；`[databases]` 仅一个连接且未写 `default` 时自动成为默认（显式 `default = false` 则不自动）；多个 `default=true` 报错；多个连接均未设置 default 时允许存在但无默认连接。
+- `site.json` 输出 `databases` 脱敏映射；运行时兼容旧 `site.json` 的 `database` 字段（视为 `default` 默认连接）；两者同时存在优先 `databases`。
 - `hosts` 至少一项，必须是不带协议/端口/通配符的合法域名，自动转小写并去末尾 `.`，重复报错。
 - 顶层数据键不能与模板保留字段冲突：`Title, Desc, Path, Canonical, BaseURL, AssetVersion, BodyClass, JSONLD, Year, OGImage`。
 - 页面路由、页面标题/描述/JSON-LD、模板选择全部在站点 JS（如 `lib/pages.js`）中定义；模板通过 `{{.Company.Name}}`、`{{range .Services}}` 等访问站点数据与页面数据。
@@ -379,25 +387,25 @@ exports.sitemap = function (ctx) {
 ### 6.6 自动热重载与站点发现
 
 - 每站点后台每 1 秒轮询 `index.js`、已加载/尝试加载过的模块文件、`templates/**` 目录列表与 `site.json` 是否存在及其 `ModTime`/`Size`；
-  - 变化后在全新 runtime 解析模板、读取 `site.json`（含 `database` 脱敏配置）并执行新 `index.js`；**成功才替换**并停止旧事件循环/旧定时任务（取消在途操作、关闭旧数据库连接池）；新请求使用新 runtime/新模板；
+  - 变化后在全新 runtime 解析模板、读取 `site.json`（含 `databases` 脱敏配置）并执行新 `index.js`；**成功才替换**并停止旧事件循环/旧定时任务（取消在途操作、关闭旧数据库连接池）；新请求使用新 runtime/新模板；
   - 失败（语法/顶层抛错/模块缺失/模板解析失败/注册校验失败/超时）记录 ERROR，**保留旧 runtime、旧路由、旧静态目录、旧模板、旧定时器、旧数据库连接池和旧内存状态**，同一文件状态不会每秒重复报错，直到文件再次变化；
   - 模板/模块新增、删除、缺失文件出现后按文件变化重试。
 - 未知 Host 触发站点目录重扫，最多每 1 秒一次（并发未知 Host 共享一次扫描）：
   - 扫描/加载/停止新站点 runtime 在 registry 写锁外执行，不阻塞已有 Host 的请求；
   - 发现新站点目录时加载其 runtime（成功或失败均建立 Host 映射；失败站点可按文件变化热重载恢复）；
-  - 已存在且 `site.json`（含 `base_url`/`asset_version`/`data`/`database`）与目录未变的站点保留当前 runtime 与内存状态，不会因重扫重置；`database` 配置变化会重建 runtime 并使用新连接池；
+  - 已存在且 `site.json`（含 `base_url`/`asset_version`/`data`/`databases` 及兼容旧 `database`）与目录未变的站点保留当前 runtime 与内存状态，不会因重扫重置；数据库配置变化会重建 runtime 并使用新连接池；
   - 被删除的站点停止 runtime、定时任务与 watcher 并从映射移除；
   - `site.json` 严格校验：`id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，`hosts` 非空且为合法非通配符域名；重复 `id`/重复 Host/多个 `default=true` 先到生效并记录 ERROR；无效站点记录 ERROR 并跳过，不创建泄漏 runtime；
   - 未匹配 Host 且有默认站点时使用默认站点，否则静态请求 404、`/api/*` 404 JSON。
 
-### 6.7 数据库访问 `app.db` 与 async/await
+### 6.7 多数据库连接、读写分离 `app.db` 与 async/await
 
-只有 `[database]` 配置的站点才存在 `app.db`（未配置时为 `undefined`）。运行时首次数据库操作才在 worker goroutine 中惰性打开 GORM 连接池，**站点加载阶段不连接数据库**；`XINFU_DB_DSN`（或 `[database].dsn_env` 指定的变量）缺失、DSN 非法、连接/查询失败均以 rejected Promise（JS `Error`，可 `try/catch`）返回并记录错误，不影响静态页面与其他路由。GORM 日志静默，不记录 SQL 变量值/表单内容/DSN。`site.json` 仅含脱敏 `database` 配置，修改后通过 watcher 或未知 Host 重扫自动重建 runtime。
+配置了 `[databases.<name>]`（或兼容 `[database]`）的站点才存在 `app.db`（未配置时为 `undefined`）。每个命名连接独立管理主库/写库 GORM 池与可选只读池；首次操作才在 worker goroutine 中惰性打开连接池，**站点加载阶段不连接数据库**；各连接/各池的 DSN 环境变量缺失、DSN 非法、连接/查询失败只影响该连接/该次操作，以 rejected Promise（JS `Error`，可 `try/catch`）返回并记录错误，不影响静态页面、其他连接或 db 连接对象存在性。GORM 日志静默，不记录 SQL 参数值/表单内容/DSN。`site.json` 仅含脱敏 `databases` 配置，修改后通过 watcher 或未知 Host 重扫自动重建 runtime 并关闭旧连接池；DSN 环境变量变化需重启服务。
 
-数据库操作只能在请求处理器、`app.notFound` 或定时任务中调用；加载阶段调用会抛错。支持能力：
+`app.db` 是**可调用函数对象**（未配置时 `undefined`）：
 
 ```js
-// 链式查询构造器（不可变，每次链式调用返回新对象）
+// 向后兼容：默认连接的代理方法/属性
 const rows = await app.db.table("contact_messages")
   .where("interest = ?", "其他合作")     // 字符串 + ? 参数
   .where({ consent: 1 })                 // 对象等值条件（空对象忽略）
@@ -406,17 +414,21 @@ const rows = await app.db.table("contact_messages")
   .limit(20)
   .offset(0)
   .find();                               // Array<Object>
-const one = await app.db.table("contact_messages").where({ reference: id }).first(); // Object|null
-const n = await app.db.table("contact_messages").count();                            // number
-const names = await app.db.table("contact_messages").pluck("name");                  // any[]
+const one = await app.db("main").table("contact_messages").where({ reference: id }).first(); // Object|null
+const n = await app.db.main.table("contact_messages").count();                               // number
+const names = await app.db("analytics").table("events").pluck("name");                       // any[]
 
-await app.db.table("contact_messages").create({ reference: id, name: "张三" });      // {rowsAffected}
-await app.db.table("contact_messages").create([{ /* ... */ }, { /* ... */ }]);       // {rowsAffected}
+await app.db.table("contact_messages").create({ reference: id, name: "张三" });      // 写主库
 await app.db.table("contact_messages").where({ reference: id }).update({ name: "李四" });
 await app.db.table("contact_messages").where({ reference: id }).delete();
 
-const rows2 = await app.db.raw("SELECT * FROM contact_messages WHERE name = ?", name); // Array<Object>
-const res = await app.db.exec("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)"); // {rowsAffected}
+const rows2 = await app.db.raw("SELECT * FROM contact_messages WHERE name = ?", name); // 自动读（只读池）
+const res = await app.db.exec("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)"); // 写主库
+
+// 显式只读/主库句柄
+const replicaRows = await app.db.read.table("contact_messages").find();  // 只读轮询/回退主库
+const primaryRows = await app.db.write.table("contact_messages").find(); // 强制主库
+await app.db.write.exec("UPDATE contact_messages SET name = ? WHERE reference = ?", "x", id);
 
 const out = await app.db.transaction(async function (tx) {
   await tx.table("contact_messages").create({ reference: id, name: "张三" });
@@ -424,12 +436,16 @@ const out = await app.db.transaction(async function (tx) {
 });
 ```
 
-- 方法：`app.db.table(name)` 返回链式构造器；链式方法 `where(query, ...args)`/`where(object)`、`select(...columns)`、`order(expr)`、`limit(n)`、`offset(n)`；终端 `find()`、`first()`、`count()`、`pluck(column)`、`create(obj|array)`、`update(obj)`、`delete()`；根对象 `raw(sql, ...args)`、`exec(sql, ...args)`、`transaction(async fn)`。
-- 所有终端操作返回 Promise；`update`/`delete` 必须带至少一个 `where`（否则 reject），`create` 空对象/空数组 reject；`transaction` 回调 resolve 后提交并 resolve 回调结果，throw/reject/数据库错误时回滚并 reject 原始错误（Promise 拒绝原因抛错时安全回滚并返回通用拒绝错误）；操作超时由 2 秒总超时机制取消并返回 HTTP 504；`tx` 只提供 `table/raw/exec`，不支持嵌套事务（`tx.transaction` 为 `undefined`，事务中调用 `app.db.transaction` reject）。
+- 连接与调用：`app.db` 为默认连接代理，也支持 `app.db()`（返回默认连接对象）、`app.db("name")`、`app.db.name`；`app.db` 的 `table/raw/exec/transaction/read/write` 等价于默认连接的同名访问。默认连接不存在时调用默认入口/代理方法或访问 `read`/`write` 抛错 `未配置默认数据库连接，请使用 app.db("名称") 或 app.db.<名称> 访问`；访问不存在的名称抛错 `数据库连接不存在: <name>`。旧 `[database]`/旧 `site.json` 的连接名为 `default`；单个命名连接未显式 `default = false` 时自动作为默认连接。
+- 每个连接对象（`app.db("name")`/`app.db.name`）提供 `table`、`raw`、`exec`、`transaction`、`read`、`write`；`read` 句柄只提供 `table`/`raw`（写终端 `create/update/delete` 返回 rejected Promise `只读连接不支持写操作`，无 `exec`/`transaction`）；`write` 句柄提供 `table/raw/exec/transaction` 且全部强制主库。
+- 自动读写路由（默认连接对象）：读操作 `find/first/count/pluck/raw` 走只读轮询/回退逻辑（`raw` 约定用于 SELECT/只读查询；写 SQL/DDL 请用 `exec` 或 `write.raw`）；写操作 `create/update/delete/exec` 与 `transaction` 始终走主库。未配置 `read_dsn_envs` 时读操作直接走主库。
+- 只读路由：每次读操作按轮询选择起始只读池并依次尝试全部只读连接（打开/查询失败均尝试下一个）；任一成功即返回；全部失败时记录 WARN（`只读数据库连接失败，回退主库`，字段含 `site`、`connection`、错误摘要；不含 SQL 参数/请求体），回退主库执行同一只读查询；主库失败则 reject 主库错误。操作 2 秒 context 取消后不再继续尝试/回退。
+- 链式查询构造器：`where(query, ...args)`/`where(object)`、`select(...columns)`、`order(expr)`、`limit(n)`、`offset(n)`；终端 `find()`、`first()`、`count()`、`pluck(column)`、`create(obj|array)`、`update(obj)`、`delete()`；根/句柄 `raw(sql, ...args)`、`exec(sql, ...args)`、`transaction(async fn)`。
+- 所有终端操作返回 Promise；`update`/`delete` 必须带至少一个 `where`（否则 reject），`create` 空对象/空数组 reject；`transaction` 回调 resolve 后提交并 resolve 回调结果，throw/reject/数据库错误时回滚并 reject 原始错误（Promise 拒绝原因抛错时安全回滚并返回通用拒绝错误）；事务回调内全部 `table/raw/exec`（含读操作）都使用同一主库事务连接；操作超时由 2 秒总超时机制取消并返回 HTTP 504；`tx` 只提供 `table/raw/exec`，不支持嵌套事务（`tx.transaction` 为 `undefined`，事务中调用任意连接的 `transaction` reject）。
 - 表名/`pluck` 列名做简单标识符校验（拒绝 `;`、空格等）；`where` 参数、对象条件、`create`/`update` 值由 GORM 参数化绑定；`where`/`order`/`select`/`raw`/`exec` 中的 SQL 片段由站点代码编写，用户输入必须通过参数或对象条件传入。
 - 返回行是普通 JS 对象：`NULL`→`null`，数值/布尔/字符串直接返回，`time.Time`→ISO8601 字符串，`[]byte`→字符串；GORM 查询结果列名即 JS 字段名。
-- `where` 字符串参数语法为 GORM 占位符 `?`；`raw` 用于返回结果集的 SQL，`exec` 用于 DML/DDL；`raw`/`exec` 均返回 Promise 并由操作 context 取消。
-- 每个操作使用所属请求/定时任务的 2 秒总超时 context；超时后查询取消，宿主数据库结果晚到时不再 resolve/reject Promise 或执行 JS continuation；已结束操作中的 `app.db` 终端调用立即抛错 `操作已结束`。`Stop`/热重载取消全部在途查询与事务并在请求收尾后关闭 `sql.DB`。
+- `where` 字符串参数语法为 GORM 占位符 `?`；`raw` 用于返回结果集的只读 SQL，`exec` 用于 DML/DDL；`raw`/`exec` 均返回 Promise 并由操作 context 取消。
+- 每个操作使用所属请求/定时任务的 2 秒总超时 context；超时后查询取消，宿主数据库结果晚到时不再 resolve/reject Promise 或执行 JS continuation；已结束操作中的 `app.db` 终端调用立即抛错 `操作已结束`。`Stop`/热重载取消全部在途查询与事务并在请求收尾后关闭该站点所有连接的主库/只读 `sql.DB` 池。
 
 ---
 
@@ -438,8 +454,8 @@ const out = await app.db.transaction(async function (tx) {
 ### 7.1 一键构建（推荐）
 
 ```powershell
-# Windows PowerShell（在项目根目录执行；默认版本 1.5.0）
-.\build.ps1 -Version 1.5.0
+# Windows PowerShell（在项目根目录执行；默认版本 1.6.0）
+.\build.ps1 -Version 1.6.0
 ```
 
 脚本会：
@@ -452,23 +468,23 @@ const out = await app.db.transaction(async function (tx) {
 | `dist/xinfu-site-windows-amd64.exe` | Windows x64 |
 | `dist/xinfu-site-linux-amd64` | Linux x64（常见云服务器） |
 | `dist/xinfu-site-linux-arm64` | Linux ARM64（ARM 云主机） |
-| `dist/sites/<id>/` | 每个站点的运行产物（`site.json`（含脱敏 `database`）、`index.js`、JS 模块、`templates/`、`public/`） |
+| `dist/sites/<id>/` | 每个站点的运行产物（`site.json`（含脱敏 `databases`）、`index.js`、JS 模块、`templates/`、`public/`） |
 
 ### 7.2 手动构建与生成
 
 ```bash
 # 当前平台二进制
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.5.0" -o xinfu-site .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=1.6.0" -o xinfu-site .
 
 # Linux amd64 交叉编译
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags "-s -w -X main.version=1.5.0" -o dist/xinfu-site-linux-amd64 .
+  go build -trimpath -ldflags "-s -w -X main.version=1.6.0" -o dist/xinfu-site-linux-amd64 .
 
 # 生成站点
 ./xinfu-site -generate sites/guizhouxinfu -out dist/sites/guizhouxinfu
 ```
 
-> 修改模板、样式、JS 模块、字体、图片、页面处理器、`site.toml` 或 `[database]` 配置时：重新执行 `-generate`（或 `build.ps1`）并上传站点目录即可，**不需要重新编译/上传二进制**。修改 Go 代码（runtime、模板引擎、require、调度器、数据库 API、SSL 等）时才需要重新构建二进制。DSN 环境变量变化需重启服务生效。
+> 修改模板、样式、JS 模块、字体、图片、页面处理器、`site.toml` 或 `[databases.<name>]` 配置时：重新执行 `-generate`（或 `build.ps1`）并上传站点目录即可，**不需要重新编译/上传二进制**。修改 Go 代码（runtime、模板引擎、require、调度器、数据库 API、SSL 等）时才需要重新构建二进制。DSN/只读 DSN 环境变量变化需重启服务生效。
 
 ---
 
@@ -479,7 +495,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `-addr` | `XF_ADDR` | `:8080` | HTTP 监听地址 |
-| `-data` | `XF_DATA_DIR` | `data` | 自动 SSL 数据目录（保存 `ssl-state.json`、`acme-account.key`）；生产联系表单 SQLite（`contact.db`）也放在该目录，由站点 `[database].dsn_env` 指定的环境变量决定 |
+| `-data` | `XF_DATA_DIR` | `data` | 自动 SSL 数据目录（保存 `ssl-state.json`、`acme-account.key`）；生产联系表单 SQLite（`contact.db`）也放在该目录，由站点 `[databases.<name>].dsn_env` 指定的环境变量决定 |
 | `-base-url` | `XF_BASE_URL` | 空 | 对外访问地址，例如 `https://guizhouxinfu.com`；去首尾空白与末尾 `/`，非空时必须为合法 `http(s)://`（不含路径/查询/锚点），非法时启动记录 ERROR 并退出（退出码 1）。以 `https://` 开头时启用 HTTP→HTTPS 重定向 |
 | `-sites-dir` | `XF_SITES_DIR` | 空 | 站点根目录覆盖项（优先级最高）；未设置时读取 `config.toml` 的 `[sites].root`，无配置时默认 `<可执行文件目录>/sites` |
 | `-trust-proxy` | `XF_TRUST_PROXY` | `false` | 保留兼容参数（当前无服务端限流，不使用客户端 IP） |
@@ -498,10 +514,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 - `ALIBABA_CLOUD_ACCESS_KEY_ID`
 - `ALIBABA_CLOUD_ACCESS_KEY_SECRET`
 
-站点数据库 DSN 通过环境变量提供（名称由站点 `site.toml` 的 `[database].dsn_env` 指定，默认 `XINFU_DB_DSN`），不写入 `site.toml`/`site.json`/仓库。馨抚官网生产示例（写入 `/mnt/app/website/aliyun.env`，0600）：
+站点数据库 DSN 通过环境变量提供（主库/写库变量名由 `[databases.<name>].dsn_env` 指定，默认 `XINFU_DB_DSN`；只读副本变量名由 `read_dsn_envs` 指定），不写入 `site.toml`/`site.json`/仓库。馨抚官网生产示例（写入 `/mnt/app/website/aliyun.env`，0600）：
 
 ```bash
 XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)
+# 可选只读副本（多个数据库/读写分离时）：
+# MAIN_DB_READ_1_DSN=...
+# MAIN_DB_READ_2_DSN=...
 ```
 
 > `aliyun.env` 目前作为 systemd 的 `EnvironmentFile` 同时提供阿里云凭据与站点数据库 DSN；也可拆分为独立的 0600 环境文件并在 systemd 中追加 `EnvironmentFile=`。SQLite 目录必须可写（当前 `data/` 已在 `ReadWritePaths` 内）。
@@ -554,17 +573,17 @@ default = true
 
 无需修改 Go 二进制：
 
-1. 新建独立目录 `sites/<id>/`：`site.toml`（`[site]` + 可选 `[database]` + 顶层数据）、根 `index.js`、可选 JS 模块、可选 `templates/*.html`、可选 `static/**`（→ `public/static/**`）与可选 `public/**`（静态文件）。
-2. 纯静态站点：`index.js` 只需 `app.static("/", "public");`；动态站点在 `index.js` 注册路由，用 `ctx.render` 渲染模板，可按需注册 `app.every`/`app.cron`/`app.notFound`；需要数据库时在 `site.toml` 添加 `[database]`，在服务器环境变量中提供 DSN（默认 `XINFU_DB_DSN`），并在 `index.js`/模块中使用 `async`/`await` + `app.db`。
+1. 新建独立目录 `sites/<id>/`：`site.toml`（`[site]` + 可选 `[databases.<name>]` + 顶层数据）、根 `index.js`、可选 JS 模块、可选 `templates/*.html`、可选 `static/**`（→ `public/static/**`）与可选 `public/**`（静态文件）。
+2. 纯静态站点：`index.js` 只需 `app.static("/", "public");`；动态站点在 `index.js` 注册路由，用 `ctx.render` 渲染模板，可按需注册 `app.every`/`app.cron`/`app.notFound`；需要数据库时在 `site.toml` 添加 `[databases.<name>]`（可按需配置 `read_dsn_envs`），在服务器环境变量中提供主库/只读 DSN，并在 `index.js`/模块中使用 `async`/`await` + `app.db` / `app.db("name")` / `.read` / `.write`。
 3. 生成并上传：
    ```powershell
-   .\build.ps1 -Version 1.5.0
+   .\build.ps1 -Version 1.6.0
    # 或仅生成该站点：
    go run . -generate sites\<id> -out dist\sites\<id>
    ```
    将 `dist/sites/<id>/` 整体上传到服务器 `<sites-root>/<id>/`（线上为 `/mnt/app/website/sites/<id>/`）。
 4. 域名与证书：将新域名解析到 ALB，并在 `config.toml` 的 `[[certificates]]` 中补充域名（或新建证书目标）以覆盖新 Host；等待自动 SSL 检查或重启服务。
-5. 新站点目录上传后，未知 Host 请求触发重扫即可发现并加载（默认节流 1 秒）；重启 `xinfu-site` 也可立即生效。若配置了 `[database]`，在新站点的 systemd 环境文件中设置对应 DSN 环境变量（SQLite 路径需位于可写目录）。
+5. 新站点目录上传后，未知 Host 请求触发重扫即可发现并加载（默认节流 1 秒）；重启 `xinfu-site` 也可立即生效。若配置了 `[databases.<name>]`，在新站点的 systemd 环境文件中设置主库及可选只读 DSN 环境变量（SQLite 路径需位于可写目录）。
 6. 验证：`curl -H 'Host: <新域名>' http://127.0.0.1:8080/` 与 `/api/healthz`；如使用数据库，验证 `app.db` 路由写入/查询成功，并在环境变量缺失时确认静态页面仍可访问。
 7. 移除站点：删除 `<sites-root>/<id>/site.json`（或整个目录）后触发未知 Host 重扫（或重启服务），对应 runtime/watcher/定时任务/数据库连接池停止；如证书已不需要，同步调整 `config.toml`。
 
@@ -573,21 +592,21 @@ default = true
 ## 10. 站点数据流
 
 ```text
-sites/<id>/site.toml([site]+[database]+数据) + templates/ + static/ + public/ + index.js + lib/*.js
+sites/<id>/site.toml([site]+[databases.<name>]+数据) + templates/ + static/ + public/ + index.js + lib/*.js
         │  xinfu-site -generate sites/<id> -out <out>
         ▼
-<out>/site.json{id,hosts,default,base_url,asset_version,data,database(脱敏)}
+<out>/site.json{id,hosts,default,base_url,asset_version,data,databases(脱敏)}
       + index.js + JS 模块 + templates/ + public/{static/**, ...}
-        │  部署到 <sites-root>/<id>/；DSN 通过环境变量注入（默认 XINFU_DB_DSN）
+        │  部署到 <sites-root>/<id>/；主库/只读 DSN 通过环境变量注入（默认 XINFU_DB_DSN 等）
         ▼
 宿主启动：扫描 site.json → 创建站点 runtime → 解析 templates/*.html → 执行 index.js
         │  app.static / app.get... / app.notFound / app.every / app.cron
-        │  [database] 配置仅保存元数据，首次 DB 操作才惰性打开 GORM 连接池
+        │  databases 配置仅保存元数据，首次 DB 操作才惰性打开各连接的主库/只读 GORM 池
         ▼
 请求 → Host 匹配站点 → 路由处理器（单事件循环 + goja；同步或 async/Promise）
         │  ctx.render(template, data[, status]) → Go html/template
         │  app.data + 自动 BaseURL/AssetVersion/Year/Path/Canonical/OGImage + data
-        │  await app.db... → worker goroutine 执行 GORM → 事件循环 resolve/reject Promise
+        │  await app.db... → 读轮询只读池/失败回退主库；写/事务走主库 → 事件循环 resolve/reject Promise
         ▼
 HTML/JSON 响应；未命中路由/静态 → app.notFound → 404.html 或根静态 404.html/纯文本 404
 定时任务 → 站点事件循环串行执行（支持 async）→ 异常/超时日志 → 继续下一次调度
@@ -728,13 +747,13 @@ set -a; . /mnt/app/website/aliyun.env; set +a
 
 部署/升级步骤：
 
-1. 本地执行 `.\build.ps1 -Version 1.5.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含脱敏 `database`，无 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
+1. 本地执行 `.\build.ps1 -Version 1.6.0`，确认 `dist/sites/guizhouxinfu/` 含 `site.json`（包含脱敏 `databases.main`，无 DSN 值）、`index.js`、`lib/contact.js`、`lib/pages.js`、`templates/*.html`、`public/static/**`，不含构建期页面 HTML、`sitemap.xml`、`robots.txt`、`server/`。
 2. 上传 `dist/xinfu-site-linux-amd64` 与站点包到服务器，替换二进制并将站点产物放到 `/mnt/app/website/sites/<id>/`。
 3. 如首次启用 `[sites]`：在 `/mnt/app/website/config.toml` 增加 `[sites] root = "sites"`（保留原有 `[acme]`、`[alb]`、`[[certificates]]` 不变）。
-4. 配置数据库环境变量：在 `/mnt/app/website/aliyun.env`（0600）添加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（已存在则不重复添加；不要输出/提交文件内容）；确认 `data/` 目录对运行用户可写（systemd `ReadWritePaths=/mnt/app/website/data`）。
+4. 配置数据库环境变量：在 `/mnt/app/website/aliyun.env`（0600）添加 `XINFU_DB_DSN=file:/mnt/app/website/data/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`（已存在则不重复添加；不要输出/提交文件内容）；若站点配置了 `read_dsn_envs` 或额外命名连接，同时添加对应只读/额外连接 DSN 环境变量；确认 `data/` 目录对运行用户可写（systemd `ReadWritePaths=/mnt/app/website/data`）。
 5. `systemctl restart xinfu-site`，确认服务 active、日志无配置/站点/SSL/JS/模板/数据库错误。
 6. 验证：
-   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.5.0`；
+   - `https://guizhouxinfu.com/api/healthz` 返回 `version:1.6.0`；
    - `/`、`/services`、`/about`、`/scope`、`/contact`、`/privacy` 200 动态渲染；`/nope` 为模板渲染的自定义 404；HTTP 返回 301 到 HTTPS；
    - `/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案；
    - `/sitemap.xml` 与 `/robots.txt` 由 JS 路由返回正确内容/Content-Type；
@@ -817,7 +836,7 @@ server {
 - **修改页面路由/标题/描述/JSON-LD**：编辑 `sites/guizhouxinfu/lib/pages.js`，在 `index.js` 中注册/调整路由；sitemap/robots 也由该模块生成。
 - **修改颜色 / 间距 / 响应式**：`sites/guizhouxinfu/static/css/site.css` 顶部设计令牌（`:root`）。主要色值：松柏绿 `#122C25`、暖纸 `#F4EFE5`、柿子橙 `#E2643C`、珊瑚橙深色文字 `#D65B36` / `#A63F1E`。
 - **修改前端交互/表单校验**：`sites/guizhouxinfu/static/js/site.js`；服务端表单规则与 SQLite 写入/清理在 `sites/guizhouxinfu/lib/contact.js`，两端需保持一致；隐私说明在 `templates/privacy.html`，联系页文案在 `templates/contact.html`，页面 metadata 在 `lib/pages.js`，修改留资/保留策略时需同步更新。
-- **修改数据库配置/切换驱动**：编辑 `site.toml` 的 `[database]`（driver/dsn_env/连接池参数），重新生成站点并在服务器环境变量中提供 DSN；`site.json` 只含脱敏配置。MySQL/PostgreSQL 需提供对应 DSN（如 MySQL `user:pass@tcp(host:3306)/db?charset=utf8mb4&parseTime=True&loc=Local`，PostgreSQL `host=... user=... password=... dbname=... sslmode=require`）；SQLite 使用 `file:` URI（可带 `_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）。
+- **修改数据库配置/切换驱动/多连接与读写分离**：编辑 `site.toml` 的 `[databases.<name>]`（driver/dsn_env/read_dsn_envs/default/连接池参数；旧 `[database]` 仍兼容），重新生成站点并在服务器环境变量中提供主库及只读 DSN；`site.json` 只含脱敏配置。MySQL/PostgreSQL 需提供对应 DSN（如 MySQL `user:pass@tcp(host:3306)/db?charset=utf8mb4&parseTime=True&loc=Local`，PostgreSQL `host=... user=... password=... dbname=... sslmode=require`）；SQLite 使用 `file:` URI（可带 `_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）。读操作使用 `read_dsn_envs` 轮询并在全部失败后回退主库；`app.db("name")`/`app.db.name` 访问命名连接，`.read`/`.write` 显式指定只读/主库。
 - **修改服务端接口/定时任务/静态目录**：编辑 `sites/guizhouxinfu/index.js` 及其相对模块（`lib/*.js`）；处理器与定时任务回调支持 `async`/`await`/Promise；生产通过重新生成并上传站点目录发布。
 - **新增页面**：在 `sites/guizhouxinfu/templates/` 添加 `.html` 模板 → 在 `lib/pages.js` 添加页面数据/处理器（可调用 `ctx.render`）→ 在 `index.js` 注册 `app.get(path, handler)`；如需进入 sitemap，同步更新 `pages.sitemap` 的路径列表。
 - **新增站点**：新建 `sites/<id>/`（独立 `site.toml`、`index.js`、模板、静态资源、服务端模块）；纯静态站点只 `app.static`；动态站点按需注册路由/模板/定时任务；`build.ps1` 或 `-generate` 生成并上传；详见第 9.1 节。
@@ -835,18 +854,21 @@ server {
 
 ## 15. 已验证与未验证
 
-以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.5.0）：
+以下检查在开发环境（Windows 11、Go 1.27.1）实际执行（v1.6.0）：
 
-- `go vet ./...`、`go test ./... -count=1` 通过；`CGO_ENABLED=0 go build ./...` 通过；`build.ps1 -Version 1.5.0` 构建三平台二进制并生成 `dist/sites/guizhouxinfu`（`site.json` 含 `database={driver:"sqlite",dsn_env:"XINFU_DB_DSN",...}` 且不含 DSN 值，`data` 不含 `database`）。
-- 生成器/配置测试：`[database]` 默认值/显式值/大小写规范化、driver 限定、dsn_env 校验、连接池/时长校验、未知字段/非表报错、无 `[database]` 站点省略字段、`site.json` 不泄露 DSN、`database` 配置变化触发 registry 重扫与 watcher 重建 runtime；原有模板/static/public/JS 复制、`[[pages]]` 拒绝、模板安全、asset_version、输出保护测试保持通过。
+- `go vet ./...`、`go test ./... -count=1` 通过；`CGO_ENABLED=0 go build ./...` 通过；`build.ps1 -Version 1.6.0` 构建三平台二进制并生成 `dist/sites/guizhouxinfu`（`site.json` 含 `databases.main={driver:"sqlite",dsn_env:"XINFU_DB_DSN",default:true,...}` 且不含 DSN 值，`data` 不含数据库配置）。
+- 生成器/配置测试：`[databases.<name>]` 多连接/`read_dsn_envs`/`default` 规则、单连接自动默认、显式 `default=false`、多连接无默认、旧 `[database]` 规范化、`[database]` 与 `[databases]` 互斥、非法/保留连接名、重复/非法只读 env、未知字段、`site.json` `databases` 脱敏且不泄露 DSN、`databases` 变化触发 registry 重扫；原有模板/static/public/JS 复制、`[[pages]]` 拒绝、模板安全、asset_version、输出保护测试保持通过。
+- 多数据库/读写分离测试：多个命名 SQLite 文件连接隔离读写、`app.db` 可调用/属性/`app.db("name")`/默认与无默认错误、旧 `site.json.database` 兼容、只读轮询顺序、只读失败尝试下一个、全部只读失败回退主库并记录 WARN（不泄漏参数）、主库失败返回错误、读/写句柄路由与只读写拒绝、事务内读写走主库、超时取消只读重试、Stop/重载关闭全部池；原有 GORM/联系表单测试全部回归通过。
 - 异步运行时测试：async 处理器返回对象/ctx.json/undefined、Promise reject→500 日志（含拒绝原因 toString/Proxy 抛错立即 500/定时任务失败日志）、async notFound（含 HEAD）、2 秒/短超时总超时（含 while 循环）、超时后忽略迟到宿主 DB 结果且下一次请求正常、getter 抛错→500、已结束操作的 DB 调用立即抛 `操作已结束`、共享 Promise 并发请求不串上下文（`AsyncContextTracker`）、async 定时任务成功/拒绝/超时日志后继续调度、Stop/热重载取消在途 async 请求与事务并关闭连接池；原有模板/热重载/超时握手/registry 测试保持通过。
 - GORM/数据库测试（SQLite 真实文件集成 + MySQL/PostgreSQL 驱动选择/无网络打开单元测试）：链式 `where`（字符串/对象）/`select`/`order`/`limit`/`offset`/`find`/`first`/`count`/`pluck`/`create`（单条/数组）/`update`/`delete`/`raw`/`exec`、空结果/字段类型转换/持久化跨 runtime、参数化防注入、非法表名/列名、无 where 的 update/delete 拒绝、空 create 拒绝、`transaction` 提交/同步与异步回调/throw 回滚/DB 错误回滚/嵌套拒绝、并发请求、超时取消事务回滚、迟到大查询不执行 continuation、缺 env/不可写 DSN 时静态路由 200 且 DB Promise reject、加载阶段 DB 调用失败、Stop/重载关闭旧连接池。
 - Xinfu 集成测试：6 页面 200 动态渲染；`/contact` 含“提交成功/保存/1 年/自动删除”，`/privacy` 含“保存期限/1 年/到期自动删除/查阅/更正/删除”，全站无旧版不持久化文案，metadata 同步更新；`/nope` 404 模板（HEAD 无 body）；sitemap/robots/静态安全保持。联系表单真实 SQLite 写入：合法提交 200 编号并保存清洗字段/consent/UTC 时间（不存 IP/UA）、8 个方向与仅手机/仅邮箱、蜜罐/422/400/413/405 不写库、并发提交唯一编号、SQLite 写锁导致初始化超时后陈旧 schema Promise 自愈并恢复写入、清理仅删除超过 1 年记录并保留新记录、表缺失时清理不崩溃、数据库失败/缺 env 返回 500 `提交失败，请稍后重试。` 且静态页面正常。
-- 本地端到端冒烟（`dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18087 -sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>`，`XINFU_DB_DSN=file:<temp>/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）：
-  - `/`、`/contact`、`/privacy` 200；`/contact` 与新文案一致且无旧版不持久化表述；`/privacy` 含 `1 年`、`到期自动删除`、`查阅`；
-  - `/api/healthz` 返回 `version:1.5.0`；`/nope` 404；`/sitemap.xml` 200 `application/xml`；`/static/css/site.css` 200 immutable；
-  - `/index.js`、`/lib/contact.js`、`/lib/pages.js`、`/templates/home.html`、`/site.json`、`/static/` 均 404；`GET /api/contact` 405；
-  - 两次 `POST /api/contact` 合法请求 200 返回 `XF-20261228-...` 编号，使用 Python `sqlite3` 查询 `<temp>/contact.db` 的 `contact_messages` 查到 2 条记录（reference/name/company/phone/email/interest/consent=1/created_at 与请求一致），无 `leads.jsonl`。
+- 本地端到端冒烟（`dist\xinfu-site-windows-amd64.exe -addr 127.0.0.1:18088 -sites-dir dist\sites -base-url https://guizhouxinfu.com -data <temp>`，`XINFU_DB_DSN=file:<temp>/contact.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)`）：
+  - `/` 200；`/api/healthz` 返回 `version:1.6.0`；`/nope` 404；
+  - `POST /api/contact` 合法请求 200 返回 `{"id":"XF-20261228-43DBDD","ok":true}`，使用 Python `sqlite3` 查询 `<temp>/contact.db` 的 `contact_messages` 查到 1 条记录（reference/name/company/phone/email/interest/consent=1/created_at 与请求一致）；页面/隐私文案与静态安全由上述集成测试覆盖。
+
+2026-12-28 线上部署验证（v1.6.0）：待执行（部署后在本节记录二进制/站点包 SHA256、页面/404/静态安全/文案、线上表单 SQLite 写入与证书/无告警验证结果）。
+
+v1.5.0 历史记录：在 ECS + ALB 部署并验证联系表单 SQLite 持久化、隐私文案、1 年清理与最终审查修复；v1.6.0 起支持多命名连接与读写分离并统一为 `[databases.<name>]`。
 
 2026-12-28 在阿里云 ECS（Alibaba Cloud Linux 4、cn-hangzhou）+ ALB 上部署 **v1.5.0** 并验证：
 

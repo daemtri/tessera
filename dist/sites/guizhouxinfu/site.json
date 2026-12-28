@@ -491,12 +491,15 @@
       }
     ]
   },
-  "database": {
-    "driver": "sqlite",
-    "dsn_env": "XINFU_DB_DSN",
-    "max_open_conns": 10,
-    "max_idle_conns": 5,
-    "conn_max_lifetime": "30m",
-    "conn_max_idle_time": "5m"
+  "databases": {
+    "main": {
+      "driver": "sqlite",
+      "dsn_env": "XINFU_DB_DSN",
+      "default": true,
+      "max_open_conns": 10,
+      "max_idle_conns": 5,
+      "conn_max_lifetime": "30m",
+      "conn_max_idle_time": "5m"
+    }
   }
 }
