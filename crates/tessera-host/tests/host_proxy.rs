@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
@@ -980,6 +982,110 @@ async fn proxy_websocket_survives_reload_and_failed_reload_keeps_health() {
         .expect("serve shutdown timeout")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_basic_auth_reload_changes_credentials_and_keeps_old_on_failure() {
+    let upstream = Router::new().fallback(any(|| async { "upstream" }));
+    let upstream_url = spawn_upstream(upstream).await;
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let dir = sites.join("auth");
+    let source_for = |password: &str| {
+        format!(
+            r#"app.proxy("/admin", {{ upstreams: ["{upstream_url}"], basicAuth: {{ realm: "Admin Area", users: {{ "alice": "{password}" }} }} }});"#
+        )
+    };
+    write_site(&dir, "auth", &source_for("old"));
+    let host = tessera_host::build_host(host_config(root.path(), sites)).unwrap();
+    let app = host.router();
+
+    let basic = |password: &str| format!("Basic {}", STANDARD.encode(format!("alice:{password}")));
+    let auth_old = basic("old");
+    let (status, _headers, body) = send(
+        &app,
+        "auth.example.com",
+        "GET",
+        "/admin/x",
+        &[("Authorization", auth_old.as_str())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"upstream");
+
+    let auth_wrong = basic("wrong");
+    let (status, _headers, _body) = send(
+        &app,
+        "auth.example.com",
+        "GET",
+        "/admin/x",
+        &[("Authorization", auth_wrong.as_str())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    std::fs::write(dir.join("index.js"), source_for("new")).unwrap();
+    let auth_new = basic("new");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (status, _headers, body) = send(
+            &app,
+            "auth.example.com",
+            "GET",
+            "/admin/x",
+            &[("Authorization", auth_new.as_str())],
+            Body::empty(),
+        )
+        .await;
+        if status == StatusCode::OK && body.as_ref() == b"upstream" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "new credentials did not load");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, _headers, _body) = send(
+        &app,
+        "auth.example.com",
+        "GET",
+        "/admin/x",
+        &[("Authorization", auth_old.as_str())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    std::fs::write(
+        dir.join("index.js"),
+        format!(
+            r#"app.proxy("/admin", {{ upstreams: ["{upstream_url}"], basicAuth: {{ users: {{ "bad:name": "x" }} }} }});"#
+        ),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, _headers, body) = send(
+        &app,
+        "auth.example.com",
+        "GET",
+        "/admin/x",
+        &[("Authorization", auth_new.as_str())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"upstream");
+    let (status, _headers, _body) = send(
+        &app,
+        "auth.example.com",
+        "GET",
+        "/admin/x",
+        &[("Authorization", auth_old.as_str())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    host.shutdown();
 }
 
 #[tokio::test]

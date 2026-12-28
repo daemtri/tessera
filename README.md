@@ -315,9 +315,15 @@ app.proxy("/api", {
   streaming: { flushIntervalMs: -1 },
   compression: { gzip: false },
   maxBodyBytes: 10 * 1024 * 1024,
-  errorResponse: { status: 502, body: "Bad Gateway", headers: {} }
+  errorResponse: { status: 502, body: "Bad Gateway", headers: {} },
+  basicAuth: {
+    realm: "Restricted",          // 可选；默认 Restricted
+    users: { admin: "change-me" } // 可选；多用户映射
+  }
 });
 ```
+
+- `basicAuth` 可选，用于给代理路由增加 HTTP Basic Auth：`{ realm?, users: { 用户名: 密码 } }`，`users` 非空、用户名不得含 `:` 或控制字符、密码不得含 CR/LF/NUL、`realm` 默认 `Restricted`（可安全放入 quoted-string 的 ASCII）；凭据也可放在 `app.settings` 中。命中路由后、读取请求体/Upgrade/连接上游前验证 `Authorization: Basic ...`，失败返回 401 `Unauthorized` 与 `WWW-Authenticate: Basic realm="..."`、`Cache-Control: no-store`；认证成功默认移除客户端 `Authorization` 再转发上游，需要向后端传认证头时用 `headers.request.set/add` 显式覆盖；日志不记录凭据，生产环境应通过 HTTPS/ALB 提供传输加密。
 
 - `app.proxy` 仅可在加载阶段调用；`pattern` 必须以 `/` 开头且不含 `?`/`#`/NUL；同一站点重复 pattern 报错。配置必须是纯数据对象（支持 `app.settings` 的冻结对象），函数、symbol、bigint、undefined、非有限数字、循环引用、嵌套过深/配置过大均导致加载失败；非法配置（未知字段、非法 URL/正则/Header/TLS PEM 等）直接导致站点加载失败，热重载失败时保留旧代理。
 - 路由匹配：`methods` 缺省只匹配标准方法；`exact` 优先，其次最长 `prefix`（按路径边界，`/api` 不匹配 `/api2`），最后按注册顺序匹配 `regex`。匹配使用百分号解码后的路径，含反斜杠、NUL、`..` 路径段或非法编码时不会转发；代理优先于 JS 路由、静态目录和 `app.notFound`。

@@ -87,6 +87,32 @@ fn accepts_frozen_settings_proxy_config() {
 }
 
 #[test]
+fn accepts_basic_auth_from_frozen_settings() {
+    let settings = serde_json::json!({
+        "proxy": {
+            "upstreams": ["http://127.0.0.1:9"],
+            "basicAuth": {
+                "realm": "Admin Area",
+                "users": {"alice": "secret"}
+            }
+        }
+    });
+    let (_dir, result) = spawn_site(
+        r#"app.proxy("/admin", app.settings.proxy);"#,
+        settings.as_object().unwrap().clone(),
+    );
+    let runtime = result.expect("settings with basicAuth should load");
+    let table = runtime.proxy_table().expect("proxy table");
+    assert_eq!(
+        table
+            .match_request(&Method::GET, "/admin/x")
+            .expect("matches")
+            .pattern(),
+        "/admin"
+    );
+}
+
+#[test]
 fn rejects_invalid_proxy_registrations_at_load() {
     let cases: [(&str, &str, &[&str]); 10] = [
         (
