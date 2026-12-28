@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -148,7 +149,10 @@ func dbNonNegativeInt(call goja.FunctionCall, idx int, name string) (int, error)
 }
 
 func (inst *runtimeInstance) newDBRootObject() *goja.Object {
-	tx := (*gorm.DB)(nil)
+	return inst.newDBRootWithBase(nil, true)
+}
+
+func (inst *runtimeInstance) newDBRootWithBase(tx *gorm.DB, allowTransaction bool) *goja.Object {
 	obj := inst.vm.NewObject()
 	_ = obj.Set("table", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 1 {
@@ -212,7 +216,201 @@ func (inst *runtimeInstance) newDBRootObject() *goja.Object {
 			return dbExec(base, sqlText, args)
 		})
 	})
+	if allowTransaction {
+		_ = obj.Set("transaction", func(call goja.FunctionCall) goja.Value {
+			op := inst.requireCurrentOperation()
+			if len(call.Arguments) < 1 {
+				return inst.rejectedDBPromise(errors.New("transaction 需要回调函数"))
+			}
+			callback, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				return inst.rejectedDBPromise(errors.New("transaction 回调必须是函数"))
+			}
+			if !op.inTx.CompareAndSwap(false, true) {
+				return inst.rejectedDBPromise(errors.New("不支持嵌套事务"))
+			}
+			return inst.startTransactionPromise(op, callback)
+		})
+	}
 	return obj
+}
+
+func (inst *runtimeInstance) startTransactionPromise(op *runtimeOperation, callback goja.Callable) goja.Value {
+	promise, resolve, reject := inst.vm.NewPromise()
+	go func() {
+		base, err := inst.dbBase(op.ctx, nil)
+		if err != nil {
+			inst.finishTransactionStartError(op, reject, err)
+			return
+		}
+		tx := base.Begin()
+		if tx.Error != nil {
+			inst.finishTransactionStartError(op, reject, tx.Error)
+			return
+		}
+		if op.isDone() {
+			go func() {
+				_ = tx.Rollback().Error
+				op.inTx.Store(false)
+			}()
+			return
+		}
+		if !inst.postRuntimeJob(op.ctx, func() {
+			inst.runTransactionCallback(op, tx, callback, resolve, reject)
+		}) {
+			go func() {
+				_ = tx.Rollback().Error
+				op.inTx.Store(false)
+			}()
+		}
+	}()
+	return inst.vm.ToValue(promise)
+}
+
+func (inst *runtimeInstance) finishTransactionStartError(op *runtimeOperation, reject func(interface{}) error, err error) {
+	op.inTx.Store(false)
+	if op.isDone() {
+		return
+	}
+	inst.postRuntimeJob(op.ctx, func() {
+		if op.isDone() {
+			return
+		}
+		_, runErr := inst.runOperationJS(op, func() (goja.Value, error) {
+			if rerr := reject(inst.vm.NewGoError(err)); rerr != nil {
+				return nil, rerr
+			}
+			return nil, nil
+		})
+		if runErr != nil && !op.isDone() {
+			op.complete(runtimeHandlerResult{err: runtimeNormalizeError(runErr)})
+		}
+	})
+}
+
+func (inst *runtimeInstance) runTransactionCallback(op *runtimeOperation, tx *gorm.DB, callback goja.Callable, resolve, reject func(interface{}) error) {
+	if op.isDone() {
+		go func() {
+			_ = tx.Rollback().Error
+			op.inTx.Store(false)
+		}()
+		return
+	}
+	txObj := inst.newDBRootWithBase(tx, false)
+	_, err := inst.runOperationJS(op, func() (goja.Value, error) {
+		value, err := callback(goja.Undefined(), txObj)
+		if err != nil {
+			inst.rollbackTransaction(op, tx, reject, runtimeNormalizeError(err))
+			return nil, nil
+		}
+		if runtimeIsPromise(value) {
+			inst.attachTransactionPromise(op, tx, value, resolve, reject)
+			return nil, nil
+		}
+		inst.commitTransaction(op, tx, value, resolve, reject)
+		return nil, nil
+	})
+	if err != nil && !op.isDone() {
+		err = runtimeNormalizeError(err)
+		if errors.Is(err, errRuntimeTimeout) {
+			op.complete(runtimeHandlerResult{err: err})
+			go func() {
+				_ = tx.Rollback().Error
+				op.inTx.Store(false)
+			}()
+			return
+		}
+		inst.rollbackTransaction(op, tx, reject, err)
+	}
+}
+
+func (inst *runtimeInstance) attachTransactionPromise(op *runtimeOperation, tx *gorm.DB, value goja.Value, resolve, reject func(interface{}) error) {
+	onFulfilled := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if op.isDone() {
+			go func() {
+				_ = tx.Rollback().Error
+				op.inTx.Store(false)
+			}()
+			return goja.Undefined()
+		}
+		inst.commitTransaction(op, tx, call.Argument(0), resolve, reject)
+		return goja.Undefined()
+	})
+	onRejected := inst.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if op.isDone() {
+			go func() {
+				_ = tx.Rollback().Error
+				op.inTx.Store(false)
+			}()
+			return goja.Undefined()
+		}
+		inst.rollbackTransaction(op, tx, reject, runtimeRejectionError(call.Argument(0)))
+		return goja.Undefined()
+	})
+	if _, err := inst.awaitPromise(goja.Undefined(), value, onFulfilled, onRejected); err != nil && !op.isDone() {
+		inst.rollbackTransaction(op, tx, reject, runtimeNormalizeError(err))
+	}
+}
+
+func (inst *runtimeInstance) commitTransaction(op *runtimeOperation, tx *gorm.DB, value goja.Value, resolve, reject func(interface{}) error) {
+	go func() {
+		if op.isDone() {
+			_ = tx.Rollback().Error
+			op.inTx.Store(false)
+			return
+		}
+		commitErr := tx.Commit().Error
+		op.inTx.Store(false)
+		if op.isDone() {
+			return
+		}
+		inst.postRuntimeJob(op.ctx, func() {
+			if op.isDone() {
+				return
+			}
+			_, runErr := inst.runOperationJS(op, func() (goja.Value, error) {
+				if commitErr != nil {
+					if rerr := reject(inst.vm.NewGoError(commitErr)); rerr != nil {
+						return nil, rerr
+					}
+					return nil, nil
+				}
+				if rerr := resolve(value); rerr != nil {
+					return nil, rerr
+				}
+				return nil, nil
+			})
+			if runErr != nil && !op.isDone() {
+				op.complete(runtimeHandlerResult{err: runtimeNormalizeError(runErr)})
+			}
+		})
+	}()
+}
+
+func (inst *runtimeInstance) rollbackTransaction(op *runtimeOperation, tx *gorm.DB, reject func(interface{}) error, cause error) {
+	go func() {
+		if rollErr := tx.Rollback().Error; rollErr != nil && !errors.Is(rollErr, sql.ErrTxDone) {
+			inst.log.Error("回滚数据库事务失败", "site", inst.siteID, "err", rollErr)
+		}
+		op.inTx.Store(false)
+		if op.isDone() {
+			return
+		}
+		inst.postRuntimeJob(op.ctx, func() {
+			if op.isDone() {
+				return
+			}
+			_, runErr := inst.runOperationJS(op, func() (goja.Value, error) {
+				if rerr := reject(inst.vm.NewGoError(cause)); rerr != nil {
+					return nil, rerr
+				}
+				return nil, nil
+			})
+			if runErr != nil && !op.isDone() {
+				op.complete(runtimeHandlerResult{err: runtimeNormalizeError(runErr)})
+			}
+		})
+	}()
 }
 
 func (inst *runtimeInstance) newDBQueryBuilder(chain dbChain, tx *gorm.DB) *goja.Object {

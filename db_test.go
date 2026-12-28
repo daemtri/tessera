@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -405,6 +406,340 @@ func TestDBWatcherRefreshesDatabaseConfig(t *testing.T) {
 		rec := runtimeRequest(rt, http.MethodGet, "/api/has", "", "")
 		return rec.Code == http.StatusOK && decodeRuntimeJSON(t, rec)["has"] == true
 	})
+}
+
+func TestDBTransactions(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	script := `
+var schemaReady = null;
+function ensureSchema() {
+  if (!schemaReady) {
+    schemaReady = app.db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)");
+  }
+  return schemaReady;
+}
+async function caught(fn) {
+  try { await fn(); return { caught: false }; } catch (e) { return { caught: true, msg: String(e && e.message || e) }; }
+}
+app.get("/api/init", async function () { await ensureSchema(); return { ok: true }; });
+app.get("/api/tx-commit", async function () {
+  await ensureSchema();
+  return await app.db.transaction(async function (tx) {
+    await tx.table("items").create({ id: 1, name: "one" });
+    await tx.table("items").where({ id: 1 }).update({ name: "one-updated" });
+    return { done: true };
+  });
+});
+app.get("/api/tx-sync", async function () {
+  await ensureSchema();
+  return await app.db.transaction(function (tx) {
+    return { sync: typeof tx.transaction };
+  });
+});
+app.get("/api/tx-throw", async function () {
+  await ensureSchema();
+  return await caught(async function () {
+    await app.db.transaction(async function (tx) {
+      await tx.table("items").create({ id: 2, name: "two" });
+      throw new Error("rollback-me");
+    });
+  });
+});
+app.get("/api/tx-dberror", async function () {
+  await ensureSchema();
+  return await caught(async function () {
+    await app.db.transaction(async function (tx) {
+      await tx.table("items").create({ id: 3, name: "three" });
+      await tx.table("items").create({ id: 1, name: "dup" });
+      return { ok: true };
+    });
+  });
+});
+app.get("/api/tx-nested", async function () {
+  await ensureSchema();
+  return await caught(async function () {
+    await app.db.transaction(async function (tx) {
+      await tx.table("items").create({ id: 4, name: "four" });
+      var txMethod = typeof tx.transaction;
+      var inner = await caught(function () {
+        return app.db.transaction(async function (tx2) { return { ok: true }; });
+      });
+      throw new Error("nested:" + txMethod + ":" + inner.caught + ":" + inner.msg);
+    });
+  });
+});
+app.get("/api/all", async function () {
+  return await app.db.table("items").order("id asc").find();
+});`
+	dir := writeRuntimeSite(t, map[string]string{"index.js": script})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	mustOK := func(target string) map[string]any {
+		t.Helper()
+		rec := runtimeRequest(rt, http.MethodGet, target, "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s => %d %q", target, rec.Code, rec.Body.String())
+		}
+		return decodeRuntimeJSON(t, rec)
+	}
+	mustOK("/api/init")
+
+	got := mustOK("/api/tx-commit")
+	if got["done"] != true {
+		t.Fatalf("tx-commit = %#v", got)
+	}
+	got = mustOK("/api/tx-sync")
+	if got["sync"] != "undefined" {
+		t.Fatalf("tx-sync = %#v", got)
+	}
+	got = mustOK("/api/tx-throw")
+	if got["caught"] != true || !strings.Contains(got["msg"].(string), "rollback-me") {
+		t.Fatalf("tx-throw = %#v", got)
+	}
+	got = mustOK("/api/tx-dberror")
+	if got["caught"] != true {
+		t.Fatalf("tx-dberror = %#v", got)
+	}
+	got = mustOK("/api/tx-nested")
+	if got["caught"] != true || !strings.Contains(got["msg"].(string), "nested:undefined:true:") || !strings.Contains(got["msg"].(string), "嵌套") {
+		t.Fatalf("tx-nested = %#v", got)
+	}
+
+	rec := runtimeRequest(rt, http.MethodGet, "/api/all", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/all => %d %q", rec.Code, rec.Body.String())
+	}
+	rows := decodeRuntimeJSONArray(t, rec)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != float64(1) || rows[0].(map[string]any)["name"] != "one-updated" {
+		t.Fatalf("rows after transactions = %#v", rows)
+	}
+}
+
+func TestDBConcurrentRequests(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+var schemaReady = null;
+function ensureSchema() {
+  if (!schemaReady) {
+    schemaReady = app.db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)");
+  }
+  return schemaReady;
+}
+app.get("/api/init", async function () { await ensureSchema(); return { ok: true }; });
+app.get("/api/add", async function (ctx) {
+  await ensureSchema();
+  await app.db.table("items").create({ id: parseInt(ctx.query.id, 10), name: "n" + ctx.query.id });
+  return { id: ctx.query.id };
+});
+app.get("/api/count", async function () { return { n: await app.db.table("items").count() }; });
+app.get("/api/plain", function () { return { ok: true }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) { c.Database = sqliteDBConfig("XINFU_DB_DSN") })
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/init", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("/api/init => %d %q", rec.Code, rec.Body.String())
+	}
+	var wg sync.WaitGroup
+	errs := make(chan string, 6)
+	for i := 1; i <= 6; i++ {
+		id := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := runtimeRequest(rt, http.MethodGet, "/api/add?id="+string(rune('0'+id)), "", "")
+			if rec.Code != http.StatusOK {
+				errs <- rec.Body.String()
+				return
+			}
+			var got map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got["id"] != string(rune('0'+id)) {
+				errs <- rec.Body.String()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("concurrent /api/add failed: %s", msg)
+	}
+	got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/count", "", ""))
+	if got["n"] != float64(6) {
+		t.Fatalf("count after concurrent adds = %#v", got)
+	}
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/plain", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("/api/plain => %d", rec.Code)
+	}
+}
+
+func TestDBTimeoutAndStopCancelInFlight(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	script := `
+var schemaReady = null;
+function ensureSchema() {
+  if (!schemaReady) {
+    schemaReady = app.db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)");
+  }
+  return schemaReady;
+}
+app.get("/api/init", async function () { await ensureSchema(); return { ok: true }; });
+app.get("/api/tx-hang", async function () {
+  await ensureSchema();
+  return await app.db.transaction(async function (tx) {
+    await tx.table("items").create({ id: 500, name: "pending" });
+    console.log("tx-created");
+    await new Promise(function () {});
+  });
+});
+app.get("/api/ok", function () { return { ok: true }; });
+app.get("/api/count", async function () { return { n: await app.db.table("items").count() }; });`
+	dir := writeRuntimeSite(t, map[string]string{"index.js": script})
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Timeout = 80 * time.Millisecond
+		c.Logger = logger
+	})
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/init", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("/api/init => %d %q", rec.Code, rec.Body.String())
+	}
+	rec := runtimeRequest(rt, http.MethodGet, "/api/tx-hang", "", "")
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("/api/tx-hang timeout => %d %q", rec.Code, rec.Body.String())
+	}
+	waitFor(t, time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/count", "", "")
+		return rec.Code == http.StatusOK && decodeRuntimeJSON(t, rec)["n"] == float64(0)
+	})
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/ok", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("/api/ok after timeout => %d", rec.Code)
+	}
+
+	// Stop during an in-flight transaction cancels and closes the pool promptly.
+	var stopLog syncBuffer
+	stopLogger := slog.New(slog.NewTextHandler(&stopLog, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	rt2 := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Timeout = 2 * time.Second
+		c.Logger = stopLogger
+	})
+	if rec := runtimeRequest(rt2, http.MethodGet, "/api/init", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("rt2 /api/init => %d", rec.Code)
+	}
+	inst := rt2.active
+	done := make(chan int, 1)
+	go func() {
+		done <- runtimeRequest(rt2, http.MethodGet, "/api/tx-hang", "", "").Code
+	}()
+	waitFor(t, time.Second, func() bool { return strings.Contains(stopLog.String(), "tx-created") })
+	start := time.Now()
+	rt2.Stop()
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Fatalf("Stop with in-flight transaction took %v", elapsed)
+	}
+	select {
+	case code := <-done:
+		if code != http.StatusInternalServerError && code != http.StatusGatewayTimeout {
+			t.Fatalf("cancelled transaction => %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled transaction request did not finish")
+	}
+	if inst.db == nil {
+		t.Fatal("missing runtime db")
+	}
+	inst.db.mu.Lock()
+	closed := inst.db.closed
+	inst.db.mu.Unlock()
+	if !closed {
+		t.Fatal("runtime db was not closed on Stop")
+	}
+}
+
+func TestDBLateQueryAfterTimeout(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `
+var continued = false;
+app.get("/api/slow", async function () {
+  await app.db.raw("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000) SELECT sum(x) AS total FROM cnt");
+  continued = true;
+  console.log("slow-continued");
+  return { ok: true };
+});
+app.get("/api/state", function () { return { continued: continued }; });
+app.get("/api/ok", function () { return { ok: true }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.Timeout = 80 * time.Millisecond
+		c.Logger = logger
+	})
+	start := time.Now()
+	rec := runtimeRequest(rt, http.MethodGet, "/api/slow", "", "")
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("/api/slow => %d %q", rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("/api/slow timeout took %v", elapsed)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if got := decodeRuntimeJSON(t, runtimeRequest(rt, http.MethodGet, "/api/state", "", "")); got["continued"] != false {
+		t.Fatalf("late DB continuation ran after timeout: %#v", got)
+	}
+	if strings.Contains(logBuf.String(), "slow-continued") {
+		t.Fatalf("late DB continuation logged after timeout:\n%s", logBuf.String())
+	}
+	if rec := runtimeRequest(rt, http.MethodGet, "/api/ok", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("/api/ok after late query => %d", rec.Code)
+	}
+}
+
+func TestDBPoolCloseOnReload(t *testing.T) {
+	dsn := sqliteTestDSN(t)
+	t.Setenv("XINFU_DB_DSN", dsn)
+	dir := writeRuntimeSite(t, map[string]string{
+		"index.js": `app.get("/api/v", function () { return { v: 1 }; });`,
+	})
+	rt := loadTestRuntime(t, dir, func(c *runtimeConfig) {
+		c.Database = sqliteDBConfig("XINFU_DB_DSN")
+		c.WatchInterval = 20 * time.Millisecond
+	})
+	oldInst := rt.active
+	oldDB := oldInst.db
+	rt.StartWatcher()
+	writeRuntimeFileChanged(t, dir, "index.js", `
+app.get("/api/v", async function () {
+  await app.db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)");
+  await app.db.table("items").create({ id: 1, name: "reloaded" });
+  return { v: 2, n: await app.db.table("items").count() };
+});`, 1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec := runtimeRequest(rt, http.MethodGet, "/api/v", "", "")
+		if rec.Code != http.StatusOK {
+			return false
+		}
+		got := decodeRuntimeJSON(t, rec)
+		return got["v"] == float64(2) && got["n"] == float64(1)
+	})
+	newInst := rt.active
+	if newInst == oldInst {
+		t.Fatal("reload did not replace runtime instance")
+	}
+	if newInst.db == oldDB {
+		t.Fatal("reload should create a new runtime database handle")
+	}
+	oldDB.mu.Lock()
+	closed := oldDB.closed
+	oldDB.mu.Unlock()
+	if !closed {
+		t.Fatal("old runtime database pool was not closed after reload")
+	}
 }
 
 func TestDBDriversSelection(t *testing.T) {
