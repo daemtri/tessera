@@ -245,13 +245,21 @@ async fn shutdown_signal() {
 }
 
 fn check_command(args: CheckArgs) -> Result<(), String> {
+    let mut config = if args.site.is_none() || args.config.is_some() {
+        Some(resolve_app_config(args.config.as_deref())?)
+    } else {
+        None
+    };
+
     if let Some(site) = &args.site {
         check_site_dir(site).map_err(|err| format!("site {}: {err}", site.display()))?;
         println!("check ok: 1 site(s)");
         return Ok(());
     }
 
-    let mut app = resolve_app_config(args.config.as_deref())?;
+    let mut app = config
+        .take()
+        .ok_or_else(|| "missing configuration context".to_string())?;
     apply_sites_dir(&mut app, args.sites_dir.as_deref())?;
     let sites_root = app.sites.root;
 

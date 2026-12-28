@@ -273,6 +273,60 @@ fn check_resolves_config_relative_sites_root_and_cli_sites_dir() {
 }
 
 #[test]
+fn check_site_validates_explicit_config_when_provided() {
+    let root = tempfile::tempdir().unwrap();
+    let site = write_site(
+        &root.path().join("sites"),
+        "app",
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    );
+
+    let missing = root.path().join("missing.toml");
+    let out = bin()
+        .args(["check", "--site"])
+        .arg(&site)
+        .arg("--config")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("missing.toml"), "stderr={err}");
+
+    let bad = root.path().join("bad.toml");
+    std::fs::write(
+        &bad,
+        "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = \"S3CR3T-CONFIG\n",
+    )
+    .unwrap();
+    let out = bin()
+        .args(["check", "--site"])
+        .arg(&site)
+        .arg("--config")
+        .arg(&bad)
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("S3CR3T"), "secret leaked: {err}");
+
+    let good = root.path().join("good.toml");
+    std::fs::write(&good, "[server]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+    let out = bin()
+        .args(["check", "--site"])
+        .arg(&site)
+        .arg("--config")
+        .arg(&good)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn serve_bad_explicit_config_and_missing_config_fail_safely() {
     let root = tempfile::tempdir().unwrap();
     let bad = root.path().join("bad.toml");

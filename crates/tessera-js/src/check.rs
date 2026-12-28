@@ -1,5 +1,6 @@
 //! Offline JavaScript syntax checking for `tessera check`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,8 +10,10 @@ use crate::JsError;
 
 /// Parse and compile `index.js` and `lib/**/*.js` without executing any code.
 ///
-/// Only regular files are inspected; symlinks, directories and non-`.js`
-/// files under `lib/` are skipped.
+/// Paths are canonicalized like the runtime module loader: symlink targets
+/// inside the site root are checked, while symlinked entries or modules that
+/// escape the site root are rejected. Directories and non-`.js` files under
+/// `lib/` are skipped, and symlink cycles are not traversed twice.
 pub fn check_js_syntax(site_dir: &Path) -> Result<(), JsError> {
     let root = fs::canonicalize(site_dir)
         .map_err(|err| JsError::Io(format!("failed to resolve site directory: {err}")))?;
@@ -18,24 +21,26 @@ pub fn check_js_syntax(site_dir: &Path) -> Result<(), JsError> {
         return Err(JsError::Io("site directory is not a directory".to_string()));
     }
 
-    let entry = root.join("index.js");
-    let entry_meta = fs::symlink_metadata(&entry).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            JsError::Io("site entry index.js not found".to_string())
-        } else {
-            JsError::Io(format!("failed to inspect index.js: {err}"))
-        }
-    })?;
-    if !entry_meta.file_type().is_file() {
-        return Err(JsError::Io(
-            "site entry index.js is not a regular file".to_string(),
+    let entry_path = root.join("index.js");
+    if !entry_path.is_file() {
+        return Err(JsError::Io("site entry index.js not found".to_string()));
+    }
+    let entry = fs::canonicalize(&entry_path)
+        .map_err(|err| JsError::Io(format!("failed to resolve index.js: {err}")))?;
+    if !entry.starts_with(&root) {
+        return Err(JsError::Load(
+            "site entry escapes the site root".to_string(),
         ));
     }
+    let mut files: Vec<(String, PathBuf)> = vec![("index.js".to_string(), entry)];
 
-    let mut files: Vec<PathBuf> = vec![entry];
     let lib_dir = root.join("lib");
+    let mut visited = HashSet::new();
+    visited.insert(root.clone());
     match fs::symlink_metadata(&lib_dir) {
-        Ok(meta) if meta.file_type().is_dir() => collect_js_files(&lib_dir, &mut files)?,
+        Ok(meta) if meta.file_type().is_dir() || meta.file_type().is_symlink() => {
+            collect_js_files(&root, &lib_dir, &mut visited, &mut files)?;
+        }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -44,15 +49,13 @@ pub fn check_js_syntax(site_dir: &Path) -> Result<(), JsError> {
             )));
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut context = ContextBuilder::new()
         .build()
         .map_err(|err| JsError::Load(format!("failed to create js parser context: {err}")))?;
 
-    for file in &files {
-        let relative = file.strip_prefix(&root).unwrap_or(file);
-        let label = relative.to_string_lossy().replace('\\', "/");
+    for (label, file) in &files {
         let source = fs::read_to_string(file)
             .map_err(|err| JsError::Io(format!("failed to read {label}: {err}")))?;
         let wrapped = format!(
@@ -64,26 +67,84 @@ pub fn check_js_syntax(site_dir: &Path) -> Result<(), JsError> {
     Ok(())
 }
 
-fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), JsError> {
+fn collect_js_files(
+    root: &Path,
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), JsError> {
+    let canonical_dir = fs::canonicalize(dir)
+        .map_err(|err| JsError::Io(format!("failed to resolve lib directory: {err}")))?;
+    let dir_label = relative_label(root, dir);
+    if !canonical_dir.starts_with(root) {
+        return Err(JsError::Load(format!(
+            "module path {dir_label} escapes site root"
+        )));
+    }
+    if !canonical_dir.is_dir() {
+        return Ok(());
+    }
+    if !visited.insert(canonical_dir) {
+        return Ok(());
+    }
+
     let entries = fs::read_dir(dir)
         .map_err(|err| JsError::Io(format!("failed to read lib directory: {err}")))?;
     for entry in entries {
         let entry = entry.map_err(|err| JsError::Io(format!("failed to read lib entry: {err}")))?;
+        let path = entry.path();
+        let label = relative_label(root, &path);
         let file_type = entry
             .file_type()
-            .map_err(|err| JsError::Io(format!("failed to inspect lib entry: {err}")))?;
+            .map_err(|err| JsError::Io(format!("failed to inspect {label}: {err}")))?;
+
         if file_type.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_js_files(&path, out)?;
+            let target = match fs::canonicalize(&path) {
+                Ok(target) => target,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(JsError::Io(format!("failed to resolve {label}: {err}")));
+                }
+            };
+            if target.is_dir() {
+                if !target.starts_with(root) {
+                    return Err(JsError::Load(format!(
+                        "module path {label} escapes site root"
+                    )));
+                }
+                collect_js_files(root, &path, visited, out)?;
+            } else if target.is_file()
+                && path.extension().and_then(|ext| ext.to_str()) == Some("js")
+            {
+                if !target.starts_with(root) {
+                    return Err(JsError::Load(format!(
+                        "module path {label} escapes site root"
+                    )));
+                }
+                out.push((label, target));
+            }
+        } else if file_type.is_dir() {
+            collect_js_files(root, &path, visited, out)?;
         } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("js")
         {
-            out.push(path);
+            let target = fs::canonicalize(&path)
+                .map_err(|err| JsError::Io(format!("failed to resolve {label}: {err}")))?;
+            if !target.starts_with(root) {
+                return Err(JsError::Load(format!(
+                    "module path {label} escapes site root"
+                )));
+            }
+            if target.is_file() {
+                out.push((label, target));
+            }
         }
     }
     Ok(())
+}
+
+fn relative_label(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    relative.to_string_lossy().replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -95,6 +156,28 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, content).unwrap();
+    }
+
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+    }
+
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
     }
 
     #[test]
@@ -164,5 +247,100 @@ mod tests {
             "if (true) { return; }\nmodule.exports = function () {};",
         );
         assert!(check_js_syntax(root.path()).is_ok());
+    }
+
+    #[test]
+    fn accepts_in_root_symlinked_entry_and_checks_target_syntax() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        write_file(&site.join("real_index.js"), "module.exports = 1;");
+        if symlink_file(&site.join("real_index.js"), &site.join("index.js")).is_err() {
+            return; // Symlink creation requires privileges on some platforms.
+        }
+        assert!(check_js_syntax(&site).is_ok());
+
+        write_file(&site.join("real_index.js"), "app.get(\"/\", function() {");
+        let err = check_js_syntax(&site).unwrap_err();
+        match err {
+            JsError::Syntax(message) => {
+                assert!(message.contains("index.js"), "message = {message}")
+            }
+            other => panic!("expected syntax error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checks_in_root_symlinked_lib_file_and_directory_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        write_file(&site.join("index.js"), "module.exports = 1;");
+        write_file(
+            &site.join("shared/helper.js"),
+            "module.exports = function () { return 1; };",
+        );
+        write_file(&site.join("shared/nested/bad.js"), "module.exports = 2;");
+        fs::create_dir_all(site.join("lib")).unwrap();
+        if symlink_file(&site.join("shared/helper.js"), &site.join("lib/helper.js")).is_err() {
+            return;
+        }
+        if symlink_dir(&site.join("shared/nested"), &site.join("lib/vendor")).is_err() {
+            return;
+        }
+        assert!(check_js_syntax(&site).is_ok());
+
+        write_file(&site.join("shared/nested/bad.js"), "const = ;");
+        let err = check_js_syntax(&site).unwrap_err();
+        match err {
+            JsError::Syntax(message) => {
+                assert!(message.contains("lib/vendor/bad.js"), "message = {message}")
+            }
+            other => panic!("expected syntax error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_escaping_symlinked_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&site).unwrap();
+        write_file(&outside.join("index.js"), "module.exports = 1;");
+        if symlink_file(&outside.join("index.js"), &site.join("index.js")).is_err() {
+            return; // Symlink creation requires privileges on some platforms.
+        }
+
+        let err = check_js_syntax(&site).unwrap_err();
+        match err {
+            JsError::Load(message) => assert!(message.contains("escapes"), "message = {message}"),
+            other => panic!("expected load error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_escaping_symlinked_lib_files_and_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        let outside = root.path().join("outside");
+        write_file(&site.join("index.js"), "module.exports = 1;");
+        fs::create_dir_all(site.join("lib")).unwrap();
+        write_file(&outside.join("evil.js"), "const = ;");
+        if symlink_file(&outside.join("evil.js"), &site.join("lib/evil.js")).is_err() {
+            return;
+        }
+        let err = check_js_syntax(&site).unwrap_err();
+        match err {
+            JsError::Load(message) => assert!(message.contains("escapes"), "message = {message}"),
+            other => panic!("expected load error, got {other:?}"),
+        }
+        fs::remove_file(site.join("lib/evil.js")).unwrap();
+
+        if symlink_dir(&outside, &site.join("lib/vendor")).is_err() {
+            return;
+        }
+        let err = check_js_syntax(&site).unwrap_err();
+        match err {
+            JsError::Load(message) => assert!(message.contains("escapes"), "message = {message}"),
+            other => panic!("expected load error, got {other:?}"),
+        }
     }
 }
