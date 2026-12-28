@@ -1,0 +1,27 @@
+[package]
+name = "tessera-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tessera-config = { path = "../tessera-config" }
+tessera-js = { path = "../tessera-js" }
+tessera-runtime = { path = "../tessera-runtime" }
+tessera-template = { path = "../tessera-template" }
+tessera-wasm = { path = "../tessera-wasm" }
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true
