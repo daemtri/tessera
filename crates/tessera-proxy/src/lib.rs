@@ -11,6 +11,7 @@ mod path;
 mod route;
 mod table;
 mod tls;
+mod upgrade;
 
 pub use config::ProxyError;
 pub use route::ProxyRoute;

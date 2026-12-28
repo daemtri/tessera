@@ -19,6 +19,7 @@ use rustls::crypto::ring::default_provider;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::server::WebPkiClientVerifier;
 use rustls::ServerConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use url::Url;
@@ -187,4 +188,58 @@ pub async fn spawn_ca_tls_upstream(
     );
     let url = spawn_tls_server(config, response_body).await;
     (url, fixtures)
+}
+
+pub async fn spawn_ca_tls_upgrade_echo_upstream(
+    require_client_cert: bool,
+) -> (Url, TlsTestFixtures) {
+    let fixtures = generate_ca_fixtures();
+    let config = build_server_config(
+        &fixtures.server_cert_pem,
+        &fixtures.server_key_pem,
+        require_client_cert.then_some(fixtures.ca_pem.as_str()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(config);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buffer.extend_from_slice(&chunk[..n]);
+                            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if tls
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut data = [0u8; 4];
+                if tls.read_exact(&mut data).await.is_ok() {
+                    let _ = tls.write_all(&data).await;
+                }
+            });
+        }
+    });
+    (Url::parse(&format!("https://{addr}")).unwrap(), fixtures)
 }

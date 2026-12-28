@@ -9,7 +9,6 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, Uri, Version, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use crate::body::{LimitState, limit_body, stream_response};
 use crate::config::UpstreamConfig;
@@ -18,34 +17,17 @@ use crate::error::{
     payload_too_large,
 };
 use crate::headers::{build_request_headers, build_response_headers};
-use crate::path::{decode_and_validate_path, rewrite_path, rewrite_query};
+use crate::path::{decode_and_validate_path, encode_path, rewrite_path, rewrite_query};
 use crate::route::ProxyRoute;
 
-const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'<')
-    .add(b'>')
-    .add(b'`')
-    .add(b'#')
-    .add(b'?')
-    .add(b'{')
-    .add(b'}')
-    .add(b'%')
-    .add(b'\\')
-    .add(b'^')
-    .add(b'|')
-    .add(b'[')
-    .add(b']');
-
-fn content_length(headers: &HeaderMap) -> Option<u64> {
+pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
-fn raw_client_host(headers: &HeaderMap, uri: &Uri) -> String {
+pub(crate) fn raw_client_host(headers: &HeaderMap, uri: &Uri) -> String {
     headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -57,7 +39,7 @@ fn raw_client_host(headers: &HeaderMap, uri: &Uri) -> String {
 
 fn build_upstream_uri(upstream: &UpstreamConfig, path: &str, query: &str) -> Option<Uri> {
     let origin = upstream.url.origin().ascii_serialization();
-    let mut target = format!("{origin}{}", utf8_percent_encode(path, PATH_ENCODE_SET));
+    let mut target = format!("{origin}{}", encode_path(path));
     if !query.is_empty() {
         target.push('?');
         target.push_str(query);

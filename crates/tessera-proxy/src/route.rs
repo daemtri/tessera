@@ -12,6 +12,7 @@ use crate::config::ProxyConfig;
 use crate::error;
 use crate::forward;
 use crate::headers;
+use crate::upgrade;
 
 pub struct ProxyRoute {
     pub(crate) site_id: String,
@@ -41,7 +42,7 @@ impl ProxyRoute {
             if !self.config.websocket {
                 return error::upgrade_required();
             }
-            return error::error_response(&self.config.error_response);
+            return upgrade::handle_upgrade(self, req, peer_ip).await;
         }
         forward::handle_normal(self, req, peer_ip).await
     }

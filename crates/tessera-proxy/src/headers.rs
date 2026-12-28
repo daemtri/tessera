@@ -172,3 +172,20 @@ pub(crate) fn build_response_headers(
     apply_header_rules(&mut headers, rules);
     headers
 }
+
+pub(crate) fn build_upgrade_response_headers(
+    incoming: &HeaderMap,
+    rules: &HeaderRules,
+) -> HeaderMap {
+    let original_upgrade = incoming.get(header::UPGRADE).cloned();
+    let mut headers = incoming.clone();
+    strip_hop_by_hop(&mut headers, true);
+    apply_header_rules(&mut headers, rules);
+    if !headers.contains_key(header::UPGRADE)
+        && let Some(value) = original_upgrade
+    {
+        headers.insert(header::UPGRADE, value);
+    }
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers
+}
