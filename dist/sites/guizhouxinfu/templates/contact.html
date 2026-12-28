@@ -22,7 +22,7 @@
       <div class="page-hero-side reveal" style="--delay:.08s">
         <p>无论您已经有一份详细的需求清单，还是只有一个模糊的念头，都欢迎先和我们聊聊。我们会认真听完，再给出务实的建议。</p>
         <div class="page-hero-chips">
-          <span>即时校验</span><span>不保存留言</span><span>到访请提前联系</span>
+          <span>即时校验</span><span>仅用于业务沟通</span><span>到访请提前联系</span>
         </div>
       </div>
     </div>
@@ -50,11 +50,11 @@
           </li>
           <li>
             <span class="ci-icon"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-send"></use></svg></span>
-            <div><span class="ci-label">咨询方式</span><p>右侧表单仅用于提交时的即时格式校验，不会保存留言；如需联系，请前往办公地址或联系负责人。</p></div>
+            <div><span class="ci-label">咨询方式</span><p>右侧表单提交后会安全保存您的咨询内容，仅用于与您沟通本次需求；保存期限为 1 年，到期自动删除。</p></div>
           </li>
         </ul>
         <a class="btn btn--light" href="{{.MapURL}}" target="_blank" rel="noopener noreferrer">在地图中查看<svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-up-right"></use></svg></a>
-        <p class="contact-tip"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>如计划到访，请直接前往办公地址或联系负责人；在线表单不会保存预约信息。</p>
+        <p class="contact-tip"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>如计划到访，请直接前往办公地址或联系负责人；在线表单仅用于咨询沟通，不用于预约到访。</p>
       </div>
 
       <div class="contact-place-card reveal" style="--delay:.08s">
@@ -79,7 +79,7 @@
       <div class="contact-form-head" id="form-intro">
         <p class="eyebrow">PROJECT INQUIRY / 项目咨询</p>
         <h2>告诉我们，<span class="nowrap"><em>您想解决什么</em>。</span></h2>
-        <p>填写以下信息仅用于提交时的即时校验并获取参考编号，表单内容不会保存，也不会用于后续联系。带 <span class="req">*</span> 的为必填项。</p>
+        <p>填写以下信息用于提交项目咨询。提交后我们会保存您填写的内容，仅用于与您沟通本次需求，保存期限为 1 年，到期自动删除。带 <span class="req">*</span> 的为必填项。</p>
       </div>
 
       <form id="contact-form" class="contact-form" novalidate>
@@ -142,7 +142,7 @@
           <label class="checkbox" for="consent">
             <input id="consent" name="consent" type="checkbox" aria-describedby="err-consent">
             <span class="checkbox-box" aria-hidden="true"><svg class="icon"><use href="/static/img/icons.svg#i-check"></use></svg></span>
-            <span class="checkbox-text">我已阅读<a href="/privacy">《隐私说明》</a>，知悉表单内容仅用于提交时的即时校验，不会保存或用于其他用途。</span>
+            <span class="checkbox-text">我已阅读<a href="/privacy">《隐私说明》</a>，同意我们为回应本次咨询保存并使用我填写的联系信息，知悉相关信息保存期限为 1 年，到期自动删除。</span>
           </label>
           <p class="field-error" id="err-consent" data-error-for="consent"></p>
         </div>
@@ -152,7 +152,7 @@
             <span class="submit-label">提交需求</span>
             <svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-send"></use></svg>
           </button>
-          <p class="form-privacy"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-shield"></use></svg>表单内容仅用于提交时的即时校验处理，不会保存或用于其他用途。</p>
+          <p class="form-privacy"><svg class="icon" aria-hidden="true"><use href="/static/img/icons.svg#i-shield"></use></svg>表单内容会安全保存并仅用于与您沟通本次咨询，保存期限为 1 年，到期自动删除；您可通过办公地址或负责人要求查阅、更正或删除。</p>
         </div>
 
         <div class="form-status" id="form-status" role="status" aria-live="polite" hidden></div>
@@ -162,9 +162,9 @@
         <div class="success-icon" aria-hidden="true">
           <svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#122C25"/><circle cx="36" cy="26" r="7" fill="#E2643C"/><path d="M18 42c6-8 11-11 15-11s8.5 2.8 14 11" fill="none" stroke="#F4EFE5" stroke-width="3.6" stroke-linecap="round"/></svg>
         </div>
-        <p class="eyebrow">VALIDATION PASSED / 校验通过</p>
-        <h2>谢谢您的填写，<br>表单已<em>校验通过</em>。</h2>
-        <p class="success-text">本次内容仅用于提交时的即时校验，不会保存；请记录下方参考编号。如需进一步沟通或到访，请通过本页办公地址或负责人联系。</p>
+        <p class="eyebrow">SUBMITTED / 提交成功</p>
+        <h2>谢谢您的填写，<br>咨询已<em>提交成功</em>。</h2>
+        <p class="success-text">我们已收到并保存您的咨询信息，仅用于与您沟通本次需求；保存期限为 1 年，到期自动删除。请记录下方参考编号；如需查阅、更正或删除信息，请通过本页办公地址或负责人联系。</p>
         <div class="success-ref">
           <span>本次参考编号</span>
           <strong id="success-ref">XF-00000000-000000</strong>
@@ -200,7 +200,7 @@
       </details>
       <details class="faq-item">
         <summary>提交表单后会发生什么？<span class="faq-plus" aria-hidden="true"></span></summary>
-        <div class="faq-answer"><p>表单内容仅用于提交时的即时校验并生成参考编号，不会保存，也不会通过您填写的联系方式与您联系。如需沟通，请通过办公地址或负责人联系。</p></div>
+        <div class="faq-answer"><p>表单内容会保存到我们的数据库中，仅用于与您沟通本次咨询，不会用于无关用途；保存期限为 1 年，到期自动删除。您可通过办公地址或负责人要求查阅、更正或删除。</p></div>
       </details>
     </div>
   </div>

@@ -40,14 +40,14 @@ exports.scope = page("scope.html", {
 
 exports.contact = page("contact.html", {
   Title: "联系我们 · 馨抚科技",
-  Desc: "联系馨抚科技：办公地址位于贵阳市南明区太慈桥街道中国铁建国际城，在线表单仅用于提交时的即时校验，不保存留言。",
+  Desc: "联系馨抚科技：办公地址位于贵阳市南明区太慈桥街道中国铁建国际城，在线表单提交后保存咨询内容用于业务沟通，保存期限为 1 年。",
   BodyClass: "page-contact",
   JSONLD: ORG_JSONLD
 });
 
 exports.privacy = page("privacy.html", {
   Title: "隐私说明 · 馨抚科技",
-  Desc: "馨抚科技官网隐私说明：表单内容仅用于提交时的即时校验，不会保存或用于其他用途。",
+  Desc: "馨抚科技官网隐私说明：说明联系表单信息的收集范围、使用目的、保存期限（1 年，到期自动删除）及您的查阅、更正、删除权利。",
   BodyClass: "page-privacy",
   JSONLD: ORG_JSONLD
 });

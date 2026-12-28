@@ -6,7 +6,7 @@
   ],
   "default": true,
   "base_url": "https://guizhouxinfu.com",
-  "asset_version": "922b887707",
+  "asset_version": "6f840484fd",
   "data": {
     "BrandChars": [
       {
@@ -490,5 +490,13 @@
         "Title": "合规透明"
       }
     ]
+  },
+  "database": {
+    "driver": "sqlite",
+    "dsn_env": "XINFU_DB_DSN",
+    "max_open_conns": 10,
+    "max_idle_conns": 5,
+    "conn_max_lifetime": "30m",
+    "conn_max_idle_time": "5m"
   }
 }
