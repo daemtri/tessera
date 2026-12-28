@@ -1,5 +1,6 @@
 //! Built-in CommonJS modules and shared JS option/error helpers.
 
+pub(crate) mod crypto;
 pub(crate) mod encoding;
 pub(crate) mod hash;
 
@@ -26,6 +27,7 @@ pub(crate) fn error(message: &str) -> JsError {
 /// Load a built-in module by its bare name.
 pub(crate) fn load(name: &str, context: &mut Context) -> JsResult<JsValue> {
     match name {
+        "crypto" => crypto::build(context),
         "hash" => hash::build(context),
         _ => Err(error("unknown builtin module")),
     }
