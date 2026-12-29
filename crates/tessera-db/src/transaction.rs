@@ -10,7 +10,9 @@ use crate::postgres::{PgFactory, postgres_execute_on, postgres_query_on};
 use crate::query::{
     DbMode, DbOperationSpec, DriverKind, SqlStatement, render_create_rows, render_operation,
 };
-use crate::sqlite::{SqliteFactory, map_turso_error, sqlite_execute_on, sqlite_query_on};
+use crate::sqlite::{
+    SqliteFactory, map_turso_error, sqlite_execute_on_cancellable, sqlite_query_on_cancellable,
+};
 use crate::sqlx_common::classify_sqlx_error;
 use serde_json::{Value as JsonValue, json};
 use sqlx::Connection as SqlxConnection;
@@ -427,18 +429,41 @@ fn prepare_tx_plan(driver: DriverKind, spec: &DbOperationSpec) -> Result<TxPlan,
     })
 }
 
+fn sqlite_tx_cancel_check(
+    cancel: &CancellationToken,
+    command_cancel: &CancellationToken,
+) -> impl Fn() -> bool + Send + Sync + 'static {
+    let cancel = cancel.clone();
+    let command_cancel = command_cancel.clone();
+    move || cancel.is_cancelled() || command_cancel.is_cancelled()
+}
+
 async fn sqlite_tx_spec(
     transaction: &turso::Connection,
     spec: &DbOperationSpec,
+    cancel: &CancellationToken,
+    command_cancel: &CancellationToken,
 ) -> Result<JsonValue, DbError> {
     match prepare_tx_plan(DriverKind::Sqlite, spec)? {
         TxPlan::Single { kind, statement } => {
             let result = match kind {
                 StatementKind::Query => StatementResult::Rows(
-                    sqlite_query_on(transaction, &statement.sql, &statement.params).await?,
+                    sqlite_query_on_cancellable(
+                        transaction,
+                        &statement.sql,
+                        &statement.params,
+                        sqlite_tx_cancel_check(cancel, command_cancel),
+                    )
+                    .await?,
                 ),
                 StatementKind::Execute => StatementResult::Affected(
-                    sqlite_execute_on(transaction, &statement.sql, &statement.params).await?,
+                    sqlite_execute_on_cancellable(
+                        transaction,
+                        &statement.sql,
+                        &statement.params,
+                        sqlite_tx_cancel_check(cancel, command_cancel),
+                    )
+                    .await?,
                 ),
             };
             check_result_size(convert_result(spec, result)?)
@@ -446,7 +471,13 @@ async fn sqlite_tx_spec(
         TxPlan::CreateBatch(statements) => {
             let mut total = 0u64;
             for statement in &statements {
-                total += sqlite_execute_on(transaction, &statement.sql, &statement.params).await?;
+                total += sqlite_execute_on_cancellable(
+                    transaction,
+                    &statement.sql,
+                    &statement.params,
+                    sqlite_tx_cancel_check(cancel, command_cancel),
+                )
+                .await?;
             }
             Ok(json!({ "rowsAffected": total }))
         }
@@ -670,7 +701,7 @@ async fn run_sqlite_transaction(
                             biased;
                             _ = cancel.cancelled() => Err(DbErrorKind::Canceled.into()),
                             _ = cmd_cancel.cancelled() => Err(DbErrorKind::Canceled.into()),
-                            result = sqlite_tx_spec(&transaction, &spec) => result,
+                            result = sqlite_tx_spec(&transaction, &spec, &cancel, &cmd_cancel) => result,
                         };
                         let cancelled = cancel.is_cancelled() || cmd_cancel.is_cancelled();
                         let _ = reply.send(result);

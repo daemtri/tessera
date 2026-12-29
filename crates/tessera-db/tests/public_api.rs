@@ -315,6 +315,52 @@ async fn transactions_commit_rollback_cancel_and_closed_errors() {
     assert!(rows.iter().all(|row| row["id"] != json!("canceled-row")));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_sqlite_query_is_interrupted_by_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slow.db");
+    let manager = std::sync::Arc::new(manager(sqlite_config("main", &path)));
+    let setup_cancel = CancellationToken::new();
+    manager
+        .exec(
+            None,
+            DbMode::Auto,
+            "CREATE TABLE items (id TEXT PRIMARY KEY)",
+            vec![],
+            &setup_cancel,
+        )
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let worker = manager.clone();
+    let worker_cancel = cancel.clone();
+    let slow_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 60000) SELECT abs(CASE WHEN x = 60000 THEN -9223372036854775808 ELSE x END) FROM cnt";
+    let started = std::time::Instant::now();
+    let task = tokio::spawn(async move {
+        worker
+            .query(None, DbMode::Auto, slow_sql, vec![], &worker_cancel)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("interrupted sqlite query must stop promptly")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind, DbErrorKind::Canceled);
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "elapsed: {:?}",
+        started.elapsed()
+    );
+    let ok = manager
+        .query(None, DbMode::Auto, "SELECT 1 AS ok", vec![], &setup_cancel)
+        .await
+        .unwrap();
+    assert_eq!(ok[0]["ok"], json!(1));
+}
+
 #[test]
 fn config_debug_redacts_dsn() {
     let cfg = DatabaseConfig {

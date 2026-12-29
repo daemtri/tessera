@@ -1015,6 +1015,165 @@ fn file_dsn(path: &Path) -> String {
     }
 
     #[tokio::test]
+    async fn read_mode_query_rejects_writes_without_and_with_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("read_primary.db");
+        let read = dir.path().join("read_replica.db");
+        seed_read_fixture(&primary).await;
+        seed_read_fixture(&read).await;
+        let manager = make_manager(vec![db_config(
+            "main",
+            &file_dsn(&primary),
+            vec![],
+            true,
+        )]);
+        let cancel = CancellationToken::new();
+        let err = manager
+            .query(
+                None,
+                DbMode::Read,
+                "DELETE FROM read_items",
+                vec![],
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, DbErrorKind::ReadOnlyWrite);
+        assert_eq!(
+            manager
+                .query(None, DbMode::Auto, "SELECT id FROM read_items", vec![], &cancel)
+                .await
+                .unwrap()[0]["id"],
+            json!("a")
+        );
+
+        let manager = make_manager(vec![db_config(
+            "main",
+            &file_dsn(&primary),
+            vec![file_dsn(&read)],
+            true,
+        )]);
+        let err = manager
+            .query(
+                Some("main"),
+                DbMode::Read,
+                "DELETE FROM read_items",
+                vec![],
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, DbErrorKind::ReadOnlyWrite);
+        assert_eq!(
+            manager
+                .query(
+                    Some("main"),
+                    DbMode::Write,
+                    "SELECT id FROM read_items",
+                    vec![],
+                    &cancel
+                )
+                .await
+                .unwrap()[0]["id"],
+            json!("a")
+        );
+    }
+
+    async fn seed_read_fixture(path: &Path) {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE read_items (id TEXT PRIMARY KEY)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute("INSERT INTO read_items (id) VALUES ('a')", ())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_manager_cancels_active_transaction_and_releases_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("drop_manager.db");
+        let manager = make_manager(vec![db_config(
+            "main",
+            &format!("{}?_pragma=busy_timeout(100)", file_dsn(&primary)),
+            vec![],
+            true,
+        )]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE items (id TEXT PRIMARY KEY)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let tx = manager.allocate_tx_id();
+        manager
+            .begin_transaction("main", tx, 1, &cancel)
+            .await
+            .unwrap();
+        manager
+            .transaction_operation(
+                tx,
+                &exec_with_args("INSERT INTO items (id) VALUES (?)", vec![json!("ghost")]),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        drop(manager);
+
+        let new_manager = make_manager(vec![db_config(
+            "main",
+            &format!("{}?_pragma=busy_timeout(100)", file_dsn(&primary)),
+            vec![],
+            true,
+        )]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let insert_cancel = CancellationToken::new();
+            match new_manager
+                .exec(
+                    None,
+                    DbMode::Auto,
+                    "INSERT INTO items (id) VALUES ('after')",
+                    vec![],
+                    &insert_cancel,
+                )
+                .await
+            {
+                Ok(1) => break,
+                Ok(other) => panic!("unexpected affected rows: {other}"),
+                Err(err) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "active transaction lock was not released after manager drop: {err}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        let rows = new_manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &find("items"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, json!([{"id": "after"}]));
+    }
+
+    #[tokio::test]
     async fn in_flight_limit_rejects_65th_operation_without_queueing() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("limit.db");

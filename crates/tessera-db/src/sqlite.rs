@@ -182,6 +182,7 @@ pub(crate) fn map_turso_error(err: turso::Error) -> DbError {
     match err {
         turso::Error::Constraint(_) => DbErrorKind::ConstraintViolation.into(),
         turso::Error::Readonly(_) => DbErrorKind::ReadOnlyWrite.into(),
+        turso::Error::Interrupt(_) => DbErrorKind::Canceled.into(),
         other => {
             let text = other.to_string().to_ascii_lowercase();
             if text.contains("readonly")
@@ -207,11 +208,38 @@ fn to_turso_value(value: &DbValue) -> TursoValue {
     }
 }
 
-pub(crate) async fn sqlite_query_on(
+struct ProgressGuard {
+    conn: Connection,
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        let _ = self.conn.set_progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+fn install_progress_handler<F>(
+    conn: &Connection,
+    is_cancelled: F,
+) -> Result<ProgressGuard, DbError>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    conn.set_progress_handler(1000, Some(is_cancelled))
+        .map_err(map_turso_error)?;
+    Ok(ProgressGuard { conn: conn.clone() })
+}
+
+pub(crate) async fn sqlite_query_on_cancellable<F>(
     conn: &Connection,
     sql: &str,
     params: &[DbValue],
-) -> Result<Vec<Map<String, JsonValue>>, DbError> {
+    is_cancelled: F,
+) -> Result<Vec<Map<String, JsonValue>>, DbError>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    let _progress = install_progress_handler(conn, is_cancelled)?;
     let values = params.iter().map(to_turso_value).collect::<Vec<_>>();
     let mut rows = conn
         .query(sql, values)
@@ -237,25 +265,64 @@ pub(crate) async fn sqlite_query_on(
     Ok(out)
 }
 
-pub(crate) async fn sqlite_execute_on(
+pub(crate) async fn sqlite_execute_on_cancellable<F>(
     conn: &Connection,
     sql: &str,
     params: &[DbValue],
-) -> Result<u64, DbError> {
+    is_cancelled: F,
+) -> Result<u64, DbError>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    let _progress = install_progress_handler(conn, is_cancelled)?;
     let values = params.iter().map(to_turso_value).collect::<Vec<_>>();
     conn.execute(sql, values)
         .await
         .map_err(map_turso_error)
 }
 
+pub(crate) async fn sqlite_execute_on(
+    conn: &Connection,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<u64, DbError> {
+    sqlite_execute_on_cancellable(conn, sql, params, || false).await
+}
+
+pub(crate) async fn sqlite_query_cancellable<F>(
+    conn: &mut SqliteConn,
+    sql: &str,
+    params: &[DbValue],
+    is_cancelled: F,
+) -> Result<Vec<Map<String, JsonValue>>, DbError>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    sqlite_query_on_cancellable(&conn.connection, sql, params, is_cancelled).await
+}
+
+pub(crate) async fn sqlite_execute_cancellable<F>(
+    conn: &mut SqliteConn,
+    sql: &str,
+    params: &[DbValue],
+    is_cancelled: F,
+) -> Result<u64, DbError>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    sqlite_execute_on_cancellable(&conn.connection, sql, params, is_cancelled).await
+}
+
+#[cfg(test)]
 pub(crate) async fn sqlite_query(
     conn: &mut SqliteConn,
     sql: &str,
     params: &[DbValue],
 ) -> Result<Vec<Map<String, JsonValue>>, DbError> {
-    sqlite_query_on(&conn.connection, sql, params).await
+    sqlite_query_on_cancellable(&conn.connection, sql, params, || false).await
 }
 
+#[cfg(test)]
 pub(crate) async fn sqlite_execute(
     conn: &mut SqliteConn,
     sql: &str,

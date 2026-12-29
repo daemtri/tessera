@@ -1,7 +1,7 @@
 //! Host implementation of the `tessera:database@0.1.0` WIT interface.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value as JsonValue};
 use tessera_db::{
@@ -25,28 +25,11 @@ mod bindings {
 
 use bindings::tessera::database::database as wit;
 
-/// Shared multi-threaded runtime for database futures so slow drivers never
-/// block the per-site Wasmtime current-thread runtime or its timeout timer.
-pub(crate) fn database_runtime() -> Result<&'static tokio::runtime::Runtime, ()> {
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
-    match RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("tessera-wasm-db")
-            .build()
-            .map_err(|_| ())
-    }) {
-        Ok(runtime) => Ok(runtime),
-        Err(()) => Err(()),
-    }
-}
-
 async fn run_db_future<T: Send + 'static>(
+    runtime: tokio::runtime::Handle,
     future: impl Future<Output = Result<T, DbError>> + Send + 'static,
     cancel: &CancellationToken,
 ) -> Result<T, wit::Error> {
-    let runtime = database_runtime().map_err(|()| wit::Error::OperationFailed)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     runtime.spawn(async move {
         let _ = tx.send(future.await);
@@ -306,6 +289,7 @@ impl wit::HostConnection for DatabaseView<'_> {
         let cancel = self.cancel.clone();
         let select_cancel = self.cancel.clone();
         let rows = run_db_future(
+            self.databases.runtime_handle(),
             async move { manager.query(Some(&name), mode, &sql, params, &cancel).await },
             &select_cancel,
         )
@@ -325,6 +309,7 @@ impl wit::HostConnection for DatabaseView<'_> {
         let cancel = self.cancel.clone();
         let select_cancel = self.cancel.clone();
         run_db_future(
+            self.databases.runtime_handle(),
             async move { manager.exec(Some(&name), mode, &sql, params, &cancel).await },
             &select_cancel,
         )

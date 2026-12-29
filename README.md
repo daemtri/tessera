@@ -669,11 +669,11 @@ mounts = [
 Wasm 站点复用站点现有的 `[databases.<name>]` 配置（`sqlite` / `mysql` / `postgres`），与 JS 站点共享公共 `tessera-db` 运行时的驱动、连接池、读写分离、事务和限制；DSN 只存在于宿主配置中，不进入 Wasm 内存、`wasi:config/store`、错误或日志。Wasm 侧不提供 JS 的链式 `table` 查询构建器，接口为 SQL + 事务级：
 
 - `open(name: option<string>, mode: mode) -> result<connection, error>`：`name = none` 打开默认连接，`some("x")` 打开命名连接；`mode` 为 `auto` / `read` / `write`。未配置默认连接返回 `no-default-connection`，名称不存在返回 `not-found`。
-- `connection.query(sql, params)`：读路径；`auto` 模式优先轮询 `read_dsns` 读副本，失败回退主库；`write` 强制主库。`connection.exec(sql, params)`：写/DDL 路径，返回受影响行数；`read` 模式返回 `read-only-connection`。
+- `connection.query(sql, params)`：读路径；`auto` 模式优先轮询 `read_dsns` 读副本，失败回退主库；`write` 强制主库；`read` 模式在只读连接/只读会话上执行，任何写语句（包括通过 `query` 提交的 DML）返回 `read-only-connection`。`connection.exec(sql, params)`：写/DDL 路径，返回受影响行数；`read` 模式返回 `read-only-connection`。
 - `connection.begin-transaction() -> result<transaction, error>`：每个连接资源同时最多一个活动事务，重复开启返回 `nested-transaction`，`read` 模式返回 `read-only-transaction`。`transaction` 提供 `query` / `exec` / `commit` / `rollback`，事务内固定走主库；`commit`/`rollback` 后继续操作返回 `transaction-closed`；事务资源被 drop 或实例销毁时自动回滚。
 - 强类型值：参数支持 `null`、`boolean`、`integer`（s64）、`float`（有限值）、`text`；`json` 或非有限浮点参数返回 `unsupported-value`。结果沿用 JS 转换规则：安全整数为 `integer`，超出安全范围的整数、decimal、日期时间、BLOB（UTF-8 lossy）为 `text`，JSON/JSONB 数组或对象为 `json`（紧凑 JSON 文本）。
 - 限制：每站点最多 64 个在途数据库操作（`too-many-requests`，不排队），单次查询结果不超过 16 MiB（`result-too-large`）；错误只返回固定 `error` variant，不含 DSN、SQL、参数、行内容或驱动原始文本。
-- 生命周期与取消：每个 Wasm 站点 worker 持有一个 `DatabaseManager`，连接池在组件实例因 trap/超时/失败重建后复用；请求受 `runtime_timeout` 约束，超时/失败/实例销毁会取消进行中的操作并回滚未提交事务。连接资源可跨请求复用，但实例重建后资源表清空，guest 需重新 `open`。
+- 生命周期与取消：每个 Wasm 站点 worker 持有独立的数据库执行运行时与 `DatabaseManager`，连接池在组件实例因 trap/超时/失败重建后复用；请求受 `runtime_timeout` 约束，超时/失败/实例销毁会取消进行中的操作（SQLite 通过进度回调中断慢查询）并回滚未提交事务。连接资源可跨请求复用，但实例重建后资源表清空，guest 需重新 `open`。
 - 测试边界：SQLite 使用真实文件集成测试；MySQL/PostgreSQL 由共享 `tessera-db` 驱动编译与单元测试覆盖，真实外部数据库联调不在本轮范围。
 
 最小 guest 示例（`wit-bindgen`）：

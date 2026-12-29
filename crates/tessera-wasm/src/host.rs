@@ -580,12 +580,17 @@ fn run_worker(
             return;
         }
     };
-    let db_runtime = match crate::database::database_runtime() {
+    let db_runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .thread_name(format!("tessera-wasm-db-{}", config.site_id))
+        .build()
+    {
         Ok(runtime) => runtime,
-        Err(()) => {
-            let _ = init_tx.send(Err(WasmError::Runtime(
-                "failed to create wasm database runtime".to_string(),
-            )));
+        Err(err) => {
+            let _ = init_tx.send(Err(WasmError::Runtime(format!(
+                "failed to create wasm database runtime: {err}"
+            ))));
             return;
         }
     };
@@ -636,6 +641,8 @@ fn run_worker(
         }
     }
     drop(loaded);
+    drop(databases);
+    drop(db_runtime);
 }
 
 fn process_request(

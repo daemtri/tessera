@@ -68,6 +68,26 @@ fn assert_ok(body: &str, uri: &str) {
     assert_eq!(body, "ok", "{uri}");
 }
 
+async fn db_call_eventually(
+    runtime: &std::sync::Arc<dyn tessera_runtime::SiteRuntime>,
+    uri: &str,
+    body: &str,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match runtime.handle(post(uri, body)).await {
+            Ok(resp) => {
+                assert_eq!(resp.status, StatusCode::OK, "{uri}");
+                return String::from_utf8_lossy(&resp.body).into_owned();
+            }
+            Err(RuntimeError::Timeout) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("{uri}: {err:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn sqlite_crud_connections_modes_and_value_mapping() {
     let dir = tempfile::tempdir().unwrap();
@@ -163,6 +183,14 @@ async fn sqlite_crud_connections_modes_and_value_mapping() {
     assert_eq!(
         db_call(&runtime, "/db-exec?slot=ro", "DELETE FROM items").await,
         "err:read-only-connection"
+    );
+    assert_eq!(
+        db_call(&runtime, "/db-query?slot=ro", "DELETE FROM items").await,
+        "err:read-only-connection"
+    );
+    assert_eq!(
+        db_call(&runtime, "/db-query?slot=ro", "SELECT id FROM items").await,
+        "id=text:a"
     );
     assert_eq!(
         db_call(&runtime, "/db-begin?slot=ro&tx=rotx", "").await,
@@ -451,6 +479,24 @@ async fn transactions_lifecycle_and_errors() {
         assert!(Instant::now() < deadline, "drop rollback pending: {rows}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(
+        db_call(
+            &runtime,
+            "/db-exec?slot=main",
+            "INSERT INTO items (id) VALUES ('probe_drop')"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        db_call(
+            &runtime,
+            "/db-exec?slot=main",
+            "DELETE FROM items WHERE id = 'probe_drop'"
+        )
+        .await,
+        "1"
+    );
 
     // nested transaction rejected
     assert_ok(
@@ -546,6 +592,24 @@ async fn transactions_lifecycle_and_errors() {
         db_call(&runtime, "/db-query?slot=main", "SELECT id FROM items").await,
         "id=text:a\nid=text:f"
     );
+    assert_eq!(
+        db_call(
+            &runtime,
+            "/db-exec?slot=main",
+            "INSERT INTO items (id) VALUES ('probe_trap')"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        db_call(
+            &runtime,
+            "/db-exec?slot=main",
+            "DELETE FROM items WHERE id = 'probe_trap'"
+        )
+        .await,
+        "1"
+    );
     runtime.shutdown();
 }
 
@@ -555,8 +619,6 @@ async fn timeout_cancels_inflight_db_work_and_rolls_back() {
     let site = dir.path().join("site");
     write_fixture(&site);
     let path = dir.path().join("timeout.db");
-    let read_path = dir.path().join("timeout_read.db");
-    seed_db(&read_path, &["CREATE TABLE dummy (x INTEGER)"]).await;
     let dsn = format!(
         "file:{}?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)",
         path.display()
@@ -564,12 +626,7 @@ async fn timeout_cancels_inflight_db_work_and_rolls_back() {
     let runtime = tessera_wasm::spawn_wasm_runtime(cfg_with_dbs(
         &site,
         150,
-        vec![db_config(
-            "main",
-            &dsn,
-            vec![format!("file:{}", read_path.display())],
-            true,
-        )],
+        vec![db_config("main", &dsn, vec![], true)],
     ))
     .unwrap();
     assert_ok(&db_call(&runtime, "/db-open?slot=main", "").await, "open");
@@ -596,17 +653,17 @@ async fn timeout_cancels_inflight_db_work_and_rolls_back() {
         started.elapsed()
     );
     assert_ok(
-        &db_call(&runtime, "/db-open?slot=write&name=main&mode=write", "").await,
-        "reopen write",
+        &db_call_eventually(&runtime, "/db-open?slot=main", "").await,
+        "reopen",
     );
     assert_eq!(
-        db_call(&runtime, "/db-query?slot=write", "SELECT 1 AS ok").await,
+        db_call_eventually(&runtime, "/db-query?slot=main", "SELECT 1 AS ok").await,
         "ok=int:1"
     );
 
-    // timeout while a transaction is open rolls it back
+    // timeout while a transaction is open rolls it back and releases the lock
     assert_ok(
-        &db_call(&runtime, "/db-begin?slot=write&tx=tx_timeout", "").await,
+        &db_call(&runtime, "/db-begin?slot=main&tx=tx_timeout", "").await,
         "begin",
     );
     assert_eq!(
@@ -621,17 +678,35 @@ async fn timeout_cancels_inflight_db_work_and_rolls_back() {
     let err = runtime.handle(get("/hang")).await.unwrap_err();
     assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
     assert_ok(
-        &db_call(&runtime, "/db-open?slot=write&name=main&mode=write", "").await,
-        "reopen write",
+        &db_call_eventually(&runtime, "/db-open?slot=main", "").await,
+        "reopen",
     );
     assert_eq!(
-        db_call(&runtime, "/db-query?slot=write", "SELECT id FROM items").await,
+        db_call_eventually(&runtime, "/db-query?slot=main", "SELECT id FROM items").await,
         ""
     );
+    assert_eq!(
+        db_call_eventually(
+            &runtime,
+            "/db-exec?slot=main",
+            "INSERT INTO items (id) VALUES ('probe_timeout')"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        db_call_eventually(
+            &runtime,
+            "/db-exec?slot=main",
+            "DELETE FROM items WHERE id = 'probe_timeout'"
+        )
+        .await,
+        "1"
+    );
 
-    // timeout during a transaction query closes the transaction
+    // timeout during a transaction query closes the transaction and rolls back
     assert_ok(
-        &db_call(&runtime, "/db-begin?slot=write&tx=tx_slow", "").await,
+        &db_call(&runtime, "/db-begin?slot=main&tx=tx_slow", "").await,
         "begin",
     );
     assert_eq!(
@@ -643,21 +718,42 @@ async fn timeout_cancels_inflight_db_work_and_rolls_back() {
         .await,
         "1"
     );
+    let started = Instant::now();
     let err = runtime
         .handle(post("/db-tx-query?tx=tx_slow", slow_sql))
         .await
         .unwrap_err();
     assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
-    // Wait for the canceled primary query to release the SQLite engine, then
-    // verify the transaction was rolled back rather than committed.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "elapsed: {:?}",
+        started.elapsed()
+    );
     assert_ok(
-        &db_call(&runtime, "/db-open?slot=write&name=main&mode=write", "").await,
-        "reopen write",
+        &db_call_eventually(&runtime, "/db-open?slot=main", "").await,
+        "reopen",
     );
     assert_eq!(
-        db_call(&runtime, "/db-query?slot=write", "SELECT id FROM items").await,
+        db_call_eventually(&runtime, "/db-query?slot=main", "SELECT id FROM items").await,
         ""
+    );
+    assert_eq!(
+        db_call_eventually(
+            &runtime,
+            "/db-exec?slot=main",
+            "INSERT INTO items (id) VALUES ('probe_slow')"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        db_call_eventually(
+            &runtime,
+            "/db-exec?slot=main",
+            "DELETE FROM items WHERE id = 'probe_slow'"
+        )
+        .await,
+        "1"
     );
     runtime.shutdown();
 }

@@ -12,7 +12,8 @@ use crate::query::{
     DbMode, DbOperationSpec, DriverKind, SqlStatement, render_create_rows, render_operation,
 };
 use crate::sqlite::{
-    SqliteFactory, create_sqlite_pool, sqlite_execute, sqlite_query, sqlite_run_insert_batch,
+    SqliteFactory, create_sqlite_pool, sqlite_execute_cancellable, sqlite_query_cancellable,
+    sqlite_run_insert_batch,
 };
 use crate::transaction::TransactionRegistry;
 use crate::value::{DbValue, db_value_to_json_arg};
@@ -155,17 +156,41 @@ impl AcquiredConn {
         &mut self,
         sql: &str,
         params: &[DbValue],
+        cancel: &CancellationToken,
     ) -> Result<Vec<Map<String, JsonValue>>, DbError> {
         match self {
-            Self::Sqlite(conn) => sqlite_query(conn.conn_mut(), sql, params).await,
+            Self::Sqlite(conn) => {
+                let token = cancel.clone();
+                sqlite_query_cancellable(
+                    conn.conn_mut(),
+                    sql,
+                    params,
+                    move || token.is_cancelled(),
+                )
+                .await
+            }
             Self::MySql(conn) => mysql_query(conn.conn_mut(), sql, params).await,
             Self::Postgres(conn) => postgres_query(conn.conn_mut(), sql, params).await,
         }
     }
 
-    async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbError> {
+    async fn execute(
+        &mut self,
+        sql: &str,
+        params: &[DbValue],
+        cancel: &CancellationToken,
+    ) -> Result<u64, DbError> {
         match self {
-            Self::Sqlite(conn) => sqlite_execute(conn.conn_mut(), sql, params).await,
+            Self::Sqlite(conn) => {
+                let token = cancel.clone();
+                sqlite_execute_cancellable(
+                    conn.conn_mut(),
+                    sql,
+                    params,
+                    move || token.is_cancelled(),
+                )
+                .await
+            }
             Self::MySql(conn) => mysql_execute(conn.conn_mut(), sql, params).await,
             Self::Postgres(conn) => postgres_execute(conn.conn_mut(), sql, params).await,
         }
@@ -209,11 +234,11 @@ pub(crate) async fn run_statement(
         let future = async {
             match kind {
                 StatementKind::Query => conn
-                    .query(&statement.sql, &statement.params)
+                    .query(&statement.sql, &statement.params, cancel)
                     .await
                     .map(StatementResult::Rows),
                 StatementKind::Execute => conn
-                    .execute(&statement.sql, &statement.params)
+                    .execute(&statement.sql, &statement.params, cancel)
                     .await
                     .map(StatementResult::Affected),
             }
@@ -240,11 +265,11 @@ pub(crate) async fn run_statement(
 pub(crate) struct ConnectionRuntime {
     pub(crate) driver: Option<DriverKind>,
     pub(crate) write_pool: Option<PoolSlot>,
+    pub(crate) read_only_primary: Option<PoolSlot>,
     pub(crate) read_pools: Vec<PoolSlot>,
     pub(crate) round_robin: AtomicUsize,
 }
 
-#[derive(Clone)]
 pub struct DatabaseManager {
     pub(crate) site_id: String,
     pub(crate) connections: BTreeMap<String, Arc<ConnectionRuntime>>,
@@ -364,22 +389,24 @@ impl DatabaseManager {
                 max_lifetime: config.conn_max_lifetime,
                 max_idle_time: config.conn_max_idle_time,
             };
-            let (write_pool, read_pools) = match driver {
+            let (write_pool, read_only_primary, read_pools) = match driver {
                 Some(kind) => (
                     Some(PoolSlot::new(kind, config.dsn.clone(), false, pool_config)),
+                    Some(PoolSlot::new(kind, config.dsn.clone(), true, pool_config)),
                     config
                         .read_dsns
                         .iter()
                         .map(|dsn| PoolSlot::new(kind, dsn.clone(), true, pool_config))
                         .collect(),
                 ),
-                None => (None, Vec::new()),
+                None => (None, None, Vec::new()),
             };
             connections.insert(
                 name,
                 Arc::new(ConnectionRuntime {
                     driver,
                     write_pool,
+                    read_only_primary,
                     read_pools,
                     round_robin: AtomicUsize::new(0),
                 }),
@@ -410,6 +437,10 @@ impl DatabaseManager {
 
     pub fn default_connection_name(&self) -> Option<String> {
         self.default_name.clone()
+    }
+
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
     }
 
     pub fn resolve_connection_name(&self, connection: Option<&str>) -> Result<String, DbError> {
@@ -486,6 +517,17 @@ impl DatabaseManager {
                     | DbOperationSpec::Pluck { .. }
                     | DbOperationSpec::Raw { .. }
             );
+        let fallback_slot = if mode == DbMode::Read {
+            runtime
+                .read_only_primary
+                .as_ref()
+                .ok_or(DbError::from(DbErrorKind::InvalidConfig))?
+        } else {
+            runtime
+                .write_pool
+                .as_ref()
+                .ok_or(DbError::from(DbErrorKind::InvalidConfig))?
+        };
         let result = if read_route && !runtime.read_pools.is_empty() {
             let start = runtime
                 .round_robin
@@ -507,6 +549,13 @@ impl DatabaseManager {
             if let Some(value) = success {
                 value
             } else {
+                if mode == DbMode::Read
+                    && last_error
+                        .as_ref()
+                        .is_some_and(|err| err.kind == DbErrorKind::ReadOnlyWrite)
+                {
+                    return Err(DbErrorKind::ReadOnlyWrite.into());
+                }
                 let category = last_error.map_or("operation", |err| err.category());
                 tracing::warn!(
                     site = %self.site_id,
@@ -515,18 +564,10 @@ impl DatabaseManager {
                     error = %category,
                     "database read replica failed; falling back to primary"
                 );
-                let primary = runtime
-                    .write_pool
-                    .as_ref()
-                    .ok_or(DbError::from(DbErrorKind::InvalidConfig))?;
-                run_statement(primary, cancel, &statement, kind).await?
+                run_statement(fallback_slot, cancel, &statement, kind).await?
             }
         } else {
-            let primary = runtime
-                .write_pool
-                .as_ref()
-                .ok_or(DbError::from(DbErrorKind::InvalidConfig))?;
-            run_statement(primary, cancel, &statement, kind).await?
+            run_statement(fallback_slot, cancel, &statement, kind).await?
         };
         check_result_size(convert_result(spec, result)?)
     }
@@ -646,3 +687,9 @@ where
 
 #[cfg(test)]
 mod tests;
+
+impl Drop for DatabaseManager {
+    fn drop(&mut self) {
+        self.cancel_all_transactions();
+    }
+}
