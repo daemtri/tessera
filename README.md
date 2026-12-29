@@ -1,6 +1,6 @@
 # Tessera
 
-Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI Preview 2）通过标准 HTTP 入口处理请求（模板与定时任务仅 JS 站点支持）。运行与构建都不依赖 Node.js。
+Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI Preview 2）通过标准 HTTP 入口处理请求（Wasm 站点可选导出定时任务 tick；模板渲染仍仅 JS 站点支持）。运行与构建都不依赖 Node.js。
 
 ## 特性
 
@@ -8,7 +8,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
-- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时。
+- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；可选导出 `tessera:scheduler/handler@0.1.0` 的 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
 - **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
@@ -126,7 +126,7 @@ runtime_timeout = "2s"      # 处理器/定时任务/实例调用超时，10ms�
 apiBase = "https://api.example.com"
 
 [[domains]]
-host = "demo.example.com"   # 精确域名，小写，不支持通配符/IP/端口
+host = "demo.example.com"   # 精确域名或单层通配符（如 *.example.com）；小写，不支持 IP/端口
 # certificate = "website"   # 可选，绑定证书分组
 
 [databases.main]            # 可选；完整字段与行为见“数据库 app.db”
@@ -140,7 +140,8 @@ default = true
 # conn_max_idle_time = "5m" # 默认 5m
 ```
 
-- 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须在 `domains` 中。
+- 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须被 `domains` 中的精确域或单层通配域覆盖。
+- `[[domains]].host` 支持最左侧单层通配符 `*.<base>`（例如 `*.example.com`）。通配符只匹配一个 label：`a.example.com` 命中 `*.example.com`，`example.com` 与 `a.b.example.com` 不命中。匹配优先级为精确 Host > 单层通配符 > `default`；不同站点间精确域重复或通配域重复视为冲突（目录名排序先到先得），精确域可与其他站点的通配域共存且精确优先。泛域名绑定证书分组时作为 SAN 写入，需 DNS-01 验证。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
 - `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），Wasm 站点通过 `tessera:database@0.1.0` 复用同一套 `tessera-db` 运行时；详见下方“数据库 app.db”和“Wasm 站点数据库”。
 - `[certificates.<name>]` 配置自动 SSL 证书分组，结构见下方“证书配置”。
@@ -639,6 +640,7 @@ Wasm 站点的 `site.toml` 可额外配置：
 [wasm]
 max_memory_bytes = 67108864     # 默认 64 MiB
 fuel = 50000000                 # 可选；未设置时不设 fuel 上限（仍受 runtime_timeout 约束）
+schedule_interval = "60s"       # 可选；定时调用组件导出的 scheduler tick，默认关闭；范围 100ms–1h
 
 [wasm.env]                      # 显式注入，不继承宿主环境变量
 APP_ENV = "production"
@@ -663,6 +665,39 @@ mounts = [
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
 - **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
 - **资源限制**：线性内存受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
+
+### Wasm 定时任务（`tessera:scheduler@0.1.0`）
+
+Wasm 站点可通过站点配置 `[wasm] schedule_interval = "60s"`（`100ms`–`1h`，默认关闭）启用周期性后台回调，用于健康检查、清理等无需外部触发的任务：
+
+```wit
+package tessera:scheduler@0.1.0;
+
+interface handler {
+  tick: func(now-ms: u64);
+}
+```
+
+- 组件导出接口名 `tessera:scheduler/handler@0.1.0`，`now-ms` 为 Unix 纪元毫秒时间戳。
+- 导出是可选的：未配置 `schedule_interval` 时，不导出 scheduler 的组件照常加载，即使导出了 `tick` 也不会被调用；配置了 `schedule_interval` 时，组件必须导出正确签名的 `tick(now-ms: u64)`，否则站点加载失败；组件若导出了该接口但签名不符，即使未配置 `schedule_interval` 也会被拒绝。`tessera check --site` 会在配置了 `schedule_interval` 时校验该导出。
+- 调度在站点 worker 线程的事件循环中执行：首次 tick 在一个 `schedule_interval` 之后触发；tick 与 HTTP 请求串行、不并发；每轮先检查 tick 是否到期，因此持续请求不会饿死 tick；错过的周期不补跑，下一次从本次完成后重新计时。
+- 每次 tick 受 `runtime_timeout`、fuel 与 epoch 中断约束；tick 内 trap、超时或失败时记录含 `site` 与错误类别的日志（不记录 guest 错误详情），销毁实例并在下一次请求或 tick 前重建；热重载/下线时旧 worker 停止计时，新 worker 使用新的 `schedule_interval` 重新开始。
+- 最小 guest 导出示例（`wit-bindgen`）：
+
+```rust
+wit_bindgen::generate!({ path: "wit", world: "my-world", generate_all });
+
+struct Component;
+
+impl exports::tessera::scheduler::handler::Guest for Component {
+    fn tick(now_ms: u64) {
+        // 在 worker 中串行执行；可调用 tessera:database、wasi:http 等已链接接口
+        let _ = now_ms;
+    }
+}
+
+export!(Component);
+```
 
 ### Wasm 站点数据库（`tessera:database@0.1.0`）
 
