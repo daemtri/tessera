@@ -35,6 +35,7 @@ rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql", "postgres", "json", "time"] }
 sha2 = { version = "0.10", features = ["oid"] }
 turso.workspace = true
 tessera-proxy = { path = "../tessera-proxy" }
