@@ -1,7 +1,6 @@
 //! `http` built-in module: async outbound HTTP requests bound to site operations.
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use boa_engine::object::builtins::JsArray;
@@ -49,20 +48,6 @@ const TLS_OPTIONS: &[&str] = &[
     "clientCertPem",
     "clientKeyPem",
 ];
-
-fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, ()> {
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
-    match RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("tessera-http")
-            .build()
-            .map_err(|_| ())
-    }) {
-        Ok(runtime) => Ok(runtime),
-        Err(_) => Err(()),
-    }
-}
 
 fn call_http_hook(context: &mut Context, name: &str, args: &[JsValue]) -> JsResult<JsValue> {
     let global = context.global_object().clone();
@@ -636,7 +621,7 @@ fn handle_http(
         tls,
     };
 
-    let runtime = match shared_runtime() {
+    let runtime = match crate::runtime::shared() {
         Ok(runtime) => runtime,
         Err(()) => return Err(error("failed to initialize http runtime")),
     };
