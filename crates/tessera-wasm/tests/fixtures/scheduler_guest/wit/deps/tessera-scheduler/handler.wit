@@ -1,5 +1,5 @@
-package tessera:scheduler@0.1.0;
+﻿package tessera:scheduler@0.1.0;
 
 interface handler {
-  tick: func(now-ms: u64);
+  tick: async func(now-ms: u64);
 }

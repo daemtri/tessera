@@ -1,4 +1,4 @@
-package tessera:database@0.1.0;
+﻿package tessera:database@0.1.0;
 
 interface database {
   enum mode { auto, read, write }
@@ -38,17 +38,17 @@ interface database {
   }
 
   resource transaction {
-    query: func(sql: string, params: list<value>) -> result<list<row>, error>;
-    exec: func(sql: string, params: list<value>) -> result<u64, error>;
-    commit: func() -> result<_, error>;
-    rollback: func() -> result<_, error>;
+    query: async func(sql: string, params: list<value>) -> result<stream<row>, error>;
+    exec: async func(sql: string, params: list<value>) -> result<u64, error>;
+    commit: async func() -> result<_, error>;
+    rollback: async func() -> result<_, error>;
   }
 
   resource connection {
-    query: func(sql: string, params: list<value>) -> result<list<row>, error>;
-    exec: func(sql: string, params: list<value>) -> result<u64, error>;
-    begin-transaction: func() -> result<transaction, error>;
+    query: async func(sql: string, params: list<value>) -> result<stream<row>, error>;
+    exec: async func(sql: string, params: list<value>) -> result<u64, error>;
+    begin-transaction: async func() -> result<transaction, error>;
   }
 
-  open: func(name: option<string>, mode: mode) -> result<connection, error>;
+  open: async func(name: option<string>, mode: mode) -> result<connection, error>;
 }

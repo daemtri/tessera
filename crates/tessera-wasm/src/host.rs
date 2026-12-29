@@ -1,4 +1,4 @@
-//! Shared Wasmtime engine, worker thread and HTTP request/response bridging.
+﻿//! Shared Wasmtime engine, worker thread and HTTP request/response bridging.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,14 +12,12 @@ use http_body_util::BodyExt as _;
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tokio::sync::oneshot;
 use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{Component, Linker, Resource};
+use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::p2 as wasi_p2;
 use wasmtime_wasi_http::WasiHttpView as _;
-use wasmtime_wasi_http::p2::bindings::Proxy;
-use wasmtime_wasi_http::p2::bindings::ProxyPre;
-use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
-use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
+use wasmtime_wasi_http::p3::Request as P3Request;
+use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
 use crate::scheduler::{self, SchedulerExport};
 use crate::shared_kv::{SharedKvHost, SiteKv};
@@ -32,7 +30,7 @@ use tessera_db::DatabaseManager;
 use tokio_util::sync::CancellationToken;
 
 const EPOCH_TICK: Duration = Duration::from_millis(10);
-const INCOMING_HANDLER_INTERFACE: &str = "wasi:http/incoming-handler@";
+const HTTP_HANDLER_INTERFACE: &str = "wasi:http/handler@0.3.0";
 
 static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
 
@@ -40,6 +38,7 @@ fn shared_engine() -> Result<Engine, WasmError> {
     let initialized = ENGINE.get_or_init(|| {
         let mut config = Config::new();
         config.wasm_component_model(true);
+        config.wasm_component_model_async(true);
         config.epoch_interruption(true);
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(|err| format!("{err:#}"))?;
@@ -108,61 +107,48 @@ fn missing_export(message: impl Into<String>) -> WasmError {
     WasmError::MissingExport(message.into())
 }
 
-fn is_incoming_handler_export(name: &str) -> bool {
-    let Some(version) = name.strip_prefix(INCOMING_HANDLER_INTERFACE) else {
-        return false;
-    };
-    let mut parts = version.split('.');
-    if parts.next() != Some("0") || parts.next() != Some("2") {
-        return false;
-    }
-    let Some(patch) = parts.next() else {
-        return false;
-    };
-    parts.next().is_none() && !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn find_incoming_handler(component: &Component, engine: &Engine) -> Option<ComponentItem> {
-    component
-        .component_type()
-        .exports(engine)
-        .find(|(name, _)| is_incoming_handler_export(name))
-        .map(|(_, export)| export.ty)
-}
-
 fn project_handle(
     component: &Component,
     engine: &Engine,
 ) -> Result<wasmtime::component::types::ComponentFunc, WasmError> {
-    let Some(item) = find_incoming_handler(component, engine) else {
-        return Err(missing_export(
-            "component does not export wasi:http/incoming-handler@0.2.<numeric>",
-        ));
+    let component_type = component.component_type();
+    let Some((_, export)) = component_type
+        .exports(engine)
+        .find(|(name, _)| *name == HTTP_HANDLER_INTERFACE)
+    else {
+        return Err(missing_export(format!(
+            "component does not export {HTTP_HANDLER_INTERFACE} (wasi:http/service@0.3.0)"
+        )));
     };
-    let ComponentItem::ComponentInstance(instance) = item else {
-        return Err(missing_export(
-            "wasi:http/incoming-handler export is not an interface instance",
-        ));
+    let ComponentItem::ComponentInstance(instance) = export.ty else {
+        return Err(missing_export(format!(
+            "{HTTP_HANDLER_INTERFACE} export is not an interface instance"
+        )));
     };
     match instance.get_export(engine, "handle") {
         Some(export) => match export.ty {
-            ComponentItem::ComponentFunc(func) => Ok(func),
-            _ => Err(missing_export(
-                "wasi:http/incoming-handler export has a non-function `handle`",
-            )),
+            ComponentItem::ComponentFunc(func) if func.async_() => Ok(func),
+            ComponentItem::ComponentFunc(_) => Err(missing_export(format!(
+                "{HTTP_HANDLER_INTERFACE}::handle must be an async func"
+            ))),
+            _ => Err(missing_export(format!(
+                "{HTTP_HANDLER_INTERFACE} export has a non-function `handle`"
+            ))),
         },
-        None => Err(missing_export(
-            "wasi:http/incoming-handler export is missing callable `handle`",
-        )),
+        None => Err(missing_export(format!(
+            "{HTTP_HANDLER_INTERFACE} export is missing callable `handle`"
+        ))),
     }
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
     let mut linker = Linker::new(engine);
     wasi_p2::add_to_linker_async(&mut linker)
-        .map_err(|err| WasmError::Load(format!("failed to add WASI imports: {err:#}")))?;
-    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
-        .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP imports: {err:#}")))?;
+        .map_err(|err| WasmError::Load(format!("failed to add WASI p2 imports: {err:#}")))?;
+    wasmtime_wasi::p3::add_to_linker(&mut linker)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI p3 imports: {err:#}")))?;
+    wasmtime_wasi_http::p3::add_to_linker(&mut linker)
+        .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP p3 imports: {err:#}")))?;
     wasmtime_wasi_config::add_to_linker(&mut linker, config_view)
         .map_err(|err| WasmError::Load(format!("failed to add WASI config imports: {err:#}")))?;
     wasmtime_wasi_keyvalue::add_to_linker(&mut linker, keyvalue_view).map_err(|err| {
@@ -189,29 +175,15 @@ fn validate_exports(
     let has_scheduler = scheduler::validate_scheduler_export(&instance_pre, component, engine)?;
     if require_scheduler && !has_scheduler {
         return Err(missing_export(
-            "component must export tessera:scheduler/handler@0.1.0 with tick(now-ms: u64) when wasm.schedule_interval is configured",
+            "component must export tessera:scheduler/handler@0.1.0 with async tick(now-ms: u64) when wasm.schedule_interval is configured",
         ));
     }
-    let handle = project_handle(component, engine)?;
-    let pre = ProxyPre::<HostState>::new(instance_pre).map_err(|err| {
+    project_handle(component, engine)?;
+    ServicePre::<HostState>::new(instance_pre).map_err(|err| {
         missing_export(format!(
-            "component does not satisfy wasi:http/proxy ABI: {err:#}"
+            "component does not satisfy wasi:http/service@0.3.0 ABI: {err:#}"
         ))
     })?;
-    // Type-check the exported `handle` against the exact signature the host
-    // bindings expect, so offline `check` agrees with instantiation.
-    use wasmtime_wasi_http::p2::bindings::exports::wasi::http::incoming_handler::{
-        IncomingRequest, ResponseOutparam,
-    };
-    handle
-        .typecheck::<(Resource<IncomingRequest>, Resource<ResponseOutparam>), ()>(
-            &pre.instance_pre().instance_type(),
-        )
-        .map_err(|err| {
-            missing_export(format!(
-                "wasi:http/incoming-handler::handle has an incompatible signature: {err:#}"
-            ))
-        })?;
     Ok(())
 }
 
@@ -222,7 +194,7 @@ fn compile_and_validate(
 ) -> Result<Component, WasmError> {
     if is_core_module(bytes) {
         return Err(missing_export(
-            "core WebAssembly module is not a component; expected a component exporting wasi:http/incoming-handler@0.2.x",
+            "core WebAssembly module is not a component; expected a component exporting wasi:http/handler@0.3.0 (wasi:http/service@0.3.0)",
         ));
     }
     let component =
@@ -240,7 +212,7 @@ pub(crate) fn check_component(path: &Path, require_scheduler: bool) -> Result<()
 }
 
 struct HostPre {
-    proxy_pre: ProxyPre<HostState>,
+    service_pre: ServicePre<HostState>,
     has_scheduler: bool,
 }
 
@@ -250,17 +222,18 @@ fn build_pre(engine: &Engine, component: &Component) -> Result<HostPre, WasmErro
         .instantiate_pre(component)
         .map_err(|err| WasmError::Load(format!("failed to pre-instantiate component: {err:#}")))?;
     let has_scheduler = scheduler::validate_scheduler_export(&instance_pre, component, engine)?;
-    let proxy_pre = ProxyPre::new(instance_pre)
-        .map_err(|err| WasmError::MissingExport(format!("invalid wasi:http component: {err:#}")))?;
+    let service_pre = ServicePre::new(instance_pre).map_err(|err| {
+        WasmError::MissingExport(format!("invalid wasi:http/service component: {err:#}"))
+    })?;
     Ok(HostPre {
-        proxy_pre,
+        service_pre,
         has_scheduler,
     })
 }
 
 struct Loaded {
     store: Store<HostState>,
-    proxy: Proxy,
+    service: Service,
     scheduler: Option<SchedulerExport>,
 }
 
@@ -283,12 +256,12 @@ async fn instantiate(
     let deadline = Instant::now() + config.runtime_timeout;
     configure_store(&mut store, config, deadline).map_err(|err| format!("{err:#}"))?;
     let instance = pre
-        .proxy_pre
+        .service_pre
         .instance_pre()
         .instantiate_async(&mut store)
         .await
         .map_err(|err| format!("{err:#}"))?;
-    let proxy = Proxy::new(&mut store, &instance).map_err(|err| format!("{err:#}"))?;
+    let service = Service::new(&mut store, &instance).map_err(|err| format!("{err:#}"))?;
     let scheduler = if pre.has_scheduler {
         Some(SchedulerExport::new(&mut store, &instance).map_err(|err| format!("{err:#}"))?)
     } else {
@@ -296,7 +269,7 @@ async fn instantiate(
     };
     Ok(Loaded {
         store,
-        proxy,
+        service,
         scheduler,
     })
 }
@@ -364,7 +337,21 @@ fn build_request(
             "request body exceeds limit of {max_body} bytes"
         )));
     }
-    let mut builder = Request::builder().method(req.method).uri(req.uri);
+    let uri = if req.uri.authority().is_some() {
+        req.uri.clone()
+    } else if let Ok(authority) = req.host.trim().parse::<http::uri::Authority>() {
+        let path_and_query = req
+            .uri
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/");
+        format!("http://{authority}{path_and_query}")
+            .parse()
+            .unwrap_or_else(|_| req.uri.clone())
+    } else {
+        req.uri.clone()
+    };
+    let mut builder = Request::builder().method(req.method).uri(uri);
     let headers = builder.headers_mut().unwrap();
     for (name, value) in req.headers.iter() {
         headers.append(name, value.clone());
@@ -414,125 +401,64 @@ async fn handle_request(
     configure_store(&mut loaded.store, config, deadline)
         .map_err(|err| RequestFailure::failed(format!("failed to configure store: {err:#}")))?;
     let hyper_req = build_request(req, config.max_request_body)?;
-    let (tx, mut rx) = oneshot::channel();
-    let incoming = loaded
+    let (request, request_io) = {
+        let view = loaded.store.data_mut().http();
+        P3Request::from_http(view.hooks, hyper_req)
+    };
+    let service = &loaded.service;
+    let max_response_body = config.max_response_body;
+    let outcome = loaded
         .store
-        .data_mut()
-        .http()
-        .new_incoming_request(Scheme::Http, hyper_req)
-        .map_err(|err| {
-            RequestFailure::failed(format!("failed to build incoming request: {err:#}"))
-        })?;
-    let out = loaded
-        .store
-        .data_mut()
-        .http()
-        .new_response_outparam(tx)
-        .map_err(|err| {
-            RequestFailure::failed(format!("failed to build response outparam: {err:#}"))
-        })?;
-
-    let handler = loaded.proxy.wasi_http_incoming_handler();
-    let call = handler.call_handle(&mut loaded.store, incoming, out);
-    tokio::pin!(call);
-
-    let mut response: Option<http::Response<HyperOutgoingBody>> = None;
-    let mut call_done = false;
-    let mut call_result: Option<wasmtime::Result<()>> = None;
-
-    while response.is_none() && !call_done {
-        tokio::select! {
-            result = &mut rx => {
-                match result {
-                    Ok(Ok(resp)) => response = Some(resp),
-                    Ok(Err(code)) => {
-                        return Err(RequestFailure::failed(format!(
-                            "guest set an HTTP error response: {code:?}"
-                        )));
-                    }
-                    Err(_) => {
-                        return Err(RequestFailure::failed(
-                            "guest did not call response-outparam::set",
-                        ));
-                    }
-                }
-            }
-            result = &mut call, if !call_done => {
-                call_done = true;
-                call_result = Some(result);
-            }
-        }
-    }
-
-    if call_done {
-        let result = call_result.take().expect("call result recorded");
-        if let Err(err) = result {
-            return Err(map_call_error(err, deadline));
-        }
-        if response.is_none() {
-            match rx.try_recv() {
-                Ok(Ok(resp)) => response = Some(resp),
+        .run_concurrent(async move |accessor| {
+            let response = match service.handle(accessor, request).await {
+                Ok(Ok(response)) => response,
                 Ok(Err(code)) => {
                     return Err(RequestFailure::failed(format!(
                         "guest set an HTTP error response: {code:?}"
                     )));
                 }
-                Err(_) => {
-                    return Err(RequestFailure::failed(
-                        "guest returned without setting a response",
-                    ));
-                }
-            }
-        }
-    }
-
-    let response = response.expect("response obtained");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let mut body = response.into_body();
-    let mut collected = BytesMut::new();
-    let mut body_done = false;
-
-    loop {
-        if call_done && body_done {
-            break;
-        }
-        tokio::select! {
-            result = &mut call, if !call_done => {
-                call_done = true;
-                if let Err(err) = result {
-                    return Err(map_call_error(err, deadline));
-                }
-            }
-            frame = body.frame(), if !body_done => {
+                Err(err) => return Err(map_call_error(err, deadline)),
+            };
+            let response = accessor
+                .with(|mut access| response.into_http(&mut access, request_io))
+                .map_err(|err| map_call_error(err.into(), deadline))?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let mut body = response.into_body();
+            let mut collected = BytesMut::new();
+            while let Some(frame) = body.frame().await {
                 match frame {
-                    Some(Ok(frame)) => {
+                    Ok(frame) => {
                         if let Ok(data) = frame.into_data() {
-                            if collected.len().saturating_add(data.len()) > config.max_response_body {
+                            if collected.len().saturating_add(data.len()) > max_response_body {
                                 return Err(RequestFailure::failed(format!(
-                                    "response body exceeds limit of {} bytes",
-                                    config.max_response_body
+                                    "response body exceeds limit of {max_response_body} bytes"
                                 )));
                             }
                             collected.extend_from_slice(&data);
                         }
                     }
-                    Some(Err(err)) => {
+                    Err(err) => {
                         return Err(RequestFailure::failed(format!(
                             "failed to read response body: {err}"
                         )));
                     }
-                    None => body_done = true,
                 }
             }
-        }
-    }
-
-    cancel_guard.disarm();
-    Ok(RuntimeResponse {
-        status: StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
-        headers,
-        body: collected.freeze(),
+            Ok(RuntimeResponse {
+                status: StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
+                headers,
+                body: collected.freeze(),
+            })
+        })
+        .await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(err) => Err(map_call_error(err, deadline)),
+    };
+    outcome.map(|response| {
+        cancel_guard.disarm();
+        response
     })
 }
 
@@ -1150,17 +1076,25 @@ async fn invoke_tick(
     let mut cancel_guard = RequestCancelGuard::new(request_cancel);
     configure_store(&mut loaded.store, config, deadline)
         .map_err(|err| RequestFailure::failed(format!("failed to configure store: {err:#}")))?;
-    let Some(exports) = loaded.scheduler.as_ref() else {
+    let Loaded {
+        store,
+        scheduler,
+        ..
+    } = loaded;
+    let Some(exports) = scheduler.as_ref() else {
         return Ok(());
     };
-    let call = scheduler::call_tick(exports, &mut loaded.store, now_ms);
-    match tokio::time::timeout(config.runtime_timeout, call).await {
+    let outcome = store
+        .run_concurrent(async move |accessor| {
+            scheduler::call_tick(exports, accessor, now_ms).await
+        })
+        .await;
+    match outcome {
         Ok(Ok(())) => {
             cancel_guard.disarm();
             Ok(())
         }
-        Ok(Err(err)) => Err(map_call_error(err, deadline)),
-        Err(_) => Err(RequestFailure::timed_out()),
+        Ok(Err(err)) | Err(err) => Err(map_call_error(err, deadline)),
     }
 }
 

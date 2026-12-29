@@ -1,4 +1,4 @@
-//! Wasmtime-based WebAssembly Component site runtime using WASI Preview 2.
+//! Wasmtime-based WebAssembly Component site runtime using WASI 0.3 async.
 
 mod database;
 mod host;
@@ -56,8 +56,8 @@ pub fn spawn_wasm_runtime(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, Wa
 
 /// Compile and validate a WebAssembly component without executing it.
 ///
-/// The component must export `wasi:http/incoming-handler@0.2.x` with a callable
-/// `handle` function. Core WebAssembly modules are rejected.
+/// The component must export `wasi:http/handler@0.3.0` (`wasi:http/service@0.3.0`)
+/// with an async `handle` function. Core WebAssembly modules are rejected.
 pub fn check_wasm_component(path: &std::path::Path) -> Result<(), WasmError> {
     host::check_component(path, false)
 }

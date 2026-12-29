@@ -1,6 +1,6 @@
 # Tessera
 
-Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI Preview 2）通过标准 HTTP 入口处理请求（Wasm 站点可选导出定时任务 tick；模板渲染仍仅 JS 站点支持）。运行与构建都不依赖 Node.js。
+Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI 0.3 异步）通过标准 HTTP 入口处理请求（Wasm 站点可选导出定时任务 tick；模板渲染仍仅 JS 站点支持）。运行与构建都不依赖 Node.js。
 
 ## 特性
 
@@ -8,7 +8,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
-- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；站点级共享 KV 通过 `tessera:shared-kv@0.1.0` 在同站点 HTTP worker 与调度 worker 间共享（纯内存、可按站点配置容量/TTL/淘汰）；可选导出 `tessera:scheduler/handler@0.1.0` 的 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
+- **Wasm 站点**：WASI 0.3 异步 Component，HTTP 入口 `wasi:http/service@0.3.0`（异步 `wasi:http/handler@0.3.0`）；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义异步 WIT `tessera:database@0.1.0`（`async func` + `stream<row>`）与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；站点级共享 KV 通过异步 `tessera:shared-kv@0.1.0` 在同站点 HTTP worker 与调度 worker 间共享（纯内存、可按站点配置容量/TTL/淘汰）；可选导出 `tessera:scheduler/handler@0.1.0` 的异步 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
 - **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
@@ -631,7 +631,7 @@ app.get("/api/items", async function (ctx) {
 
 ## Wasm 站点运行时
 
-站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 实例中运行（默认 1 个 worker，可配置多个并行 HTTP worker，见下），同一实例请求间状态保留；trap、失败、超时只销毁并重建对应实例，热重载后由新实例替换。
+站点入口 `index.wasm` 必须是 WebAssembly Component，并实现 WASI 0.3 异步 HTTP 服务世界 `wasi:http/service@0.3.0`（导出异步接口 `wasi:http/handler@0.3.0` 的 `handle: async func`）；核心模块、旧同步 `wasi:http/incoming-handler@0.2.x` 组件或缺少该导出的组件会被拒绝。组件在站点 worker 实例中运行（默认 1 个 worker，可配置多个并行 HTTP worker，见下），同一实例请求间状态保留；trap、失败、超时只销毁并重建对应实例，热重载后由新实例替换。
 
 Wasm 站点的 `site.toml` 可额外配置：
 
@@ -671,16 +671,16 @@ Worker 与并发（`[wasm] workers`）：
 - 故障隔离：某个 HTTP worker 内 trap、超时、失败或宿主侧 panic 只销毁并重建该 worker 的实例（panic 被捕获，不终止 worker 线程），不影响其他 worker；调度实例 trap/超时/panic 只重建调度实例，不阻塞 HTTP 请求。
 - 生命周期：热重载/下线时 `stop_background` 停止旧调度 tick，`shutdown` 停止全部旧 worker 与调度 worker；初始化阶段任意 worker 失败会停止并回收已启动线程后返回错误。
 
-标准 WASI Preview 2 能力：
+WASI 0.3 异步能力（Wasmtime engine 启用 Component Model async，组件通过 `async func` / `stream<T>` / `future<T>` 执行）：
 
-- **`wasi:http`**：通过 `wasi:http/incoming-handler` 接收请求；`wasi:http/outgoing-handler` 可访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验。请求体由宿主完整读入内存后分发（上限 1 MiB，超出返回 413），Wasm 响应体也在返回前完整收集到内存（上限 16 MiB，超出返回 500）；WASI 流类型仅在组件内部使用。
-- **`wasi:sockets`（默认开放、无限制）**：TCP 连接/监听/接受、UDP 收发与 DNS 解析均可用；不设目标、地址或端口白名单，不拦截回环/私有/链路本地地址；仅保留资源上限与超时保护，不提供原始 IP 包/ICMP。
+- **`wasi:http`**：组件导出异步 `wasi:http/handler@0.3.0` 处理入站请求（请求/响应体为 `stream<u8>`，trailers/结果为 `future<T>`）；通过异步 `wasi:http/client@0.3.0` 访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验。请求体由宿主完整读入内存后分发（上限 1 MiB，超出返回 413），Wasm 响应体也在返回前完整收集到内存（上限 16 MiB，超出返回 500）。
+- **`wasi:sockets`（默认开放、无限制）**：异步 TCP 连接/监听/接受、UDP 收发与 DNS 解析均可用；不设目标、地址或端口白名单，不拦截回环/私有/链路本地地址；仅保留资源上限与超时保护，不提供原始 IP 包/ICMP。
 - **`wasi:filesystem`（默认不挂载）**：只允许通过 `[wasm.fs].mounts` 显式挂载。`site:<相对路径>` 只读（`writable = true` 报配置错误）；`data:<相对路径>` 映射到 `<data_dir>/sites/<id>/`（目录自动创建），默认只读，仅当显式 `writable = true` 时授予读写权限；`guest` 路径必须以 `/` 开头，禁止 `..`、绝对宿主路径和重复挂载，规范化后必须位于对应根目录内。
 - **`wasi:config/store`（只读）**：绑定 `wasi:config/store@0.2.0-rc.1`，将扁平 `[settings]` 暴露给组件，仅提供 `get` / `get-all` 读取接口。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
 - **`wasi:keyvalue`（`0.2.0-draft`）**：链接 `store` / `atomics` / `batch`，保持每个 Wasm 站点实例独立的内存 keyvalue 上下文（仅 bucket 标识 `""` 有效，其他标识返回 `no-such-store`）；guest 需在实例存活期间只 `open("")` 一次并复用返回的 `bucket` 资源，后续请求即可跨请求读写同一份数据；实例因 trap、超时、热重载或进程重启重建后数据清空，不支持跨站点 bucket 共享或持久化；`wasi:keyvalue/watch` 未提供。需要跨 worker/调度任务共享的站点级数据请使用下方 `tessera:shared-kv@0.1.0`。
 - **暂不支持的 WASI 接口**：`wasi:crypto`（WASI 0.2 WIT 仍不稳定，Wasmtime 52 没有组件级 host crate，仅存在旧 preview1 witx 适配）、`wasi:url`（上游尚无标准 WIT 接口定义）、`wasi:threads`（preview1 核心线程 ABI，`wasmtime-wasi-threads` 最新仅到 Wasmtime 46 且官方明确声明不适合多租户嵌入，组件模型线程能力尚未上游稳定）。
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
-- **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
+- **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random` 的 WASI 0.3 异步/流接口已链接（同时保留 WASI 0.2 标准接口以兼容 `config`/`keyvalue` 与 Rust `wasm32-wasip2` 标准库）；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
 - **资源限制**：线性内存按实例受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后该 worker 的实例被销毁并在下一次请求重建，错误不会污染其他 worker、后续请求或其他站点。
 
 ### Wasm 定时任务（`tessera:scheduler@0.1.0`）
@@ -691,7 +691,7 @@ Wasm 站点可通过站点配置 `[wasm] schedule_interval = "60s"`（`100ms`–
 package tessera:scheduler@0.1.0;
 
 interface handler {
-  tick: func(now-ms: u64);
+  tick: async func(now-ms: u64);
 }
 ```
 
@@ -707,8 +707,8 @@ wit_bindgen::generate!({ path: "wit", world: "my-world", generate_all });
 struct Component;
 
 impl exports::tessera::scheduler::handler::Guest for Component {
-    fn tick(now_ms: u64) {
-        // 在 worker 中串行执行；可调用 tessera:database、wasi:http 等已链接接口
+    async fn tick(now_ms: u64) {
+        // 在 worker 中串行执行；可异步调用 tessera:database、tessera:shared-kv、wasi:http 等已链接接口
         let _ = now_ms;
     }
 }
@@ -776,21 +776,21 @@ interface store {
     overflow,
   }
 
-  get: func(key: string) -> option<value>;
-  set: func(key: string, value: value, options: option<write-options>) -> result<bool, error>;
-  delete: func(key: string) -> bool;
-  exists: func(key: string) -> bool;
-  expire: func(key: string, ttl-ms: u64) -> result<bool, error>;
-  persist: func(key: string) -> bool;
-  ttl: func(key: string) -> ttl-status;
-  increment: func(key: string, delta: s64) -> result<s64, error>;
-  compare-and-swap: func(
+  get: async func(key: string) -> option<value>;
+  set: async func(key: string, value: value, options: option<write-options>) -> result<bool, error>;
+  delete: async func(key: string) -> bool;
+  exists: async func(key: string) -> bool;
+  expire: async func(key: string, ttl-ms: u64) -> result<bool, error>;
+  persist: async func(key: string) -> bool;
+  ttl: async func(key: string) -> ttl-status;
+  increment: async func(key: string, delta: s64) -> result<s64, error>;
+  compare-and-swap: async func(
     key: string,
     expected: option<value>,
     new-value: value,
     options: option<write-options>,
   ) -> result<bool, error>;
-  keys: func() -> list<string>;
+  keys: async func() -> list<string>;
 }
 ```
 
@@ -817,16 +817,16 @@ world shared-kv-demo {
 use shared_kv::tessera::shared_kv::store::{self, Value, WriteOptions};
 
 store::set(
-    "greeting",
-    &Value::Text("hello".into()),
+    "greeting".into(),
+    Value::Text("hello".into()),
     Some(WriteOptions {
         ttl_ms: Some(60_000),
         nx: true,
         xx: false,
         keep_ttl: false,
     }),
-)?;
-let value = store::get("greeting");
+).await?;
+let value = store::get("greeting".into()).await;
 ```
 
 与 `wasi:keyvalue` 的区别：`wasi:keyvalue` 保持每实例独立上下文，实例重建即清空；`tessera:shared-kv` 是站点级命名空间，跨 HTTP worker、调度 worker、实例重建与热重载保留，但不同站点隔离且进程重启清空。
@@ -835,9 +835,9 @@ let value = store::get("greeting");
 
 Wasm 站点复用站点现有的 `[databases.<name>]` 配置（`sqlite` / `mysql` / `postgres`），与 JS 站点共享公共 `tessera-db` 运行时的驱动、连接池、读写分离、事务和限制；DSN 只存在于宿主配置中，不进入 Wasm 内存、`wasi:config/store`、错误或日志。Wasm 侧不提供 JS 的链式 `table` 查询构建器，接口为 SQL + 事务级：
 
-- `open(name: option<string>, mode: mode) -> result<connection, error>`：`name = none` 打开默认连接，`some("x")` 打开命名连接；`mode` 为 `auto` / `read` / `write`。未配置默认连接返回 `no-default-connection`，名称不存在返回 `not-found`。
-- `connection.query(sql, params)`：读路径；`auto` 模式优先轮询 `read_dsns` 读副本，失败回退主库；`write` 强制主库；`read` 模式在只读连接/只读会话上执行，任何写语句（包括通过 `query` 提交的 DML）返回 `read-only-connection`。`connection.exec(sql, params)`：写/DDL 路径，返回受影响行数；`read` 模式返回 `read-only-connection`。
-- `connection.begin-transaction() -> result<transaction, error>`：每个连接资源同时最多一个活动事务，重复开启返回 `nested-transaction`，`read` 模式返回 `read-only-transaction`。`transaction` 提供 `query` / `exec` / `commit` / `rollback`，事务内固定走主库；`commit`/`rollback` 后继续操作返回 `transaction-closed`；事务资源被 drop 或实例销毁时自动回滚。
+- `open(name: option<string>, mode: mode) async -> result<connection, error>`：`name = none` 打开默认连接，`some("x")` 打开命名连接；`mode` 为 `auto` / `read` / `write`。未配置默认连接返回 `no-default-connection`，名称不存在返回 `not-found`。
+- `connection.query(sql, params) async -> result<stream<row>, error>`：读路径；`auto` 模式优先轮询 `read_dsns` 读副本，失败回退主库；`write` 强制主库；`read` 模式在只读连接/只读会话上执行，任何写语句（包括通过 `query` 提交的 DML）返回 `read-only-connection`；结果行通过异步 `stream<row>` 返回。`connection.exec(sql, params) async -> result<u64, error>`：写/DDL 路径，返回受影响行数；`read` 模式返回 `read-only-connection`。
+- `connection.begin-transaction() async -> result<transaction, error>`：每个连接资源同时最多一个活动事务，重复开启返回 `nested-transaction`，`read` 模式返回 `read-only-transaction`。`transaction` 提供异步 `query`（`stream<row>`）/ `exec` / `commit` / `rollback`，事务内固定走主库；`commit`/`rollback` 后继续操作返回 `transaction-closed`；事务资源被 drop 或实例销毁时自动回滚。
 - 强类型值：参数支持 `null`、`boolean`、`integer`（s64）、`float`（有限值）、`text`；`json` 或非有限浮点参数返回 `unsupported-value`。结果沿用 JS 转换规则：安全整数为 `integer`，超出安全范围的整数、decimal、日期时间、BLOB（UTF-8 lossy）为 `text`，JSON/JSONB 数组或对象为 `json`（紧凑 JSON 文本）。
 - 限制：每站点最多 64 个在途数据库操作（`too-many-requests`，不排队），单次查询结果不超过 16 MiB（`result-too-large`）；错误只返回固定 `error` variant，不含 DSN、SQL、参数、行内容或驱动原始文本。
 - 生命周期与取消：每个 Wasm 站点持有站点级共享的数据库执行运行时与 `DatabaseManager`（`workers > 1` 时所有 HTTP worker 与调度 worker 共用同一连接池和 64 个在途操作上限），连接池在组件实例因 trap/超时/失败重建后复用；请求受 `runtime_timeout` 约束，超时/失败/实例销毁会取消进行中的操作（SQLite 通过进度回调中断慢查询）并回滚未提交事务。连接资源可跨请求复用，但每个实例的资源表独立且实例重建后清空，guest 需重新 `open`。
@@ -854,19 +854,26 @@ world app-db {
 ```rust
 use database_imports::tessera::database::database::{self, Mode, Value};
 
-let conn = database::open(None, Mode::Auto)?;
+let conn = database::open(None, Mode::Auto).await?;
 conn.exec(
-    "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT)",
-    &[],
-)?;
+    "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT)".into(),
+    vec![],
+)
+.await?;
 conn.exec(
-    "INSERT INTO items (id, name) VALUES (?, ?)",
-    &[Value::Text("a".into()), Value::Text("alpha".into())],
-)?;
-let rows = conn.query(
-    "SELECT id, name FROM items WHERE id = ?",
-    &[Value::Text("a".into())],
-)?;
+    "INSERT INTO items (id, name) VALUES (?, ?)".into(),
+    vec![Value::Text("a".into()), Value::Text("alpha".into())],
+)
+.await?;
+let mut rows = conn
+    .query(
+        "SELECT id, name FROM items WHERE id = ?".into(),
+        vec![Value::Text("a".into())],
+    )
+    .await?;
+while let Some(row) = rows.next().await {
+    let _ = row;
+}
 ```
 
 ## 安全与限制

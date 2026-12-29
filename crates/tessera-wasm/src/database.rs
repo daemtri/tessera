@@ -1,4 +1,4 @@
-//! Host implementation of the `tessera:database@0.1.0` WIT interface.
+﻿//! Host implementation of the `tessera:database@0.1.0` WIT interface.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -9,13 +9,12 @@ use tessera_db::{
     db_value_to_json_arg,
 };
 use tokio_util::sync::CancellationToken;
-use wasmtime::component::{Resource, ResourceTable};
+use wasmtime::component::{Accessor, Resource, ResourceTable, StreamReader};
 
 mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
         world: "database-imports",
-        imports: { default: async },
         with: {
             "tessera:database/database.connection": crate::database::DbConnectionResource,
             "tessera:database/database.transaction": crate::database::DbTransactionResource,
@@ -255,61 +254,95 @@ fn transaction_data(
         .map_err(|_| wit::Error::TransactionClosed)
 }
 
-impl wit::Host for DatabaseView<'_> {
-    async fn open(
-        &mut self,
-        name: Option<String>,
-        mode: wit::Mode,
-    ) -> Result<Resource<DbConnectionResource>, wit::Error> {
-        let resolved = self
-            .databases
-            .resolve_connection_name(name.as_deref())
-            .map_err(map_db_error)?;
-        let resource = DbConnectionResource {
-            name: resolved,
-            mode: wit_mode_to_db_mode(mode),
-            active_tx: Arc::new(Mutex::new(None)),
-        };
-        self.table
-            .push(resource)
-            .map_err(|_| wit::Error::OperationFailed)
+impl wit::Host for DatabaseView<'_> {}
+
+impl wit::HostConnection for DatabaseView<'_> {
+    fn drop(&mut self, connection: Resource<DbConnectionResource>) -> wasmtime::Result<()> {
+        self.table.delete(connection)?;
+        Ok(())
     }
 }
 
-impl wit::HostConnection for DatabaseView<'_> {
+impl wit::HostTransaction for DatabaseView<'_> {
+    fn drop(&mut self, transaction: Resource<DbTransactionResource>) -> wasmtime::Result<()> {
+        self.table.delete(transaction)?;
+        Ok(())
+    }
+}
+
+impl<T> wit::HostWithStore<T> for HasDatabase {
+    async fn open(
+        accessor: &Accessor<T, Self>,
+        name: Option<String>,
+        mode: wit::Mode,
+    ) -> Result<Resource<DbConnectionResource>, wit::Error> {
+        accessor.with(|mut access| {
+            let view = access.get();
+            let resolved = view
+                .databases
+                .resolve_connection_name(name.as_deref())
+                .map_err(map_db_error)?;
+            let resource = DbConnectionResource {
+                name: resolved,
+                mode: wit_mode_to_db_mode(mode),
+                active_tx: Arc::new(Mutex::new(None)),
+            };
+            view.table
+                .push(resource)
+                .map_err(|_| wit::Error::OperationFailed)
+        })
+    }
+}
+
+impl<T> wit::HostConnectionWithStore<T> for HasDatabase {
     async fn query(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         connection: Resource<DbConnectionResource>,
         sql: String,
         params: Vec<wit::Value>,
-    ) -> Result<Vec<wit::Row>, wit::Error> {
-        let (name, mode, _) = connection_data(self.table, &connection)?;
+    ) -> Result<StreamReader<wit::Row>, wit::Error> {
+        let (name, mode, _) = accessor.with(|mut access| {
+            let view = access.get();
+            connection_data(view.table, &connection)
+        })?;
         let params = params_to_db_values(params).map_err(map_db_error)?;
-        let manager = self.databases.clone();
-        let cancel = self.cancel.clone();
-        let select_cancel = self.cancel.clone();
+        let (manager, cancel) = accessor.with(|mut access| {
+            let view = access.get();
+            (view.databases.clone(), view.cancel.clone())
+        });
+        let runtime = manager.runtime_handle();
+        let select_cancel = cancel.clone();
         let rows = run_db_future(
-            self.databases.runtime_handle(),
+            runtime,
             async move { manager.query(Some(&name), mode, &sql, params, &cancel).await },
             &select_cancel,
         )
         .await?;
-        rows_to_wit(rows).map_err(map_db_error)
+        let rows = rows_to_wit(rows).map_err(map_db_error)?;
+        accessor.with(|mut access| {
+            StreamReader::new(&mut access, rows).map_err(|_| wit::Error::OperationFailed)
+        })
     }
 
     async fn exec(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         connection: Resource<DbConnectionResource>,
         sql: String,
         params: Vec<wit::Value>,
     ) -> Result<u64, wit::Error> {
-        let (name, mode, _) = connection_data(self.table, &connection)?;
+        let (name, mode, _) = accessor.with(|mut access| {
+            let view = access.get();
+            connection_data(view.table, &connection)
+        })?;
         let params = params_to_db_values(params).map_err(map_db_error)?;
-        let manager = self.databases.clone();
-        let cancel = self.cancel.clone();
-        let select_cancel = self.cancel.clone();
+        let (manager, cancel) = accessor.with(|mut access| {
+            let view = access.get();
+            (view.databases.clone(), view.cancel.clone())
+        });
+        let runtime = manager.runtime_handle();
+        let select_cancel = cancel.clone();
         run_db_future(
-            self.databases.runtime_handle(),
+            runtime,
             async move { manager.exec(Some(&name), mode, &sql, params, &cancel).await },
             &select_cancel,
         )
@@ -317,10 +350,13 @@ impl wit::HostConnection for DatabaseView<'_> {
     }
 
     async fn begin_transaction(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         connection: Resource<DbConnectionResource>,
     ) -> Result<Resource<DbTransactionResource>, wit::Error> {
-        let (name, mode, active_tx) = connection_data(self.table, &connection)?;
+        let (name, mode, active_tx) = accessor.with(|mut access| {
+            let view = access.get();
+            connection_data(view.table, &connection)
+        })?;
         if mode == DbMode::Read {
             return Err(wit::Error::ReadOnlyTransaction);
         }
@@ -330,8 +366,10 @@ impl wit::HostConnection for DatabaseView<'_> {
                 return Err(wit::Error::NestedTransaction);
             }
         }
-        let manager = self.databases.clone();
-        let cancel = self.cancel.clone();
+        let (manager, cancel) = accessor.with(|mut access| {
+            let view = access.get();
+            (view.databases.clone(), view.cancel.clone())
+        });
         let tx_id = manager.allocate_tx_id();
         manager
             .begin_transaction(&name, tx_id, 0, &cancel)
@@ -339,43 +377,46 @@ impl wit::HostConnection for DatabaseView<'_> {
             .map_err(map_db_error)?;
         *active_tx.lock().unwrap_or_else(|err| err.into_inner()) = Some(tx_id);
         let resource = DbTransactionResource {
-            manager: self.databases.clone(),
+            manager: manager.clone(),
             tx_id,
             active_tx,
         };
-        match self.table.push(resource) {
+        match accessor.with(|mut access| {
+            let view = access.get();
+            view.table.push(resource)
+        }) {
             Ok(handle) => Ok(handle),
             Err(_) => {
-                self.databases.cancel_transaction(tx_id);
+                manager.cancel_transaction(tx_id);
                 Err(wit::Error::OperationFailed)
             }
         }
     }
-
-    async fn drop(
-        &mut self,
-        connection: Resource<DbConnectionResource>,
-    ) -> wasmtime::Result<()> {
-        self.table.delete(connection)?;
-        Ok(())
-    }
 }
 
-impl wit::HostTransaction for DatabaseView<'_> {
+impl<T> wit::HostTransactionWithStore<T> for HasDatabase {
     async fn query(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         transaction: Resource<DbTransactionResource>,
         sql: String,
         params: Vec<wit::Value>,
-    ) -> Result<Vec<wit::Row>, wit::Error> {
-        let (manager, tx_id, active_tx) = transaction_data(self.table, &transaction)?;
+    ) -> Result<StreamReader<wit::Row>, wit::Error> {
+        let (manager, tx_id, active_tx) = accessor.with(|mut access| {
+            let view = access.get();
+            transaction_data(view.table, &transaction)
+        })?;
         let args = params_to_args(params).map_err(map_db_error)?;
         let spec = DbOperationSpec::Raw { sql, args };
-        let cancel = self.cancel.clone();
+        let cancel = accessor.with(|mut access| access.get().cancel.clone());
         match manager.transaction_operation(tx_id, &spec, &cancel).await {
-            Ok(value) => rows_from_json(value)
-                .and_then(rows_to_wit)
-                .map_err(map_db_error),
+            Ok(value) => {
+                let rows = rows_from_json(value)
+                    .and_then(rows_to_wit)
+                    .map_err(map_db_error)?;
+                accessor.with(|mut access| {
+                    StreamReader::new(&mut access, rows).map_err(|_| wit::Error::OperationFailed)
+                })
+            }
             Err(err) => {
                 if matches!(err.kind, DbErrorKind::Canceled | DbErrorKind::TransactionClosed) {
                     clear_active_tx(&active_tx, tx_id);
@@ -386,15 +427,18 @@ impl wit::HostTransaction for DatabaseView<'_> {
     }
 
     async fn exec(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         transaction: Resource<DbTransactionResource>,
         sql: String,
         params: Vec<wit::Value>,
     ) -> Result<u64, wit::Error> {
-        let (manager, tx_id, active_tx) = transaction_data(self.table, &transaction)?;
+        let (manager, tx_id, active_tx) = accessor.with(|mut access| {
+            let view = access.get();
+            transaction_data(view.table, &transaction)
+        })?;
         let args = params_to_args(params).map_err(map_db_error)?;
         let spec = DbOperationSpec::Exec { sql, args };
-        let cancel = self.cancel.clone();
+        let cancel = accessor.with(|mut access| access.get().cancel.clone());
         match manager.transaction_operation(tx_id, &spec, &cancel).await {
             Ok(value) => value
                 .get("rowsAffected")
@@ -410,36 +454,33 @@ impl wit::HostTransaction for DatabaseView<'_> {
     }
 
     async fn commit(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         transaction: Resource<DbTransactionResource>,
     ) -> Result<(), wit::Error> {
-        let (manager, tx_id, active_tx) = transaction_data(self.table, &transaction)?;
-        let cancel = self.cancel.clone();
+        let (manager, tx_id, active_tx) = accessor.with(|mut access| {
+            let view = access.get();
+            transaction_data(view.table, &transaction)
+        })?;
+        let cancel = accessor.with(|mut access| access.get().cancel.clone());
         let result = manager.commit_transaction(tx_id, &cancel).await;
         clear_active_tx(&active_tx, tx_id);
         result.map_err(map_db_error)
     }
 
     async fn rollback(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         transaction: Resource<DbTransactionResource>,
     ) -> Result<(), wit::Error> {
-        let (manager, tx_id, active_tx) = transaction_data(self.table, &transaction)?;
-        let cancel = self.cancel.clone();
+        let (manager, tx_id, active_tx) = accessor.with(|mut access| {
+            let view = access.get();
+            transaction_data(view.table, &transaction)
+        })?;
+        let cancel = accessor.with(|mut access| access.get().cancel.clone());
         let result = manager.rollback_transaction(tx_id, &cancel).await;
         clear_active_tx(&active_tx, tx_id);
         result.map_err(map_db_error)
     }
-
-    async fn drop(
-        &mut self,
-        transaction: Resource<DbTransactionResource>,
-    ) -> wasmtime::Result<()> {
-        self.table.delete(transaction)?;
-        Ok(())
-    }
 }
-
 struct HasDatabase;
 
 impl wasmtime::component::HasData for HasDatabase {

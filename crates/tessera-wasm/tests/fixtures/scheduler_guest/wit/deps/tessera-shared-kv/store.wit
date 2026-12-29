@@ -1,4 +1,4 @@
-package tessera:shared-kv@0.1.0;
+﻿package tessera:shared-kv@0.1.0;
 
 interface store {
   variant scalar {
@@ -43,19 +43,19 @@ interface store {
     overflow,
   }
 
-  get: func(key: string) -> option<value>;
-  set: func(key: string, value: value, options: option<write-options>) -> result<bool, error>;
-  delete: func(key: string) -> bool;
-  exists: func(key: string) -> bool;
-  expire: func(key: string, ttl-ms: u64) -> result<bool, error>;
-  persist: func(key: string) -> bool;
-  ttl: func(key: string) -> ttl-status;
-  increment: func(key: string, delta: s64) -> result<s64, error>;
-  compare-and-swap: func(
+  get: async func(key: string) -> option<value>;
+  set: async func(key: string, value: value, options: option<write-options>) -> result<bool, error>;
+  delete: async func(key: string) -> bool;
+  exists: async func(key: string) -> bool;
+  expire: async func(key: string, ttl-ms: u64) -> result<bool, error>;
+  persist: async func(key: string) -> bool;
+  ttl: async func(key: string) -> ttl-status;
+  increment: async func(key: string, delta: s64) -> result<s64, error>;
+  compare-and-swap: async func(
     key: string,
     expected: option<value>,
     new-value: value,
     options: option<write-options>,
   ) -> result<bool, error>;
-  keys: func() -> list<string>;
+  keys: async func() -> list<string>;
 }

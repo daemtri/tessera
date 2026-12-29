@@ -1,4 +1,4 @@
-//! Host implementation of the `tessera:shared-kv@0.1.0` WIT interface.
+﻿//! Host implementation of the `tessera:shared-kv@0.1.0` WIT interface.
 //!
 //! A [`SharedKvHost`] owns one independent in-memory namespace per site. All
 //! HTTP workers and the scheduler of a site share the same [`SiteKv`], while
@@ -13,6 +13,7 @@ use moka::ops::compute::{CompResult, Op};
 use moka::policy::{EvictionPolicy, Expiry};
 use moka::sync::Cache;
 use tessera_config::{SharedKvConfig, SharedKvEvictionPolicy};
+use wasmtime::component::Accessor;
 
 const MAX_TTL_MS: u64 = 10 * 365 * 24 * 60 * 60 * 1000;
 
@@ -748,78 +749,117 @@ impl<'a> SharedKvView<'a> {
     }
 }
 
-impl wit::Host for SharedKvView<'_> {
-    fn get(&mut self, key: String) -> Option<wit::Value> {
-        self.site.get(&key).map(value_to_wit)
+impl wit::Host for SharedKvView<'_> {}
+
+impl<T> wit::HostWithStore<T> for HasSharedKv {
+    async fn get(accessor: &Accessor<T, Self>, key: String) -> Option<wit::Value> {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.get(&key).map(value_to_wit)
+        })
     }
 
-    fn set(
-        &mut self,
+    async fn set(
+        accessor: &Accessor<T, Self>,
         key: String,
         value: wit::Value,
         options: Option<wit::WriteOptions>,
     ) -> Result<bool, wit::Error> {
-        let value = value_from_wit(value).map_err(map_error)?;
-        self.site
-            .set(key, value, options_from_wit(options))
-            .map_err(map_error)
+        accessor.with(|mut access| {
+            let view = access.get();
+            let value = value_from_wit(value).map_err(map_error)?;
+            view.site
+                .set(key, value, options_from_wit(options))
+                .map_err(map_error)
+        })
     }
 
-    fn delete(&mut self, key: String) -> bool {
-        self.site.delete(&key)
+    async fn delete(accessor: &Accessor<T, Self>, key: String) -> bool {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.delete(&key)
+        })
     }
 
-    fn exists(&mut self, key: String) -> bool {
-        self.site.exists(&key)
+    async fn exists(accessor: &Accessor<T, Self>, key: String) -> bool {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.exists(&key)
+        })
     }
 
-    fn expire(&mut self, key: String, ttl_ms: u64) -> Result<bool, wit::Error> {
-        self.site.expire(&key, ttl_ms).map_err(map_error)
+    async fn expire(
+        accessor: &Accessor<T, Self>,
+        key: String,
+        ttl_ms: u64,
+    ) -> Result<bool, wit::Error> {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.expire(&key, ttl_ms).map_err(map_error)
+        })
     }
 
-    fn persist(&mut self, key: String) -> bool {
-        self.site.persist(&key)
+    async fn persist(accessor: &Accessor<T, Self>, key: String) -> bool {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.persist(&key)
+        })
     }
 
-    fn ttl(&mut self, key: String) -> wit::TtlStatus {
-        match self.site.ttl(&key) {
-            TtlStatus::Missing => wit::TtlStatus::Missing,
-            TtlStatus::Persistent => wit::TtlStatus::Persistent,
-            TtlStatus::Expiring(ms) => wit::TtlStatus::Expiring(ms),
-        }
+    async fn ttl(accessor: &Accessor<T, Self>, key: String) -> wit::TtlStatus {
+        accessor.with(|mut access| {
+            let view = access.get();
+            match view.site.ttl(&key) {
+                TtlStatus::Missing => wit::TtlStatus::Missing,
+                TtlStatus::Persistent => wit::TtlStatus::Persistent,
+                TtlStatus::Expiring(ms) => wit::TtlStatus::Expiring(ms),
+            }
+        })
     }
 
-    fn increment(&mut self, key: String, delta: i64) -> Result<i64, wit::Error> {
-        self.site.increment(&key, delta).map_err(map_error)
+    async fn increment(
+        accessor: &Accessor<T, Self>,
+        key: String,
+        delta: i64,
+    ) -> Result<i64, wit::Error> {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.increment(&key, delta).map_err(map_error)
+        })
     }
 
-    fn compare_and_swap(
-        &mut self,
+    async fn compare_and_swap(
+        accessor: &Accessor<T, Self>,
         key: String,
         expected: Option<wit::Value>,
         new_value: wit::Value,
         options: Option<wit::WriteOptions>,
     ) -> Result<bool, wit::Error> {
-        let expected = expected
-            .map(value_from_wit)
-            .transpose()
-            .map_err(map_error)?;
-        let new_value = value_from_wit(new_value).map_err(map_error)?;
-        self.site
-            .compare_and_swap(
-                &key,
-                expected.as_ref(),
-                new_value,
-                options_from_wit(options),
-            )
-            .map_err(map_error)
+        accessor.with(|mut access| {
+            let view = access.get();
+            let expected = expected
+                .map(value_from_wit)
+                .transpose()
+                .map_err(map_error)?;
+            let new_value = value_from_wit(new_value).map_err(map_error)?;
+            view.site
+                .compare_and_swap(
+                    &key,
+                    expected.as_ref(),
+                    new_value,
+                    options_from_wit(options),
+                )
+                .map_err(map_error)
+        })
     }
 
-    fn keys(&mut self) -> Vec<String> {
-        self.site.keys()
+    async fn keys(accessor: &Accessor<T, Self>) -> Vec<String> {
+        accessor.with(|mut access| {
+            let view = access.get();
+            view.site.keys()
+        })
     }
 }
-
 struct HasSharedKv;
 
 impl wasmtime::component::HasData for HasSharedKv {

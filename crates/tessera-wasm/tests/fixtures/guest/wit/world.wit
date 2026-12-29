@@ -1,4 +1,4 @@
-package fixture:host;
+﻿package fixture:host;
 
 world config-imports {
   import wasi:config/store@0.2.0-rc.1;
@@ -14,4 +14,12 @@ world database-imports {
 
 world shared-kv-imports {
   import tessera:shared-kv/store@0.1.0;
+}
+
+world guest {
+  include wasi:http/service@0.3.0;
+  import wasi:cli/environment@0.3.0;
+  import wasi:cli/exit@0.3.0;
+  include wasi:filesystem/imports@0.3.0;
+  include wasi:sockets/imports@0.3.0;
 }

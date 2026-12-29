@@ -1,4 +1,4 @@
-//! WASI Preview 2 host context for Wasm site instances.
+//! WASI host context for Wasm site instances (WASI 0.3 async plus legacy p2 capabilities).
 //!
 //! Provides the standard WASI capabilities configured for a site: explicit
 //! `[wasm.env]` variables, confined `[wasm.fs]` preopens, captured stdio,
