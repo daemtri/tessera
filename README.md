@@ -915,7 +915,7 @@ ReadWritePaths=/var/lib/tessera/data
 
 ## 示例站点
 
-仓库内 `sites/guizhouxinfu/` 是已迁移到新扁平 `site.toml`、MiniJinja 模板与 `public/` 静态目录的完整示例站点（多页面、静态资源、SQLite 联系表单与定时清理），可直接用 `tessera check --site` 校验并运行。
+仓库内 `sites/inkos/` 为示例站点；原 `guizhouxinfu` 官网已拆分至独立私有仓库 `daemtri/guizhouxinfu`，部署时复制为 `sites/guizhouxinfu/` 即可，仍可直接用 `tessera check --site` 校验。
 
 ## 开发
 
