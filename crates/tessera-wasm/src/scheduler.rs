@@ -64,7 +64,6 @@ pub(crate) fn validate_scheduler_export(
     Ok(true)
 }
 
-#[allow(dead_code)] // used by the worker tick loop added in Task 4
 pub(crate) async fn call_tick(
     exports: &SchedulerExport,
     store: &mut Store<HostState>,

@@ -2,7 +2,9 @@ mod common;
 
 use common::*;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tessera_runtime::{RuntimeError, SiteRuntime};
 use tessera_wasm::{WasmError, check_wasm_component, check_wasm_component_with_schedule};
 
 fn fixture(name: &str) -> PathBuf {
@@ -92,4 +94,162 @@ fn spawn_requires_scheduler_export_only_when_schedule_interval_is_set() {
     config.wasm.schedule_interval = Some(Duration::from_millis(100));
     let runtime = tessera_wasm::spawn_wasm_runtime(config).unwrap();
     runtime.shutdown();
+}
+
+fn scheduler_runtime(
+    dir: &Path,
+    timeout_ms: u64,
+    schedule_interval: Option<Duration>,
+) -> Arc<dyn SiteRuntime> {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(
+        fixture("wasi_scheduler_guest.wasm"),
+        dir.join("index.wasm"),
+    )
+    .unwrap();
+    let mut config = cfg(dir, timeout_ms);
+    config.wasm.schedule_interval = schedule_interval;
+    tessera_wasm::spawn_wasm_runtime(config).unwrap()
+}
+
+async fn ticks(runtime: &Arc<dyn SiteRuntime>) -> (u64, u64) {
+    let resp = runtime.handle(get("/ticks")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8_lossy(&resp.body);
+    let (count, last_now) = body
+        .split_once(':')
+        .unwrap_or_else(|| panic!("unexpected /ticks body: {body:?}"));
+    (count.parse().unwrap(), last_now.parse().unwrap())
+}
+
+async fn wait_ticks(runtime: &Arc<dyn SiteRuntime>, min: u64, deadline_ms: u64) -> (u64, u64) {
+    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    loop {
+        let current = ticks(runtime).await;
+        if current.0 >= min {
+            return current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {min} ticks, last {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn ticks_fire_on_schedule_and_not_without_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = scheduler_runtime(
+        dir.path(),
+        2000,
+        Some(Duration::from_millis(100)),
+    );
+    let (count, last_now) = wait_ticks(&runtime, 2, 3000).await;
+    assert!(count >= 2);
+    assert!(
+        last_now > 1_600_000_000_000,
+        "last_now should be Unix milliseconds, got {last_now}"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let later = ticks(&runtime).await;
+    assert!(
+        later.0 > count,
+        "expected ticks to keep firing: before {count}, after {}",
+        later.0
+    );
+    runtime.shutdown();
+
+    // Without schedule_interval, even an exported tick is never invoked.
+    let dir2 = tempfile::tempdir().unwrap();
+    let runtime = scheduler_runtime(dir2.path(), 2000, None);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let (count, _) = ticks(&runtime).await;
+    assert_eq!(count, 0, "tick must not run when schedule_interval is unset");
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn ticks_are_not_starved_by_continuous_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = scheduler_runtime(
+        dir.path(),
+        2000,
+        Some(Duration::from_millis(100)),
+    );
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let mut last = (0, 0);
+    while Instant::now() < deadline {
+        last = ticks(&runtime).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        last.0 >= 2,
+        "ticks must run between continuous requests, last {last:?}"
+    );
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn tick_trap_and_timeout_rebuild_instance_and_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = scheduler_runtime(
+        dir.path(),
+        300,
+        Some(Duration::from_millis(100)),
+    );
+    let (previous, _) = wait_ticks(&runtime, 3, 3000).await;
+    assert!(previous >= 3);
+
+    // Trap the next tick: the instance is destroyed and rebuilt on the next call.
+    let resp = runtime.handle(get("/trap-tick")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    loop {
+        let current = ticks(&runtime).await;
+        if current.0 < previous {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for instance rebuild after trap, last {current:?} (previous {previous})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_ticks(&runtime, 1, 3000).await;
+
+    // Hang the next tick: it times out, the instance is destroyed, and both
+    // requests and future ticks continue on a fresh instance.
+    let resp = runtime.handle(get("/hang-tick")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    loop {
+        match runtime.handle(get("/ticks")).await {
+            Ok(resp) if resp.status == 200 => break,
+            _ if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            other => panic!("timed out waiting for rebuild after hanging tick: {other:?}"),
+        }
+    }
+    wait_ticks(&runtime, 1, 3000).await;
+    let resp = runtime.handle(get("/")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_stops_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = scheduler_runtime(
+        dir.path(),
+        2000,
+        Some(Duration::from_millis(100)),
+    );
+    wait_ticks(&runtime, 1, 3000).await;
+    runtime.shutdown();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let err = runtime.handle(get("/ticks")).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::Unavailable(_)), "{err:?}");
 }

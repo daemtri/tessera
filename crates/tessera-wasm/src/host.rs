@@ -2,9 +2,9 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderValue, Request, StatusCode, header};
@@ -258,7 +258,6 @@ fn build_pre(engine: &Engine, component: &Component) -> Result<HostPre, WasmErro
 struct Loaded {
     store: Store<HostState>,
     proxy: Proxy,
-    #[allow(dead_code)] // used by the worker tick loop added in Task 4
     scheduler: Option<SchedulerExport>,
 }
 
@@ -661,7 +660,45 @@ fn run_worker(
     };
     let _ = init_tx.send(Ok(()));
 
+    let schedule_interval = config.wasm.schedule_interval;
+    let mut next_tick: Option<Instant> = schedule_interval.map(|interval| Instant::now() + interval);
     loop {
+        if let Some(due) = next_tick {
+            if Instant::now() >= due {
+                process_tick(
+                    &rt,
+                    &mut loaded,
+                    &config,
+                    &engine,
+                    &pre,
+                    &mounts,
+                    &databases,
+                );
+                next_tick =
+                    schedule_interval.map(|interval| Instant::now() + interval);
+                continue;
+            }
+            let wait = due.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(Command::Request { req, reply }) => {
+                    let result = process_request(
+                        &rt,
+                        &mut loaded,
+                        *req,
+                        &config,
+                        &engine,
+                        &pre,
+                        &mounts,
+                        &databases,
+                    );
+                    let _ = reply.send(result);
+                }
+                Ok(Command::Shutdown) => break,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
         let command = match rx.recv() {
             Ok(command) => command,
             Err(_) => break,
@@ -688,6 +725,91 @@ fn run_worker(
     drop(loaded);
     drop(databases);
     drop(db_runtime);
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+async fn invoke_tick(
+    loaded: &mut Loaded,
+    config: &WasmConfig,
+    now_ms: u64,
+) -> Result<(), RequestFailure> {
+    let deadline = Instant::now() + config.runtime_timeout;
+    loaded.store.data_mut().reset_stdio();
+    let request_cancel = loaded.store.data_mut().begin_request();
+    let mut cancel_guard = RequestCancelGuard::new(request_cancel);
+    configure_store(&mut loaded.store, config, deadline)
+        .map_err(|err| RequestFailure::failed(format!("failed to configure store: {err:#}")))?;
+    let Some(exports) = loaded.scheduler.as_ref() else {
+        return Ok(());
+    };
+    let call = scheduler::call_tick(exports, &mut loaded.store, now_ms);
+    match tokio::time::timeout(config.runtime_timeout, call).await {
+        Ok(Ok(())) => {
+            cancel_guard.disarm();
+            Ok(())
+        }
+        Ok(Err(err)) => Err(map_call_error(err, deadline)),
+        Err(_) => Err(RequestFailure::timed_out()),
+    }
+}
+
+fn process_tick(
+    rt: &tokio::runtime::Runtime,
+    loaded: &mut Option<Loaded>,
+    config: &WasmConfig,
+    engine: &Engine,
+    pre: &HostPre,
+    mounts: &[ResolvedMount],
+    databases: &Arc<DatabaseManager>,
+) {
+    if loaded.is_none() {
+        match rt.block_on(instantiate_with_timeout(
+            engine, pre, config, mounts, databases,
+        )) {
+            Ok(instance) => *loaded = Some(instance),
+            Err(_) => {
+                tracing::error!(
+                    site = %config.site_id,
+                    kind = "instantiate_failed",
+                    "wasm scheduled tick failed"
+                );
+                return;
+            }
+        }
+    }
+    let now_ms = now_unix_ms();
+    let timeout = config.runtime_timeout;
+    let outcome = {
+        let instance = loaded.as_mut().expect("instance loaded");
+        rt.block_on(async {
+            match tokio::time::timeout(timeout, invoke_tick(instance, config, now_ms)).await {
+                Ok(result) => result,
+                Err(_) => Err(RequestFailure::timed_out()),
+            }
+        })
+    };
+    if let Some(instance) = loaded.as_mut() {
+        instance.store.data_mut().flush_stdio(&config.site_id);
+    }
+    if let Err(failure) = outcome {
+        *loaded = None;
+        let kind = if failure.timeout {
+            "timeout"
+        } else {
+            "failed"
+        };
+        tracing::error!(
+            site = %config.site_id,
+            kind,
+            "wasm scheduled tick failed"
+        );
+    }
 }
 
 fn process_request(
