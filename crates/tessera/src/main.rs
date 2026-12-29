@@ -355,7 +355,15 @@ fn check_site_dir(dir: &Path) -> Result<(), String> {
             }
         }
         SiteEntryKind::Wasm => {
-            if let Err(err) = tessera_wasm::check_wasm_component(&dir.join("index.wasm")) {
+            let schedule_interval = loaded
+                .config
+                .wasm
+                .as_ref()
+                .and_then(|wasm| wasm.schedule_interval);
+            if let Err(err) = tessera_wasm::check_wasm_component_with_schedule(
+                &dir.join("index.wasm"),
+                schedule_interval,
+            ) {
                 errors.push(err.to_string());
             }
         }

@@ -2,6 +2,7 @@
 
 mod database;
 mod host;
+mod scheduler;
 mod wasi;
 
 use std::collections::BTreeMap;
@@ -50,5 +51,14 @@ pub fn spawn_wasm_runtime(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, Wa
 /// The component must export `wasi:http/incoming-handler@0.2.x` with a callable
 /// `handle` function. Core WebAssembly modules are rejected.
 pub fn check_wasm_component(path: &std::path::Path) -> Result<(), WasmError> {
-    host::check_component(path)
+    host::check_component(path, false)
+}
+
+/// Compile and validate a component, additionally requiring the optional
+/// `tessera:scheduler/handler@0.1.0` export when a schedule interval is set.
+pub fn check_wasm_component_with_schedule(
+    path: &std::path::Path,
+    schedule_interval: Option<Duration>,
+) -> Result<(), WasmError> {
+    host::check_component(path, schedule_interval.is_some())
 }

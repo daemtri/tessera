@@ -329,6 +329,63 @@ fn check_site_rejects_invalid_wasm_and_accepts_valid_component() {
 }
 
 #[test]
+fn check_site_requires_scheduler_export_when_schedule_interval_configured() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let http_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tessera-wasm/tests/fixtures/wasi_http_guest.wasm");
+    let scheduler_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tessera-wasm/tests/fixtures/wasi_scheduler_guest.wasm");
+
+    let dir = sites.join("schedsite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let base_toml =
+        "id = \"schedsite\"\nbase_url = \"https://sched.example.com\"\n[[domains]]\nhost = \"sched.example.com\"\n";
+    std::fs::write(dir.join("index.wasm"), std::fs::read(&http_fixture).unwrap()).unwrap();
+
+    // schedule_interval set but component has no scheduler export -> reject.
+    std::fs::write(
+        dir.join("site.toml"),
+        format!("{base_toml}[wasm]\nschedule_interval = \"60s\"\n"),
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&dir).output().unwrap();
+    assert_failed_cleanly(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("tessera:scheduler/handler@0.1.0"),
+        "stderr={stderr}"
+    );
+
+    // Without schedule_interval the same component passes.
+    std::fs::write(dir.join("site.toml"), base_toml).unwrap();
+    let out = bin().args(["check", "--site"]).arg(&dir).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Scheduler fixture passes with schedule_interval configured.
+    std::fs::write(
+        dir.join("index.wasm"),
+        std::fs::read(&scheduler_fixture).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("site.toml"),
+        format!("{base_toml}[wasm]\nschedule_interval = \"60s\"\n"),
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&dir).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn check_resolves_config_relative_sites_root_and_cli_sites_dir() {
     let root = tempfile::tempdir().unwrap();
     let conf = root.path().join("conf");

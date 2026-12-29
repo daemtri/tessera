@@ -1,0 +1,5 @@
+package tessera:scheduler@0.1.0;
+
+interface handler {
+  tick: func(now-ms: u64);
+}

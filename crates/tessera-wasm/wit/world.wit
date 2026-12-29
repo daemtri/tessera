@@ -3,3 +3,7 @@ package tessera:wasm-host;
 world database-imports {
   import tessera:database/database@0.1.0;
 }
+
+world scheduler-export {
+  export tessera:scheduler/handler@0.1.0;
+}

@@ -21,6 +21,7 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
+use crate::scheduler::{self, SchedulerExport};
 use crate::wasi::{
     HostState, ResolvedMount, build_host_state, config_view, database_view, keyvalue_view,
     resolve_mounts,
@@ -171,12 +172,24 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
     Ok(linker)
 }
 
-fn validate_exports(component: &Component, engine: &Engine) -> Result<(), WasmError> {
-    let handle = project_handle(component, engine)?;
+fn validate_exports(
+    component: &Component,
+    engine: &Engine,
+    require_scheduler: bool,
+) -> Result<(), WasmError> {
     let linker = build_linker(engine)?;
     let instance_pre = linker
         .instantiate_pre(component)
         .map_err(|err| WasmError::Load(format!("component imports cannot be linked: {err:#}")))?;
+    // Validate the optional scheduler export first so malformed tick
+    // signatures are reported directly.
+    let has_scheduler = scheduler::validate_scheduler_export(&instance_pre, component, engine)?;
+    if require_scheduler && !has_scheduler {
+        return Err(missing_export(
+            "component must export tessera:scheduler/handler@0.1.0 with tick(now-ms: u64) when wasm.schedule_interval is configured",
+        ));
+    }
+    let handle = project_handle(component, engine)?;
     let pre = ProxyPre::<HostState>::new(instance_pre).map_err(|err| {
         missing_export(format!(
             "component does not satisfy wasi:http/proxy ABI: {err:#}"
@@ -199,7 +212,11 @@ fn validate_exports(component: &Component, engine: &Engine) -> Result<(), WasmEr
     Ok(())
 }
 
-fn compile_and_validate(engine: &Engine, bytes: &[u8]) -> Result<Component, WasmError> {
+fn compile_and_validate(
+    engine: &Engine,
+    bytes: &[u8],
+    require_scheduler: bool,
+) -> Result<Component, WasmError> {
     if is_core_module(bytes) {
         return Err(missing_export(
             "core WebAssembly module is not a component; expected a component exporting wasi:http/incoming-handler@0.2.x",
@@ -207,35 +224,47 @@ fn compile_and_validate(engine: &Engine, bytes: &[u8]) -> Result<Component, Wasm
     }
     let component =
         Component::new(engine, bytes).map_err(|err| WasmError::Compile(format!("{err:#}")))?;
-    validate_exports(&component, engine)?;
+    validate_exports(&component, engine, require_scheduler)?;
     Ok(component)
 }
 
-pub(crate) fn check_component(path: &Path) -> Result<(), WasmError> {
+pub(crate) fn check_component(path: &Path, require_scheduler: bool) -> Result<(), WasmError> {
     let engine = shared_engine()?;
     let bytes = std::fs::read(path)
         .map_err(|err| WasmError::Io(format!("failed to read {}: {err}", path.display())))?;
-    compile_and_validate(&engine, &bytes)?;
+    compile_and_validate(&engine, &bytes, require_scheduler)?;
     Ok(())
 }
 
-fn build_pre(engine: &Engine, component: &Component) -> Result<ProxyPre<HostState>, WasmError> {
+struct HostPre {
+    proxy_pre: ProxyPre<HostState>,
+    has_scheduler: bool,
+}
+
+fn build_pre(engine: &Engine, component: &Component) -> Result<HostPre, WasmError> {
     let linker = build_linker(engine)?;
     let instance_pre = linker
         .instantiate_pre(component)
         .map_err(|err| WasmError::Load(format!("failed to pre-instantiate component: {err:#}")))?;
-    ProxyPre::new(instance_pre)
-        .map_err(|err| WasmError::MissingExport(format!("invalid wasi:http component: {err:#}")))
+    let has_scheduler = scheduler::validate_scheduler_export(&instance_pre, component, engine)?;
+    let proxy_pre = ProxyPre::new(instance_pre)
+        .map_err(|err| WasmError::MissingExport(format!("invalid wasi:http component: {err:#}")))?;
+    Ok(HostPre {
+        proxy_pre,
+        has_scheduler,
+    })
 }
 
 struct Loaded {
     store: Store<HostState>,
     proxy: Proxy,
+    #[allow(dead_code)] // used by the worker tick loop added in Task 4
+    scheduler: Option<SchedulerExport>,
 }
 
 async fn instantiate(
     engine: &Engine,
-    pre: &ProxyPre<HostState>,
+    pre: &HostPre,
     config: &WasmConfig,
     mounts: &[ResolvedMount],
     databases: &Arc<DatabaseManager>,
@@ -245,16 +274,28 @@ async fn instantiate(
     store.limiter(|state| &mut state.limits);
     let deadline = Instant::now() + config.runtime_timeout;
     configure_store(&mut store, config, deadline).map_err(|err| format!("{err:#}"))?;
-    let proxy = pre
+    let instance = pre
+        .proxy_pre
+        .instance_pre()
         .instantiate_async(&mut store)
         .await
         .map_err(|err| format!("{err:#}"))?;
-    Ok(Loaded { store, proxy })
+    let proxy = Proxy::new(&mut store, &instance).map_err(|err| format!("{err:#}"))?;
+    let scheduler = if pre.has_scheduler {
+        Some(SchedulerExport::new(&mut store, &instance).map_err(|err| format!("{err:#}"))?)
+    } else {
+        None
+    };
+    Ok(Loaded {
+        store,
+        proxy,
+        scheduler,
+    })
 }
 
 async fn instantiate_with_timeout(
     engine: &Engine,
-    pre: &ProxyPre<HostState>,
+    pre: &HostPre,
     config: &WasmConfig,
     mounts: &[ResolvedMount],
     databases: &Arc<DatabaseManager>,
@@ -554,7 +595,11 @@ fn run_worker(
             return;
         }
     };
-    let component = match compile_and_validate(&engine, &bytes) {
+    let component = match compile_and_validate(
+        &engine,
+        &bytes,
+        config.wasm.schedule_interval.is_some(),
+    ) {
         Ok(component) => component,
         Err(err) => {
             let _ = init_tx.send(Err(err));
@@ -651,7 +696,7 @@ fn process_request(
     req: RuntimeRequest,
     config: &WasmConfig,
     engine: &Engine,
-    pre: &ProxyPre<HostState>,
+    pre: &HostPre,
     mounts: &[ResolvedMount],
     databases: &Arc<DatabaseManager>,
 ) -> Result<RuntimeResponse, RuntimeError> {
