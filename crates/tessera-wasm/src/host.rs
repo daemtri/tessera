@@ -1,7 +1,7 @@
 //! Shared Wasmtime engine, worker thread and HTTP request/response bridging.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -541,48 +541,215 @@ struct Inner {
     ticks_enabled: Arc<AtomicBool>,
 }
 
+/// Owns the site database Tokio runtime and makes sure it is never dropped
+/// from inside an async Tokio context (which would panic).
+struct DbRuntimeGuard {
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl DbRuntimeGuard {
+    fn new(runtime: tokio::runtime::Runtime) -> Self {
+        Self {
+            runtime: Some(runtime),
+        }
+    }
+}
+
+impl Drop for DbRuntimeGuard {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || drop(runtime));
+        } else {
+            drop(runtime);
+        }
+    }
+}
+
+struct SharedDatabases {
+    manager: Arc<DatabaseManager>,
+    _runtime: DbRuntimeGuard,
+}
+
+impl SharedDatabases {
+    fn manager(&self) -> Arc<DatabaseManager> {
+        self.manager.clone()
+    }
+}
+
+struct SharedSite {
+    config: Arc<WasmConfig>,
+    component: Arc<Component>,
+    mounts: Arc<Vec<ResolvedMount>>,
+    databases: Arc<SharedDatabases>,
+}
+
+struct WorkerPool {
+    senders: Vec<mpsc::Sender<Command>>,
+    next: AtomicUsize,
+}
+
+impl WorkerPool {
+    fn dispatch(
+        &self,
+        req: RuntimeRequest,
+    ) -> Result<oneshot::Receiver<Result<RuntimeResponse, RuntimeError>>, RuntimeError> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.senders[index]
+            .send(Command::Request {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| RuntimeError::Unavailable("wasm worker is not running".to_string()))?;
+        Ok(reply_rx)
+    }
+}
+
+enum SchedulerCommand {
+    Shutdown,
+}
+
 struct WasmHandle {
     inner: Arc<Inner>,
-    tx: mpsc::Sender<Command>,
+    pool: WorkerPool,
+    scheduler: Option<mpsc::Sender<SchedulerCommand>>,
 }
 
 pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmError> {
     let site_id = config.site_id.clone();
-    let mounts = resolve_mounts(&config)?;
-    let (tx, rx) = mpsc::channel::<Command>();
-    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
+    let engine = shared_engine()?;
+    let path = config.site_dir.join("index.wasm");
+    let bytes = std::fs::read(&path).map_err(|err| {
+        WasmError::Io(format!("failed to read {}: {err}", path.display()))
+    })?;
+    let component = Arc::new(compile_and_validate(
+        &engine,
+        &bytes,
+        config.wasm.schedule_interval.is_some(),
+    )?);
+    let mounts = Arc::new(resolve_mounts(&config)?);
+    let db_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .thread_name(format!("tessera-wasm-db-{site_id}"))
+        .build()
+        .map_err(|err| {
+            WasmError::Runtime(format!("failed to create wasm database runtime: {err}"))
+        })?;
+    let manager = Arc::new(DatabaseManager::new(
+        config.site_id.clone(),
+        config.databases.clone(),
+        db_runtime.handle().clone(),
+    ));
+    let databases = Arc::new(SharedDatabases {
+        manager,
+        _runtime: DbRuntimeGuard::new(db_runtime),
+    });
+    let worker_count = config.wasm.workers.max(1);
+    let allow_ticks = worker_count == 1;
+    let shared = Arc::new(SharedSite {
+        config: Arc::new(config),
+        component,
+        mounts,
+        databases,
+    });
     let shutdown = Arc::new(AtomicBool::new(false));
     let ticks_enabled = Arc::new(AtomicBool::new(true));
-    let worker_ticks_enabled = ticks_enabled.clone();
-    let thread_name = format!("tessera-wasm-{site_id}");
 
-    std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || run_worker(config, mounts, rx, init_tx, worker_ticks_enabled))
-        .map_err(|err| WasmError::Runtime(format!("failed to spawn wasm worker: {err}")))?;
-
-    match init_rx.recv() {
-        Ok(Ok(())) => Ok(Arc::new(WasmHandle {
-            inner: Arc::new(Inner {
-                site_id,
-                shutdown,
-                ticks_enabled,
-            }),
-            tx,
-        })),
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err(WasmError::Runtime(
-            "wasm worker exited during initialization".to_string(),
-        )),
+    let mut senders = Vec::with_capacity(worker_count);
+    let mut handles = Vec::with_capacity(worker_count);
+    let mut init_rxs = Vec::with_capacity(worker_count);
+    for index in 0..worker_count {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
+        let thread_name = if worker_count == 1 {
+            format!("tessera-wasm-{site_id}")
+        } else {
+            format!("tessera-wasm-{site_id}-{index}")
+        };
+        let shared_for_worker = Arc::clone(&shared);
+        let ticks_for_worker = Arc::clone(&ticks_enabled);
+        match std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                run_worker(
+                    shared_for_worker,
+                    rx,
+                    init_tx,
+                    ticks_for_worker,
+                    allow_ticks,
+                )
+            }) {
+            Ok(handle) => {
+                senders.push(tx);
+                handles.push(handle);
+                init_rxs.push(init_rx);
+            }
+            Err(err) => {
+                for sender in &senders {
+                    let _ = sender.send(Command::Shutdown);
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                return Err(WasmError::Runtime(format!(
+                    "failed to spawn wasm worker: {err}"
+                )));
+            }
+        }
     }
+
+    let mut first_error: Option<WasmError> = None;
+    for init_rx in init_rxs {
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            Err(_) => {
+                if first_error.is_none() {
+                    first_error = Some(WasmError::Runtime(
+                        "wasm worker exited during initialization".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        for sender in &senders {
+            let _ = sender.send(Command::Shutdown);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        return Err(err);
+    }
+
+    Ok(Arc::new(WasmHandle {
+        inner: Arc::new(Inner {
+            site_id,
+            shutdown,
+            ticks_enabled,
+        }),
+        pool: WorkerPool {
+            senders,
+            next: AtomicUsize::new(0),
+        },
+        scheduler: None,
+    }))
 }
 
 fn run_worker(
-    config: WasmConfig,
-    mounts: Vec<ResolvedMount>,
+    shared: Arc<SharedSite>,
     rx: mpsc::Receiver<Command>,
     init_tx: mpsc::SyncSender<Result<(), WasmError>>,
     ticks_enabled: Arc<AtomicBool>,
+    allow_ticks: bool,
 ) {
     let engine = match shared_engine() {
         Ok(engine) => engine,
@@ -591,29 +758,7 @@ fn run_worker(
             return;
         }
     };
-    let path = config.site_dir.join("index.wasm");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = init_tx.send(Err(WasmError::Io(format!(
-                "failed to read {}: {err}",
-                path.display()
-            ))));
-            return;
-        }
-    };
-    let component = match compile_and_validate(
-        &engine,
-        &bytes,
-        config.wasm.schedule_interval.is_some(),
-    ) {
-        Ok(component) => component,
-        Err(err) => {
-            let _ = init_tx.send(Err(err));
-            return;
-        }
-    };
-    let pre = match build_pre(&engine, &component) {
+    let pre = match build_pre(&engine, &shared.component) {
         Ok(pre) => pre,
         Err(err) => {
             let _ = init_tx.send(Err(err));
@@ -632,30 +777,13 @@ fn run_worker(
             return;
         }
     };
-    let db_runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .thread_name(format!("tessera-wasm-db-{}", config.site_id))
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            let _ = init_tx.send(Err(WasmError::Runtime(format!(
-                "failed to create wasm database runtime: {err}"
-            ))));
-            return;
-        }
-    };
-    let databases = Arc::new(DatabaseManager::new(
-        config.site_id.clone(),
-        config.databases.clone(),
-        db_runtime.handle().clone(),
-    ));
+    let databases = shared.databases.manager();
+    let config = &shared.config;
     let mut loaded = match rt.block_on(instantiate_with_timeout(
         &engine,
         &pre,
-        &config,
-        &mounts,
+        config,
+        &shared.mounts,
         &databases,
     )) {
         Ok(loaded) => Some(loaded),
@@ -668,7 +796,11 @@ fn run_worker(
     };
     let _ = init_tx.send(Ok(()));
 
-    let schedule_interval = config.wasm.schedule_interval;
+    let schedule_interval = if allow_ticks {
+        config.wasm.schedule_interval
+    } else {
+        None
+    };
     let mut next_tick: Option<Instant> = schedule_interval.map(|interval| Instant::now() + interval);
     loop {
         if let Some(due) = next_tick {
@@ -677,14 +809,13 @@ fn run_worker(
                     process_tick(
                         &rt,
                         &mut loaded,
-                        &config,
+                        config,
                         &engine,
                         &pre,
-                        &mounts,
+                        &shared.mounts,
                         &databases,
                     );
-                    next_tick =
-                        schedule_interval.map(|interval| Instant::now() + interval);
+                    next_tick = schedule_interval.map(|interval| Instant::now() + interval);
                 } else {
                     // Background ticking was stopped (hot reload/retire): keep
                     // serving draining requests but never tick again.
@@ -699,10 +830,10 @@ fn run_worker(
                         &rt,
                         &mut loaded,
                         *req,
-                        &config,
+                        config,
                         &engine,
                         &pre,
-                        &mounts,
+                        &shared.mounts,
                         &databases,
                     );
                     let _ = reply.send(result);
@@ -723,10 +854,10 @@ fn run_worker(
                     &rt,
                     &mut loaded,
                     *req,
-                    &config,
+                    config,
                     &engine,
                     &pre,
-                    &mounts,
+                    &shared.mounts,
                     &databases,
                 );
                 let _ = reply.send(result);
@@ -738,7 +869,6 @@ fn run_worker(
     }
     drop(loaded);
     drop(databases);
-    drop(db_runtime);
 }
 
 fn now_unix_ms() -> u64 {
@@ -890,13 +1020,7 @@ impl SiteRuntime for WasmHandle {
                 self.inner.site_id
             )));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(Command::Request {
-                req: Box::new(req),
-                reply: reply_tx,
-            })
-            .map_err(|_| RuntimeError::Unavailable("wasm worker is not running".to_string()))?;
+        let reply_rx = self.pool.dispatch(req)?;
         match reply_rx.await {
             Ok(result) => result,
             Err(_) => Err(RuntimeError::Unavailable(
@@ -907,7 +1031,12 @@ impl SiteRuntime for WasmHandle {
 
     fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
-        let _ = self.tx.send(Command::Shutdown);
+        for sender in &self.pool.senders {
+            let _ = sender.send(Command::Shutdown);
+        }
+        if let Some(scheduler) = &self.scheduler {
+            let _ = scheduler.send(SchedulerCommand::Shutdown);
+        }
     }
 
     fn stop_background(&self) {
