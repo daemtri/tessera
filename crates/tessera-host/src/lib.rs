@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use router::normalize_host;
+pub use tessera_config::CapabilitiesConfig;
 
 /// Maximum time to wait after a shutdown signal for in-flight connections and
 /// requests to drain. Bounded so a stalled client (for example a partial POST
@@ -29,6 +30,7 @@ pub struct HostConfig {
     pub trust_proxy: bool,
     pub version: String,
     pub watch_debounce: Duration,
+    pub capabilities: CapabilitiesConfig,
 }
 
 /// Errors returned while building or running the host.
@@ -199,6 +201,7 @@ mod tests {
             trust_proxy: false,
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
+            capabilities: Default::default(),
         })
         .unwrap();
         assert!(host.watcher.lock().unwrap().is_some());
@@ -239,6 +242,7 @@ mod tests {
             trust_proxy: false,
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
+            capabilities: Default::default(),
         })
         .unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -296,6 +300,7 @@ mod tests {
             trust_proxy: false,
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
+            capabilities: Default::default(),
         })
         .unwrap();
         let registry = host.registry.clone();

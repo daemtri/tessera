@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,19 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub sites: SitesConfig,
     pub acme: AcmeConfig,
+    pub capabilities: CapabilitiesConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CapabilitiesConfig {
+    pub sites: BTreeMap<String, SitesGrantConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitesGrantConfig {
+    pub allowed_sites: Vec<String>,
+    pub allow_create: bool,
+    pub allow_delete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +57,8 @@ struct RawAppConfig {
     sites: RawSitesConfig,
     #[serde(default)]
     acme: RawAcmeConfig,
+    #[serde(default)]
+    capabilities: RawCapabilitiesConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,6 +83,21 @@ struct RawAcmeConfig {
     directory: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCapabilitiesConfig {
+    #[serde(default)]
+    sites: BTreeMap<String, RawSitesGrant>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSitesGrant {
+    allowed_sites: Option<Vec<String>>,
+    allow_create: Option<bool>,
+    allow_delete: Option<bool>,
+}
+
 pub fn default_app_config(base_dir: &Path) -> AppConfig {
     AppConfig {
         server: ServerConfig {
@@ -84,6 +115,7 @@ pub fn default_app_config(base_dir: &Path) -> AppConfig {
             email: None,
             directory: None,
         },
+        capabilities: CapabilitiesConfig::default(),
     }
 }
 
@@ -139,6 +171,8 @@ pub fn parse_app_config(source: &str, base_dir: &Path) -> Result<AppConfig, Conf
         _ => None,
     };
 
+    let capabilities = parse_capabilities(raw.capabilities)?;
+
     Ok(AppConfig {
         server: ServerConfig {
             listen,
@@ -148,7 +182,86 @@ pub fn parse_app_config(source: &str, base_dir: &Path) -> Result<AppConfig, Conf
         },
         sites: SitesConfig { root: sites_root },
         acme: AcmeConfig { email, directory },
+        capabilities,
     })
+}
+
+fn parse_capabilities(raw: RawCapabilitiesConfig) -> Result<CapabilitiesConfig, ConfigError> {
+    let mut sites = BTreeMap::new();
+    for (grantee, raw_grant) in raw.sites {
+        let grant_field = format!("capabilities.sites.{grantee}");
+        if !is_valid_site_id(&grantee) {
+            return Err(ConfigError::invalid(
+                grant_field,
+                "能力授权站点 ID 无效（需匹配 ^[a-z0-9][a-z0-9_-]{0,31}$）",
+            ));
+        }
+
+        let allowed_sites_field = format!("{grant_field}.allowed_sites");
+        let raw_allowed = raw_grant.allowed_sites.ok_or_else(|| {
+            ConfigError::invalid(&allowed_sites_field, "缺少必填字段 allowed_sites")
+        })?;
+        if raw_allowed.is_empty() {
+            return Err(ConfigError::invalid(
+                &allowed_sites_field,
+                "allowed_sites 不能为空",
+            ));
+        }
+        if raw_allowed.iter().any(|site| site == "*") {
+            if raw_allowed.len() != 1 {
+                return Err(ConfigError::invalid(
+                    &allowed_sites_field,
+                    "allowed_sites 包含 \"*\" 时不能再包含其他站点",
+                ));
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for site in &raw_allowed {
+                if !is_valid_site_id(site) {
+                    return Err(ConfigError::invalid(
+                        &allowed_sites_field,
+                        format!("站点 ID {site:?} 无效（需匹配 ^[a-z0-9][a-z0-9_-]{{0,31}}$）"),
+                    ));
+                }
+                if site == &grantee {
+                    return Err(ConfigError::invalid(
+                        &allowed_sites_field,
+                        format!("授权站点 {grantee:?} 不能管理自身"),
+                    ));
+                }
+                if !seen.insert(site.as_str()) {
+                    return Err(ConfigError::invalid(
+                        &allowed_sites_field,
+                        format!("allowed_sites 包含重复站点 {site:?}"),
+                    ));
+                }
+            }
+        }
+
+        sites.insert(
+            grantee,
+            SitesGrantConfig {
+                allowed_sites: raw_allowed,
+                allow_create: raw_grant.allow_create.unwrap_or(false),
+                allow_delete: raw_grant.allow_delete.unwrap_or(false),
+            },
+        );
+    }
+    Ok(CapabilitiesConfig { sites })
+}
+
+fn is_valid_site_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
 pub fn load_app_config(path: &Path) -> Result<AppConfig, ConfigError> {

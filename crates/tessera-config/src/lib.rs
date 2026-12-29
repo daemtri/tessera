@@ -5,8 +5,8 @@ mod settings;
 mod site;
 
 pub use app::{
-    AcmeConfig, AppConfig, ServerConfig, SitesConfig, default_app_config, load_app_config,
-    parse_app_config,
+    AcmeConfig, AppConfig, CapabilitiesConfig, ServerConfig, SitesConfig, SitesGrantConfig,
+    default_app_config, load_app_config, parse_app_config,
 };
 pub use duration::{MAX_RUNTIME_TIMEOUT, MIN_RUNTIME_TIMEOUT, parse_duration};
 pub use error::ConfigError;

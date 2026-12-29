@@ -1220,6 +1220,51 @@ nested = { a = { b = "c" }, list = ["x", "y"] }
 }
 
 #[test]
+fn sites_capability_defaults_to_empty_and_parses_valid_grants() {
+    let base = Path::new("/tmp/tessera");
+    let cfg = parse_app_config("", base).unwrap();
+    assert!(cfg.capabilities.sites.is_empty());
+
+    let cfg = parse_app_config(
+        "[capabilities.sites.tessera_admin]\nallowed_sites = [\"*\"]\nallow_create = true\nallow_delete = true\n",
+        base,
+    )
+    .unwrap();
+    let grant = cfg.capabilities.sites.get("tessera_admin").unwrap();
+    assert_eq!(grant.allowed_sites, vec!["*"]);
+    assert!(grant.allow_create);
+    assert!(grant.allow_delete);
+
+    let cfg = parse_app_config(
+        "[capabilities.sites.manager]\nallowed_sites = [\"a\", \"future-site\"]\n",
+        base,
+    )
+    .unwrap();
+    let grant = cfg.capabilities.sites.get("manager").unwrap();
+    assert_eq!(grant.allowed_sites, vec!["a", "future-site"]);
+    assert!(!grant.allow_create);
+    assert!(!grant.allow_delete);
+}
+
+#[test]
+fn sites_grant_validation_rules() {
+    let base = Path::new("/tmp/tessera");
+    for src in [
+        "[capabilities.sites.manager]\n",
+        "[capabilities.sites.manager]\nallowed_sites = []\n",
+        "[capabilities.sites.manager]\nallowed_sites = [\"*\"]\nallow_create = \"yes\"\n",
+        "[capabilities.sites.manager]\nallowed_sites = [\"*\", \"a\"]\n",
+        "[capabilities.sites.manager]\nallowed_sites = [\"a\", \"a\"]\n",
+        "[capabilities.sites.manager]\nallowed_sites = [\"manager\"]\n",
+        "[capabilities.sites.manager]\nallowed_sites = [\"*\"]\nallowed_sites_extra = 1\n",
+        "[capabilities.sites.Bad_ID]\nallowed_sites = [\"*\"]\n",
+        "[capabilities.sites.manager]\nallowed_sites = [\"Bad ID\"]\n",
+    ] {
+        assert!(parse_app_config(src, base).is_err(), "{src}");
+    }
+}
+
+#[test]
 fn load_site_config_errors_on_missing_or_ambiguous_files() {
     let dir = tempfile::tempdir().unwrap();
     let site = dir.path().join("demo");

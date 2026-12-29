@@ -1265,6 +1265,7 @@ mod tests {
             trust_proxy: false,
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
+            capabilities: Default::default(),
         })
     }
 

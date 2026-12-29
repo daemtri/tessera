@@ -212,6 +212,7 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
         trust_proxy: app.server.trust_proxy,
         version: version.clone(),
         watch_debounce: Duration::from_millis(200),
+        capabilities: app.capabilities.clone(),
     };
     let host = build_host(config).map_err(|err| err.to_string())?;
     tracing::info!(
