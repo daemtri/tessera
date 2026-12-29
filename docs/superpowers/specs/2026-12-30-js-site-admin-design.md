@@ -53,7 +53,7 @@ allow_delete = false       # 可选，默认 false
 - `allow_create`、`allow_delete` 为可选布尔，默认 `false`。
 - 未知字段拒绝。
 - 配置只在启动时读取并随 `HostConfig` 传入；修改 `config.toml` 需要重启生效；JS 运行时不能修改授权。
-- **`site.toml` 不承载能力授权**：站点配置解析保持 `deny_unknown_fields`，在 `site.toml` 写入 `capabilities`、`[capabilities.sites.*]` 或其他授权字段会作为未知字段报错；管理能力的唯一来源是全局 `config.toml`。
+- **`site.toml` 不承载能力授权**：能力授权只在全局 `config.toml` 解析；`site.toml` 不新增授权字段、不读取授权配置、不做任何授权相关特殊处理，既有站点配置解析逻辑保持不变。
 - 未配置授权的站点 `require("sites")` 必须失败并保持 `unknown builtin module` 语义；配置了授权但站点目录不存在/不是 JS 站点时授权未使用，不影响其他站点。
 
 ### 2.2 数据结构与宿主接线
