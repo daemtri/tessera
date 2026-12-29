@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -12,11 +12,18 @@ use sha2::{Digest, Sha256};
 use tessera_config::{DomainConfig, SiteConfig, SiteEntryKind, parse_site_config};
 use tessera_js::sites::SitesError;
 
+use super::config::{DomainDraft, SiteDraft, draft_to_toml, revision_of_toml};
 use super::policy::{
     MAX_PATH_BYTES, MAX_PATH_SEGMENTS, is_editable_file, is_valid_segment, validate_site_file_path,
     validate_site_id,
 };
-use super::{MAX_FILE_BYTES, MAX_SITE_FILES, MAX_SITE_TOTAL_BYTES, MAX_TEXT_EDIT_BYTES};
+use super::transaction::ChangeSet;
+use super::validate::validate_snapshot;
+use super::{
+    MAX_FILE_BYTES, MAX_SITE_FILES, MAX_SITE_TOTAL_BYTES, MAX_TEXT_EDIT_BYTES, unique_token,
+};
+
+const STARTER_INDEX_JS: &str = "app.get(\"/\", function () { return \"site ready\"; });\n";
 
 pub(crate) struct UploadFile {
     pub(crate) size: u64,
@@ -117,21 +124,29 @@ impl SitesWorkspace {
     pub(crate) fn sites_get(&self, id: &str) -> Result<Value, SitesError> {
         let site = self.open_site(id)?;
         let (config, entry, config_toml) = load_site_from_dir(id, &site)?;
-        let revision = sha256_hex(config_toml.as_bytes());
+        let revision = revision_of_toml(&config_toml);
         let raw_toml: toml::Value = toml::from_str(&config_toml)
             .map_err(|_| SitesError::new("invalid_config", "site.toml 解析失败"))?;
         let runtime_timeout = raw_toml
             .get("runtime_timeout")
             .and_then(|value| value.as_str())
-            .map(|value| Value::String(value.to_string()))
-            .unwrap_or(Value::Null);
-        let draft = json!({
-            "base_url": config.base_url,
-            "default": config.default,
-            "runtime_timeout": runtime_timeout,
-            "domains": domains_json(&config.domains),
-            "settings": Value::Object(config.settings),
-        });
+            .map(str::to_string);
+        let draft = SiteDraft {
+            base_url: config.base_url,
+            default: config.default,
+            runtime_timeout,
+            domains: config
+                .domains
+                .iter()
+                .map(|domain| DomainDraft {
+                    host: domain.host.clone(),
+                    certificate: domain.certificate.clone(),
+                })
+                .collect(),
+            settings: config.settings,
+        };
+        let draft = serde_json::to_value(&draft)
+            .map_err(|_| SitesError::new("io_error", "无法序列化站点草稿"))?;
         Ok(json!({
             "id": id,
             "config_toml": config_toml,
@@ -139,6 +154,117 @@ impl SitesWorkspace {
             "entry_kind": entry_kind_str(entry),
             "draft": draft,
         }))
+    }
+
+    pub(crate) fn sites_create(&self, id: &str, draft: SiteDraft) -> Result<Value, SitesError> {
+        validate_site_id(id)?;
+        let root_path = canonicalize_sites_root(&self.sites_root)?;
+        let root = open_root_dir(&root_path)?;
+        match root.symlink_metadata(id) {
+            Ok(_) => return Err(SitesError::new("already_exists", "站点已存在")),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error("无法读取站点目录信息", err)),
+        }
+        let config_toml = draft_to_toml(id, &draft, None)?;
+        let revision = revision_of_toml(&config_toml);
+        let snapshot = TempSnapshot::create(&root, &root_path)?;
+        snapshot.write_file("site.toml", config_toml.as_bytes())?;
+        snapshot.write_file("index.js", STARTER_INDEX_JS.as_bytes())?;
+        validate_snapshot(&snapshot.site_dir, id, &self.sites_root)?;
+
+        match root.symlink_metadata(id) {
+            Ok(_) => return Err(SitesError::new("already_exists", "站点已存在")),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error("无法读取站点目录信息", err)),
+        }
+        let relative = snapshot.relative_site_dir();
+        root.rename(&relative, &root, Path::new(id))
+            .map_err(|err| io_error("无法创建站点目录", err))?;
+        Ok(json!({ "id": id, "revision": revision }))
+    }
+
+    pub(crate) fn sites_update_config(
+        &self,
+        id: &str,
+        draft: SiteDraft,
+        expected_revision: &str,
+    ) -> Result<Value, SitesError> {
+        let root_path = canonicalize_sites_root(&self.sites_root)?;
+        let root = open_root_dir(&root_path)?;
+        let site = open_site_dir(&root_path, id)?;
+        let (existing_toml, current_revision) = read_config_text(&site)?;
+        if current_revision != expected_revision {
+            return Err(SitesError::new(
+                "conflict",
+                "site.toml 已被修改，请刷新后重试",
+            ));
+        }
+        let new_toml = draft_to_toml(id, &draft, Some(&existing_toml))?;
+        let new_revision = revision_of_toml(&new_toml);
+        let snapshot = TempSnapshot::create(&root, &root_path)?;
+        copy_confined_site_files(&site, &snapshot)?;
+        snapshot.write_file("site.toml", new_toml.as_bytes())?;
+        validate_snapshot(&snapshot.site_dir, id, &self.sites_root)?;
+
+        let mut changes = ChangeSet::new();
+        changes.set_config_toml(new_toml);
+        super::transaction::apply_change_set(&self.sites_root, &self.data_dir, id, changes, None)?;
+        Ok(json!({ "id": id, "revision": new_revision }))
+    }
+
+    pub(crate) fn sites_save_raw_config(
+        &self,
+        id: &str,
+        config_toml: &str,
+        expected_revision: &str,
+    ) -> Result<Value, SitesError> {
+        let root_path = canonicalize_sites_root(&self.sites_root)?;
+        let root = open_root_dir(&root_path)?;
+        let site = open_site_dir(&root_path, id)?;
+        let (_existing_toml, current_revision) = read_config_text(&site)?;
+        if current_revision != expected_revision {
+            return Err(SitesError::new(
+                "conflict",
+                "site.toml 已被修改，请刷新后重试",
+            ));
+        }
+        if config_toml.len() > MAX_FILE_BYTES {
+            return Err(SitesError::new("limit_exceeded", "site.toml 超过大小限制"));
+        }
+        let new_revision = revision_of_toml(config_toml);
+        let snapshot = TempSnapshot::create(&root, &root_path)?;
+        copy_confined_site_files(&site, &snapshot)?;
+        snapshot.write_file("site.toml", config_toml.as_bytes())?;
+        validate_snapshot(&snapshot.site_dir, id, &self.sites_root)?;
+
+        let mut changes = ChangeSet::new();
+        changes.set_config_toml(config_toml.to_string());
+        super::transaction::apply_change_set(&self.sites_root, &self.data_dir, id, changes, None)?;
+        Ok(json!({ "id": id, "revision": new_revision }))
+    }
+
+    pub(crate) fn sites_delete(&self, id: &str, confirm_id: &str) -> Result<Value, SitesError> {
+        validate_site_id(id)?;
+        if confirm_id != id {
+            return Err(SitesError::new(
+                "invalid_argument",
+                "确认 ID 与要删除的站点 ID 不一致",
+            ));
+        }
+        let root = open_root_dir(&self.sites_root)?;
+        open_site_dir(&self.sites_root, id)?;
+        ensure_internal_dirs(&root, &[".tessera-admin", "trash"])?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        let trash_name = format!("{timestamp}-{}-{id}", unique_token());
+        let trash_rel = PathBuf::from(".tessera-admin")
+            .join("trash")
+            .join(&trash_name);
+        root.rename(Path::new(id), &root, &trash_rel)
+            .map_err(|err| io_error("无法删除站点目录", err))?;
+        Ok(json!({ "id": id }))
     }
 
     pub(crate) fn files_list(&self, id: &str) -> Result<Value, SitesError> {
@@ -210,36 +336,252 @@ impl SitesWorkspace {
     }
 
     fn open_root(&self) -> Result<Dir, SitesError> {
-        let root_path = std::fs::canonicalize(&self.sites_root).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                SitesError::new("not_found", "站点根目录不存在")
-            } else {
-                io_error("无法解析站点根目录", err)
-            }
-        })?;
-        Dir::open_ambient_dir(&root_path, ambient_authority())
-            .map_err(|err| io_error("无法打开站点根目录", err))
+        open_root_dir(&self.sites_root)
     }
 
     fn open_site(&self, id: &str) -> Result<Dir, SitesError> {
-        validate_site_id(id)?;
-        let root = self.open_root()?;
-        let meta = match root.symlink_metadata(id) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(SitesError::new("not_found", "站点不存在"));
-            }
-            Err(err) => return Err(io_error("无法读取站点目录信息", err)),
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(invalid_path("站点目录必须是普通目录"));
-        }
-        root.open_dir(id)
-            .map_err(|err| io_error("无法打开站点目录", err))
+        open_site_dir(&self.sites_root, id)
     }
 }
 
-fn load_site_from_dir(
+struct TempSnapshot {
+    tx_dir: PathBuf,
+    tx_name: String,
+    site_dir: PathBuf,
+}
+
+impl TempSnapshot {
+    fn create(root: &Dir, root_path: &Path) -> Result<Self, SitesError> {
+        let tx_name = unique_token();
+        ensure_internal_dirs(root, &[".tessera-admin", "tmp", tx_name.as_str(), "site"])?;
+        let tx_dir = root_path.join(".tessera-admin").join("tmp").join(&tx_name);
+        let site_dir = tx_dir.join("site");
+        Ok(Self {
+            tx_dir,
+            tx_name,
+            site_dir,
+        })
+    }
+
+    fn relative_site_dir(&self) -> PathBuf {
+        PathBuf::from(".tessera-admin")
+            .join("tmp")
+            .join(&self.tx_name)
+            .join("site")
+    }
+
+    fn write_file(&self, relative: &str, bytes: &[u8]) -> Result<(), SitesError> {
+        let target = self.site_dir.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| io_error("无法创建快照目录", err))?;
+        }
+        std::fs::write(&target, bytes).map_err(|err| io_error("无法写入快照文件", err))
+    }
+}
+
+impl Drop for TempSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tx_dir);
+        if let Some(parent) = self.tx_dir.parent() {
+            let _ = std::fs::remove_dir(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = std::fs::remove_dir(grandparent);
+            }
+        }
+    }
+}
+
+fn read_config_text(site: &Dir) -> Result<(String, String), SitesError> {
+    let bytes = read_regular_file(site, &["site.toml"], Some(MAX_FILE_BYTES))?
+        .ok_or_else(|| SitesError::new("invalid_config", "缺少 site.toml"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| SitesError::new("invalid_config", "site.toml 不是有效 UTF-8"))?;
+    let revision = revision_of_toml(&text);
+    Ok((text, revision))
+}
+
+fn copy_confined_site_files(site: &Dir, snapshot: &TempSnapshot) -> Result<(), SitesError> {
+    let mut files = BTreeMap::new();
+    let mut total_bytes: usize = 0;
+    for name in ["index.js", "index.wasm"] {
+        if !collect_confined_root_file(site, name, &mut files, &mut total_bytes)? {
+            continue;
+        }
+    }
+    for root_name in ["lib", "templates", "public"] {
+        match site.symlink_metadata(root_name) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid_path("站点资源目录必须是普通目录"));
+                }
+                let dir = site
+                    .open_dir(root_name)
+                    .map_err(|err| io_error("无法打开站点目录", err))?;
+                collect_confined_dir_files(site, &dir, root_name, &mut files, &mut total_bytes)?;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error("无法读取站点目录信息", err)),
+        }
+    }
+    for (path, bytes) in files {
+        snapshot.write_file(&path, &bytes)?;
+    }
+    Ok(())
+}
+
+fn collect_confined_root_file(
+    site: &Dir,
+    name: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<bool, SitesError> {
+    match site.symlink_metadata(name) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(invalid_path("站点入口必须是普通文件"));
+            }
+            let bytes = read_regular_file(site, &[name], Some(MAX_FILE_BYTES))?
+                .ok_or_else(|| io_error("站点文件消失", std::io::Error::other("missing")))?;
+            record_snapshot_memory(name, &bytes, files, total_bytes)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_error("无法读取站点文件信息", err)),
+    }
+}
+
+fn collect_confined_dir_files(
+    site: &Dir,
+    dir: &Dir,
+    prefix: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<(), SitesError> {
+    let entries = dir
+        .entries()
+        .map_err(|err| io_error("无法读取站点目录", err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| io_error("无法读取站点目录项", err))?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let file_type = entry
+            .file_type()
+            .map_err(|err| io_error("无法检查站点目录项", err))?;
+        if file_type.is_symlink() {
+            return Err(invalid_path("路径中不允许符号链接"));
+        }
+        let rel = format!("{prefix}/{name}");
+        if file_type.is_dir() {
+            let descend = matches!(prefix, "lib" | "public")
+                || prefix.starts_with("lib/")
+                || prefix.starts_with("public/");
+            if descend {
+                let segments: Vec<&str> = rel.split('/').collect();
+                if segments.len() < MAX_PATH_SEGMENTS
+                    && segments.iter().all(|segment| is_valid_segment(segment))
+                    && rel.len() <= MAX_PATH_BYTES
+                {
+                    let sub = entry
+                        .open_dir()
+                        .map_err(|err| io_error("无法打开站点目录", err))?;
+                    collect_confined_dir_files(site, &sub, &rel, files, total_bytes)?;
+                }
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            return Err(invalid_path("不支持的站点文件类型"));
+        }
+        if validate_site_file_path(&rel).is_err() {
+            continue;
+        }
+        let segments: Vec<&str> = rel.split('/').collect();
+        let bytes = read_regular_file(site, &segments, Some(MAX_FILE_BYTES))?
+            .ok_or_else(|| io_error("站点文件消失", std::io::Error::other("missing")))?;
+        record_snapshot_memory(&rel, &bytes, files, total_bytes)?;
+    }
+    Ok(())
+}
+
+fn record_snapshot_memory(
+    path: &str,
+    bytes: &[u8],
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<(), SitesError> {
+    if files.len() + 1 > MAX_SITE_FILES {
+        return Err(SitesError::new("limit_exceeded", "站点文件数量超过限制"));
+    }
+    let new_total = total_bytes.saturating_add(bytes.len());
+    if new_total > MAX_SITE_TOTAL_BYTES {
+        return Err(SitesError::new("limit_exceeded", "站点文件总大小超过限制"));
+    }
+    *total_bytes = new_total;
+    files.insert(path.to_string(), bytes.to_vec());
+    Ok(())
+}
+
+pub(super) fn canonicalize_sites_root(sites_root: &Path) -> Result<PathBuf, SitesError> {
+    std::fs::canonicalize(sites_root).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            SitesError::new("not_found", "站点根目录不存在")
+        } else {
+            io_error("无法解析站点根目录", err)
+        }
+    })
+}
+
+pub(super) fn open_root_dir(sites_root: &Path) -> Result<Dir, SitesError> {
+    let root_path = canonicalize_sites_root(sites_root)?;
+    Dir::open_ambient_dir(&root_path, ambient_authority())
+        .map_err(|err| io_error("无法打开站点根目录", err))
+}
+
+pub(super) fn open_site_dir(sites_root: &Path, id: &str) -> Result<Dir, SitesError> {
+    validate_site_id(id)?;
+    let root = open_root_dir(sites_root)?;
+    let meta = match root.symlink_metadata(id) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(SitesError::new("not_found", "站点不存在"));
+        }
+        Err(err) => return Err(io_error("无法读取站点目录信息", err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid_path("站点目录必须是普通目录"));
+    }
+    root.open_dir(id)
+        .map_err(|err| io_error("无法打开站点目录", err))
+}
+
+pub(super) fn ensure_internal_dirs(root: &Dir, segments: &[&str]) -> Result<(), SitesError> {
+    let mut current = root
+        .try_clone()
+        .map_err(|err| io_error("无法访问站点根目录", err))?;
+    for segment in segments {
+        match current.symlink_metadata(segment) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid_path("内部目录必须是普通目录"));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                current
+                    .create_dir(segment)
+                    .map_err(|err| io_error("无法创建内部目录", err))?;
+            }
+            Err(err) => return Err(io_error("无法读取内部目录信息", err)),
+        }
+        current = current
+            .open_dir(segment)
+            .map_err(|err| io_error("无法打开内部目录", err))?;
+    }
+    Ok(())
+}
+
+pub(super) fn load_site_from_dir(
     id: &str,
     site: &Dir,
 ) -> Result<(SiteConfig, SiteEntryKind, String), SitesError> {
@@ -372,7 +714,7 @@ fn record_file(
     Ok(())
 }
 
-fn read_regular_file(
+pub(super) fn read_regular_file(
     dir: &Dir,
     segments: &[&str],
     max_bytes: Option<usize>,
@@ -461,7 +803,7 @@ fn entry_kind_str(kind: SiteEntryKind) -> &'static str {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
     for byte in digest.iter() {
@@ -485,9 +827,51 @@ fn io_error(context: &str, err: std::io::Error) -> SitesError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sites::config::{DomainDraft, SiteDraft};
+    use crate::sites::transaction::{ChangeSet, apply_change_set};
     use std::path::Path;
+    use tessera_config::load_site_config;
 
     const INDEX_JS: &str = "app.get(\"/\", function () { return \"a\"; });\n";
+
+    fn draft(
+        base_url: &str,
+        hosts: &[&str],
+        default: bool,
+        runtime_timeout: Option<&str>,
+        settings: &[(&str, &str)],
+    ) -> SiteDraft {
+        SiteDraft {
+            base_url: base_url.to_string(),
+            default,
+            runtime_timeout: runtime_timeout.map(str::to_string),
+            domains: hosts
+                .iter()
+                .map(|host| DomainDraft {
+                    host: host.to_string(),
+                    certificate: None,
+                })
+                .collect(),
+            settings: settings
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.to_string(),
+                        serde_json::Value::String(value.to_string()),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn read_dir_names(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
     fn write_site(sites_root: &Path, id: &str, host: &str) {
         let dir = sites_root.join(id);
@@ -742,5 +1126,410 @@ mod tests {
             let err = workspace.files_read("a", "public/leak.txt").unwrap_err();
             assert_eq!(err.code, "invalid_path");
         }
+    }
+
+    #[test]
+    fn create_site_writes_valid_starter_and_rejects_duplicates() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "existing", "existing.example.com");
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let result = workspace
+            .sites_create(
+                "new",
+                draft(
+                    "https://new.example.com",
+                    &["new.example.com"],
+                    false,
+                    Some("2s"),
+                    &[("k", "v")],
+                ),
+            )
+            .unwrap();
+        assert_eq!(result["id"], "new");
+        let revision = result["revision"].as_str().unwrap();
+        assert_eq!(revision.len(), 64);
+        assert_eq!(
+            revision,
+            sha256_hex(&std::fs::read(sites_root.join("new/site.toml")).unwrap())
+        );
+
+        let loaded = load_site_config(&sites_root.join("new")).unwrap();
+        assert_eq!(loaded.config.base_url, "https://new.example.com");
+        assert_eq!(loaded.config.settings["k"], "v");
+        assert_eq!(
+            std::fs::read_to_string(sites_root.join("new/index.js")).unwrap(),
+            "app.get(\"/\", function () { return \"site ready\"; });\n"
+        );
+
+        let duplicate = workspace
+            .sites_create(
+                "new",
+                draft(
+                    "https://new2.example.com",
+                    &["new2.example.com"],
+                    false,
+                    None,
+                    &[],
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(duplicate.code, "already_exists");
+
+        let host_conflict = workspace
+            .sites_create(
+                "dup",
+                draft(
+                    "https://existing.example.com",
+                    &["existing.example.com"],
+                    false,
+                    None,
+                    &[],
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(host_conflict.code, "validation_failed");
+        assert!(!sites_root.join("dup").exists());
+
+        workspace
+            .sites_create(
+                "firstdef",
+                draft(
+                    "https://firstdef.example.com",
+                    &["firstdef.example.com"],
+                    true,
+                    None,
+                    &[],
+                ),
+            )
+            .unwrap();
+        let default_conflict = workspace
+            .sites_create(
+                "seconddef",
+                draft(
+                    "https://seconddef.example.com",
+                    &["seconddef.example.com"],
+                    true,
+                    None,
+                    &[],
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(default_conflict.code, "validation_failed");
+        assert!(!sites_root.join("seconddef").exists());
+    }
+
+    #[test]
+    fn update_config_preserves_advanced_sections_and_checks_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        let site_dir = sites_root.join("app");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(
+            site_dir.join("site.toml"),
+            r#"base_url = "https://app.example.com"
+default = false
+runtime_timeout = "1s"
+[[domains]]
+host = "app.example.com"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+extra_domains = ["static.example.com"]
+
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+
+[certificates.web.deploy]
+driver = "local"
+
+[databases.main]
+driver = "sqlite"
+dsn = "sqlite://app.db"
+
+[settings]
+title = "before"
+"#,
+        )
+        .unwrap();
+        std::fs::write(site_dir.join("index.js"), INDEX_JS).unwrap();
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let old_revision = workspace.sites_get("app").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let update = SiteDraft {
+            base_url: "https://www.app.example.com".to_string(),
+            default: false,
+            runtime_timeout: Some("3s".to_string()),
+            domains: vec![
+                DomainDraft {
+                    host: "app.example.com".to_string(),
+                    certificate: Some("web".to_string()),
+                },
+                DomainDraft {
+                    host: "www.app.example.com".to_string(),
+                    certificate: Some("web".to_string()),
+                },
+            ],
+            settings: serde_json::from_value(json!({"title": "after", "nested": {"n": 1}}))
+                .unwrap(),
+        };
+        let updated = workspace
+            .sites_update_config("app", update, &old_revision)
+            .unwrap();
+        assert_eq!(updated["id"], "app");
+        let new_revision = updated["revision"].as_str().unwrap().to_string();
+        assert_eq!(new_revision.len(), 64);
+        assert_ne!(new_revision, old_revision);
+
+        let config_toml = std::fs::read_to_string(site_dir.join("site.toml")).unwrap();
+        assert_eq!(new_revision, sha256_hex(config_toml.as_bytes()));
+        let loaded = load_site_config(&site_dir).unwrap();
+        assert_eq!(loaded.config.base_url, "https://www.app.example.com");
+        assert_eq!(
+            loaded.config.runtime_timeout,
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(loaded.config.domains.len(), 2);
+        assert_eq!(loaded.config.domains[1].host, "www.app.example.com");
+        assert_eq!(loaded.config.settings["title"], "after");
+        assert_eq!(loaded.config.settings["nested"]["n"], 1);
+        assert_eq!(loaded.config.databases["main"].driver, "sqlite");
+        assert_eq!(loaded.config.certificates["web"].zone, "example.com");
+        assert!(config_toml.contains("[databases.main]"));
+        assert!(config_toml.contains("[certificates.web]"));
+        assert_eq!(
+            workspace.sites_get("app").unwrap()["revision"],
+            new_revision
+        );
+
+        let stale = workspace
+            .sites_update_config(
+                "app",
+                draft(
+                    "https://www.app.example.com",
+                    &["www.app.example.com"],
+                    false,
+                    None,
+                    &[("title", "stale")],
+                ),
+                &old_revision,
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, "conflict");
+        assert_eq!(
+            std::fs::read(site_dir.join("site.toml")).unwrap(),
+            config_toml.as_bytes()
+        );
+    }
+
+    #[test]
+    fn save_raw_config_validates_and_rejects_invalid_config() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "jsapp", "jsapp.example.com");
+        let js_dir = sites_root.join("jsapp");
+        let js_index = "const marker = 1;\napp.get(\"/\", function () { return \"ok\"; });\n";
+        std::fs::write(js_dir.join("index.js"), js_index).unwrap();
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let revision = workspace.sites_get("jsapp").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let original_toml = std::fs::read(js_dir.join("site.toml")).unwrap();
+
+        let invalid_toml = workspace
+            .sites_save_raw_config("jsapp", "base_url = [", &revision)
+            .unwrap_err();
+        assert!(
+            matches!(
+                invalid_toml.code.as_str(),
+                "validation_failed" | "invalid_config"
+            ),
+            "{}",
+            invalid_toml.code
+        );
+        assert_eq!(
+            std::fs::read(js_dir.join("site.toml")).unwrap(),
+            original_toml
+        );
+        assert_eq!(
+            std::fs::read_to_string(js_dir.join("index.js")).unwrap(),
+            js_index
+        );
+
+        let duplicate_host = workspace
+            .sites_save_raw_config(
+                "jsapp",
+                "base_url = \"https://jsapp.example.com\"\n[[domains]]\nhost = \"jsapp.example.com\"\n[[domains]]\nhost = \"jsapp.example.com\"\n",
+                &revision,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                duplicate_host.code.as_str(),
+                "validation_failed" | "invalid_config"
+            ),
+            "{}",
+            duplicate_host.code
+        );
+        assert_eq!(
+            std::fs::read(js_dir.join("site.toml")).unwrap(),
+            original_toml
+        );
+
+        std::fs::write(js_dir.join("index.js"), "app.get(").unwrap();
+        let js_error = workspace
+            .sites_save_raw_config(
+                "jsapp",
+                "base_url = \"https://jsapp.example.com\"\n[[domains]]\nhost = \"jsapp.example.com\"\n[settings]\nnote = \"x\"\n",
+                &revision,
+            )
+            .unwrap_err();
+        assert_eq!(js_error.code, "validation_failed");
+        assert!(!js_error.message.contains("app.get"));
+        assert_eq!(
+            std::fs::read(js_dir.join("site.toml")).unwrap(),
+            original_toml
+        );
+        assert_eq!(
+            std::fs::read_to_string(js_dir.join("index.js")).unwrap(),
+            "app.get("
+        );
+
+        let wasm_dir = sites_root.join("wasmapp");
+        std::fs::create_dir_all(&wasm_dir).unwrap();
+        let wasm_toml = "base_url = \"https://wasmapp.example.com\"\n[[domains]]\nhost = \"wasmapp.example.com\"\n";
+        std::fs::write(wasm_dir.join("site.toml"), wasm_toml).unwrap();
+        std::fs::write(wasm_dir.join("index.wasm"), b"not wasm").unwrap();
+        let wasm_revision = workspace.sites_get("wasmapp").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let wasm_error = workspace
+            .sites_save_raw_config(
+                "wasmapp",
+                "base_url = \"https://wasmapp.example.com\"\n[[domains]]\nhost = \"wasmapp.example.com\"\n[settings]\nnote = \"x\"\n",
+                &wasm_revision,
+            )
+            .unwrap_err();
+        assert_eq!(wasm_error.code, "validation_failed");
+        assert_eq!(
+            std::fs::read_to_string(wasm_dir.join("site.toml")).unwrap(),
+            wasm_toml
+        );
+        assert_eq!(
+            std::fs::read(wasm_dir.join("index.wasm")).unwrap(),
+            b"not wasm"
+        );
+
+        write_site(&sites_root, "okapp", "okapp.example.com");
+        let ok_dir = sites_root.join("okapp");
+        let ok_index = "app.get(\"/\", function () { return \"ok\"; });\n";
+        std::fs::write(ok_dir.join("index.js"), ok_index).unwrap();
+        let ok_revision = workspace.sites_get("okapp").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let new_toml = "base_url = \"https://okapp.example.com\"\n[[domains]]\nhost = \"okapp.example.com\"\n[settings]\nnote = \"updated\"\n";
+        let saved = workspace
+            .sites_save_raw_config("okapp", new_toml, &ok_revision)
+            .unwrap();
+        assert_eq!(saved["id"], "okapp");
+        let saved_revision = saved["revision"].as_str().unwrap();
+        assert_eq!(saved_revision.len(), 64);
+        assert_eq!(
+            std::fs::read_to_string(ok_dir.join("site.toml")).unwrap(),
+            new_toml
+        );
+        assert_eq!(
+            std::fs::read_to_string(ok_dir.join("index.js")).unwrap(),
+            ok_index
+        );
+        assert_eq!(saved_revision, sha256_hex(new_toml.as_bytes()));
+    }
+
+    #[test]
+    fn transaction_rolls_back_on_io_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        let site_dir = sites_root.join("txsite");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(site_dir.join("index.js"), b"old").unwrap();
+
+        let mut changes = ChangeSet::new();
+        changes.upsert("index.js", b"new".to_vec()).unwrap();
+        changes
+            .upsert("public/other.txt", b"other".to_vec())
+            .unwrap();
+        let err = apply_change_set(&sites_root, &data_dir, "txsite", changes, Some(1)).unwrap_err();
+        assert_eq!(err.code, "io_error");
+        assert_eq!(std::fs::read(site_dir.join("index.js")).unwrap(), b"old");
+        assert!(!site_dir.join("public/other.txt").exists());
+        assert!(!site_dir.join("public").exists());
+        let transactions = data_dir.join("admin/transactions");
+        assert!(
+            !transactions.exists() || read_dir_names(&transactions).is_empty(),
+            "transaction backup directory must be cleaned"
+        );
+        let tmp_root = sites_root.join(".tessera-admin/tmp");
+        assert!(
+            !tmp_root.exists() || read_dir_names(&tmp_root).is_empty(),
+            "temporary directory must be cleaned"
+        );
+        let leftovers: Vec<String> = read_dir_names(&site_dir)
+            .into_iter()
+            .filter(|name| name.starts_with(".tessera"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn deleted_site_moves_to_hidden_trash_and_is_not_rescanned() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "gone", "gone.example.com");
+        write_site(&sites_root, "keep", "keep.example.com");
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let wrong = workspace.sites_delete("gone", "wrong").unwrap_err();
+        assert_eq!(wrong.code, "invalid_argument");
+        assert!(sites_root.join("gone/site.toml").exists());
+
+        let deleted = workspace.sites_delete("gone", "gone").unwrap();
+        assert_eq!(deleted["id"], "gone");
+        assert!(!sites_root.join("gone").exists());
+        let trash_root = sites_root.join(".tessera-admin/trash");
+        let trash_dirs: Vec<String> = read_dir_names(&trash_root)
+            .into_iter()
+            .filter(|name| name.ends_with("-gone"))
+            .collect();
+        assert_eq!(trash_dirs.len(), 1, "trash dirs: {trash_dirs:?}");
+        assert!(trash_root.join(&trash_dirs[0]).join("site.toml").is_file());
+
+        let list = workspace.list_sites().unwrap();
+        let ids: Vec<&str> = list["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&"gone"));
+        assert!(ids.contains(&"keep"));
     }
 }

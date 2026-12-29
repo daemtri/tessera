@@ -267,6 +267,40 @@ async fn deleting_site_dir_or_site_toml_stops_routes() {
 }
 
 #[tokio::test]
+async fn hidden_top_level_directories_are_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    std::fs::create_dir_all(&sites).unwrap();
+
+    let host = tessera_host::build_host(host_config(root.path(), sites.clone())).unwrap();
+    let app = host.router();
+
+    let hidden = sites.join(".hidden");
+    write_site(
+        &hidden,
+        "base_url=\"https://hidden.example.com\"\n[[domains]]\nhost=\"hidden.example.com\"\n",
+        br#"app.get("/", function(){ return "hidden"; });"#,
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        get(&app, "hidden.example.com", "/").await.0,
+        axum::http::StatusCode::NOT_FOUND,
+        "hidden top-level directory must not be served"
+    );
+    // An unknown-host rescan must also skip the hidden directory.
+    assert_eq!(
+        get(&app, "unknown.example.com", "/").await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&app, "hidden.example.com", "/").await.0,
+        axum::http::StatusCode::NOT_FOUND,
+        "hidden top-level directory must not be rescanned"
+    );
+    host.shutdown();
+}
+
+#[tokio::test]
 async fn unknown_host_rescan_discovers_new_site_directory() {
     let root = tempfile::tempdir().unwrap();
     let sites = root.path().join("sites");

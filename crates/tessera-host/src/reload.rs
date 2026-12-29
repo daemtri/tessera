@@ -183,7 +183,7 @@ fn classify_event(sites_root: &Path, event: &Event) -> Vec<ReloadMessage> {
         let Some(site_name) = first.as_os_str().to_str() else {
             continue;
         };
-        if site_name.is_empty() {
+        if site_name.is_empty() || site_name.starts_with('.') {
             continue;
         }
         match components.next() {

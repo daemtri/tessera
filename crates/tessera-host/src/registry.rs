@@ -1049,6 +1049,9 @@ fn list_site_dirs(sites_root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> 
         match entry.file_type() {
             Ok(file_type) if file_type.is_dir() => {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
                 dirs.push((name, entry.path()));
             }
             Ok(_) => {}
