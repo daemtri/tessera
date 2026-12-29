@@ -1,8 +1,10 @@
 //! Wasmtime-based WebAssembly Component site runtime using WASI Preview 2.
 
+mod database;
 mod host;
 mod wasi;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,7 @@ pub struct WasmConfig {
     pub data_dir: PathBuf,
     pub wasm: tessera_config::WasmConfig,
     pub settings: serde_json::Map<String, serde_json::Value>,
+    pub databases: BTreeMap<String, tessera_db::DatabaseConfig>,
     pub runtime_timeout: Duration,
     pub max_request_body: usize,
     pub max_response_body: usize,

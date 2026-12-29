@@ -11,9 +11,11 @@ http.workspace = true
 http-body-util.workspace = true
 serde_json.workspace = true
 tessera-config = { path = "../tessera-config" }
+tessera-db = { path = "../tessera-db" }
 tessera-runtime = { path = "../tessera-runtime" }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true

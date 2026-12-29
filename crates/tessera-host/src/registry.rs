@@ -941,30 +941,30 @@ fn spawn_slot_runtime(
     loaded: &LoadedSite,
     id: &str,
 ) -> Result<Arc<dyn SiteRuntime>, SpawnFailure> {
+    let databases = loaded
+        .config
+        .databases
+        .iter()
+        .map(|(name, db)| {
+            (
+                name.clone(),
+                JsDatabaseConfig {
+                    name: name.clone(),
+                    driver: db.driver.clone(),
+                    dsn: db.dsn.clone(),
+                    read_dsns: db.read_dsns.clone(),
+                    default: db.default,
+                    max_open_conns: db.max_open_conns,
+                    max_idle_conns: db.max_idle_conns,
+                    conn_max_lifetime: db.conn_max_lifetime,
+                    conn_max_idle_time: db.conn_max_idle_time,
+                },
+            )
+        })
+        .collect();
     match loaded.entry {
         SiteEntryKind::Js => {
             let asset_version = compute_asset_version(&loaded.dir, id);
-            let databases = loaded
-                .config
-                .databases
-                .iter()
-                .map(|(name, db)| {
-                    (
-                        name.clone(),
-                        JsDatabaseConfig {
-                            name: name.clone(),
-                            driver: db.driver.clone(),
-                            dsn: db.dsn.clone(),
-                            read_dsns: db.read_dsns.clone(),
-                            default: db.default,
-                            max_open_conns: db.max_open_conns,
-                            max_idle_conns: db.max_idle_conns,
-                            conn_max_lifetime: db.conn_max_lifetime,
-                            conn_max_idle_time: db.conn_max_idle_time,
-                        },
-                    )
-                })
-                .collect();
             let js_config = JsConfig {
                 site_id: id.to_string(),
                 site_dir: loaded.dir.clone(),
@@ -986,6 +986,7 @@ fn spawn_slot_runtime(
                 data_dir: host_config.data_dir.join("sites").join(id),
                 wasm: loaded.config.wasm.clone().unwrap_or_default(),
                 settings: loaded.config.settings.clone(),
+                databases,
                 runtime_timeout: loaded.config.runtime_timeout,
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,

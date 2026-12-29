@@ -124,8 +124,8 @@ interface database {
   resource transaction {
     query: func(sql: string, params: list<value>) -> result<list<row>, error>;
     exec: func(sql: string, params: list<value>) -> result<u64, error>;
-    commit: func() -> result<(), error>;
-    rollback: func() -> result<(), error>;
+    commit: func() -> result<_, error>;
+    rollback: func() -> result<_, error>;
   }
 
   open: func(name: option<string>, mode: mode) -> result<connection, error>;

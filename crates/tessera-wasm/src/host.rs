@@ -22,9 +22,12 @@ use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use crate::wasi::{
-    HostState, ResolvedMount, build_host_state, config_view, keyvalue_view, resolve_mounts,
+    HostState, ResolvedMount, build_host_state, config_view, database_view, keyvalue_view,
+    resolve_mounts,
 };
 use crate::{WasmConfig, WasmError};
+use tessera_db::DatabaseManager;
+use tokio_util::sync::CancellationToken;
 
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 const INCOMING_HANDLER_INTERFACE: &str = "wasi:http/incoming-handler@";
@@ -163,6 +166,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
     wasmtime_wasi_keyvalue::add_to_linker(&mut linker, keyvalue_view).map_err(|err| {
         WasmError::Load(format!("failed to add WASI keyvalue imports: {err:#}"))
     })?;
+    crate::database::add_to_linker(&mut linker, database_view)
+        .map_err(|err| WasmError::Load(format!("failed to add database imports: {err:#}")))?;
     Ok(linker)
 }
 
@@ -233,8 +238,9 @@ async fn instantiate(
     pre: &ProxyPre<HostState>,
     config: &WasmConfig,
     mounts: &[ResolvedMount],
+    databases: &Arc<DatabaseManager>,
 ) -> Result<Loaded, String> {
-    let state = build_host_state(config, mounts).map_err(|err| err.to_string())?;
+    let state = build_host_state(config, mounts, databases.clone()).map_err(|err| err.to_string())?;
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
     let deadline = Instant::now() + config.runtime_timeout;
@@ -251,10 +257,11 @@ async fn instantiate_with_timeout(
     pre: &ProxyPre<HostState>,
     config: &WasmConfig,
     mounts: &[ResolvedMount],
+    databases: &Arc<DatabaseManager>,
 ) -> Result<Loaded, String> {
     match tokio::time::timeout(
         config.runtime_timeout,
-        instantiate(engine, pre, config, mounts),
+        instantiate(engine, pre, config, mounts, databases),
     )
     .await
     {
@@ -324,6 +331,28 @@ fn build_request(
         .map_err(|err| RequestFailure::failed(format!("invalid request: {err}")))
 }
 
+struct RequestCancelGuard {
+    token: Option<CancellationToken>,
+}
+
+impl RequestCancelGuard {
+    fn new(token: CancellationToken) -> Self {
+        Self { token: Some(token) }
+    }
+
+    fn disarm(&mut self) {
+        self.token.take();
+    }
+}
+
+impl Drop for RequestCancelGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+    }
+}
+
 async fn handle_request(
     loaded: &mut Loaded,
     req: RuntimeRequest,
@@ -331,6 +360,8 @@ async fn handle_request(
 ) -> Result<RuntimeResponse, RequestFailure> {
     let deadline = Instant::now() + config.runtime_timeout;
     loaded.store.data_mut().reset_stdio();
+    let request_cancel = loaded.store.data_mut().begin_request();
+    let mut cancel_guard = RequestCancelGuard::new(request_cancel);
     configure_store(&mut loaded.store, config, deadline)
         .map_err(|err| RequestFailure::failed(format!("failed to configure store: {err:#}")))?;
     let hyper_req = build_request(req, config.max_request_body)?;
@@ -448,6 +479,7 @@ async fn handle_request(
         }
     }
 
+    cancel_guard.disarm();
     Ok(RuntimeResponse {
         status: StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
         headers,
@@ -548,7 +580,18 @@ fn run_worker(
             return;
         }
     };
-    let mut loaded = match rt.block_on(instantiate_with_timeout(&engine, &pre, &config, &mounts)) {
+    let databases = Arc::new(DatabaseManager::new(
+        config.site_id.clone(),
+        config.databases.clone(),
+        rt.handle().clone(),
+    ));
+    let mut loaded = match rt.block_on(instantiate_with_timeout(
+        &engine,
+        &pre,
+        &config,
+        &mounts,
+        &databases,
+    )) {
         Ok(loaded) => Some(loaded),
         Err(err) => {
             let _ = init_tx.send(Err(WasmError::Load(format!(
@@ -566,8 +609,16 @@ fn run_worker(
         };
         match command {
             Command::Request { req, reply } => {
-                let result =
-                    process_request(&rt, &mut loaded, *req, &config, &engine, &pre, &mounts);
+                let result = process_request(
+                    &rt,
+                    &mut loaded,
+                    *req,
+                    &config,
+                    &engine,
+                    &pre,
+                    &mounts,
+                    &databases,
+                );
                 let _ = reply.send(result);
             }
             // Requests queued before Shutdown are drained above; stop only
@@ -586,6 +637,7 @@ fn process_request(
     engine: &Engine,
     pre: &ProxyPre<HostState>,
     mounts: &[ResolvedMount],
+    databases: &Arc<DatabaseManager>,
 ) -> Result<RuntimeResponse, RuntimeError> {
     if req.body.len() > config.max_request_body {
         return Err(RuntimeError::Failed(format!(
@@ -594,7 +646,7 @@ fn process_request(
         )));
     }
     if loaded.is_none() {
-        match rt.block_on(instantiate_with_timeout(engine, pre, config, mounts)) {
+        match rt.block_on(instantiate_with_timeout(engine, pre, config, mounts, databases)) {
             Ok(instance) => *loaded = Some(instance),
             Err(err) => {
                 return Err(RuntimeError::Unavailable(format!(
@@ -676,6 +728,7 @@ mod tests {
                 ..Default::default()
             },
             settings: Default::default(),
+            databases: Default::default(),
             runtime_timeout: Duration::from_millis(100),
             max_request_body: 1 << 20,
             max_response_body: 16 << 20,

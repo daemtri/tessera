@@ -38,6 +38,7 @@ async fn caps_env_settings_fs_network_no_restrictions() {
         data_dir: root.path().join("data/sites/wasm"),
         wasm: wasm_cfg,
         settings,
+        databases: Default::default(),
         runtime_timeout: std::time::Duration::from_secs(2),
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,

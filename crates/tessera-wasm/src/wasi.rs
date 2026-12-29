@@ -19,6 +19,8 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_config::{WasiConfig, WasiConfigVariables};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_keyvalue::{WasiKeyValue, WasiKeyValueCtx, WasiKeyValueCtxBuilder};
+use tessera_db::DatabaseManager;
+use tokio_util::sync::CancellationToken;
 
 use crate::{WasmConfig, WasmError};
 
@@ -145,10 +147,19 @@ pub(crate) struct HostState {
     pub(crate) table: ResourceTable,
     pub(crate) limits: StoreLimits,
     pub(crate) config_vars: WasiConfigVariables,
+    pub(crate) databases: Arc<DatabaseManager>,
+    pub(crate) request_cancel: CancellationToken,
     stdio: Arc<Mutex<StdioCapture>>,
 }
 
 impl HostState {
+    /// Install a fresh cancellation token for the next request and return a clone.
+    pub(crate) fn begin_request(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.request_cancel = token.clone();
+        token
+    }
+
     /// Clear the per-request stdout/stderr capture budget.
     pub(crate) fn reset_stdio(&mut self) {
         if let Ok(mut capture) = self.stdio.lock() {
@@ -386,6 +397,7 @@ pub(crate) fn resolve_mounts(config: &WasmConfig) -> Result<Vec<ResolvedMount>, 
 pub(crate) fn build_host_state(
     config: &WasmConfig,
     mounts: &[ResolvedMount],
+    databases: Arc<DatabaseManager>,
 ) -> Result<HostState, WasmError> {
     let max_memory = usize::try_from(config.wasm.max_memory_bytes).unwrap_or(usize::MAX);
     let limits = StoreLimitsBuilder::new()
@@ -398,6 +410,8 @@ pub(crate) fn build_host_state(
         wasi: build_wasi_ctx(config, mounts, stdio.clone())?,
         http: WasiHttpCtx::new(),
         keyvalue: WasiKeyValueCtxBuilder::new().build(),
+        databases,
+        request_cancel: CancellationToken::new(),
         table: ResourceTable::new(),
         limits,
         config_vars,
@@ -480,4 +494,15 @@ pub(crate) fn keyvalue_view(state: &mut HostState) -> WasiKeyValue<'_> {
         keyvalue, table, ..
     } = state;
     WasiKeyValue::new(keyvalue, table)
+}
+
+/// Build a 	essera:database view for this store instance.
+pub(crate) fn database_view(state: &mut HostState) -> crate::database::DatabaseView<'_> {
+    let HostState {
+        databases,
+        request_cancel,
+        table,
+        ..
+    } = state;
+    crate::database::DatabaseView::new(databases, request_cancel, table)
 }
