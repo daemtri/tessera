@@ -561,6 +561,37 @@ fn wasm_schedule_interval_validation() {
 }
 
 #[test]
+fn wasm_workers_validation() {
+    let base = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+
+    let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
+    assert_eq!(cfg.wasm.unwrap().workers, 1);
+    assert_eq!(WasmConfig::default().workers, 1);
+
+    for value in [1usize, 2, 32] {
+        let src = format!("{base}[wasm]\nworkers = {value}\n");
+        let wasm = parse_site_config("demo", &src, SiteEntryKind::Wasm)
+            .unwrap()
+            .wasm
+            .unwrap();
+        assert_eq!(wasm.workers, value);
+    }
+
+    for bad in ["0", "-1", "33", "100"] {
+        let src = format!("{base}[wasm]\nworkers = {bad}\n");
+        let err = parse_site_config("demo", &src, SiteEntryKind::Wasm).unwrap_err();
+        assert!(err.to_string().contains("wasm.workers"), "{bad}: {err}");
+    }
+    for bad in ["\"four\"", "true"] {
+        let src = format!("{base}[wasm]\nworkers = {bad}\n");
+        assert!(parse_site_config("demo", &src, SiteEntryKind::Wasm).is_err());
+    }
+
+    let js = format!("{base}[wasm]\nworkers = 2\n");
+    assert!(parse_site_config("demo", &js, SiteEntryKind::Js).is_err());
+}
+
+#[test]
 fn site_runtime_timeout_validation() {
     let ok = "id = \"demo\"\nbase_url = \"http://x.example.com\"\nruntime_timeout = \"500ms\"\n[[domains]]\nhost = \"x.example.com\"\n";
     assert_eq!(

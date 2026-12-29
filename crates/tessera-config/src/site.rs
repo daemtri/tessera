@@ -151,6 +151,7 @@ pub struct WasmConfig {
     pub env: BTreeMap<String, String>,
     pub mounts: Vec<WasmMount>,
     pub schedule_interval: Option<Duration>,
+    pub workers: usize,
 }
 
 impl Default for WasmConfig {
@@ -161,6 +162,7 @@ impl Default for WasmConfig {
             env: BTreeMap::new(),
             mounts: Vec::new(),
             schedule_interval: None,
+            workers: 1,
         }
     }
 }
@@ -253,6 +255,7 @@ struct RawWasm {
     max_memory_bytes: Option<i64>,
     fuel: Option<i64>,
     schedule_interval: Option<String>,
+    workers: Option<i64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     fs: Option<RawWasmFs>,
@@ -917,6 +920,17 @@ fn parse_wasm(raw: RawWasm) -> Result<WasmConfig, ConfigError> {
         }
     };
 
+    let workers = match raw.workers {
+        None => 1,
+        Some(value) if (1..=32).contains(&value) => value as usize,
+        Some(_) => {
+            return Err(ConfigError::invalid(
+                "wasm.workers",
+                "workers 取值必须为 1–32 的整数",
+            ));
+        }
+    };
+
     let mut env = BTreeMap::new();
     for (key, value) in raw.env {
         let field = format!("wasm.env.{key}");
@@ -973,6 +987,7 @@ fn parse_wasm(raw: RawWasm) -> Result<WasmConfig, ConfigError> {
         env,
         mounts,
         schedule_interval,
+        workers,
     })
 }
 
