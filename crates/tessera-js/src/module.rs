@@ -6,11 +6,13 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use tessera_proxy::ProxyTableBuilder;
 use tokio::runtime::Runtime;
 use turso::Value as SqlValue;
 
 use crate::response::truncate_chars;
+use crate::worker::WorkerEvent;
 use crate::{JsDatabaseConfig, JsError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,10 @@ pub(crate) struct HostState {
     pub(crate) database: Option<JsDatabaseConfig>,
     pub(crate) db_runtime: Option<Rc<Runtime>>,
     pub(crate) proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
+    pub(crate) current_op: Cell<Option<u64>>,
+    /// Event channel sender used by async operation tasks (HTTP completions).
+    #[allow(dead_code)]
+    pub(crate) event_tx: mpsc::Sender<WorkerEvent>,
 }
 
 impl HostState {
@@ -36,6 +42,7 @@ impl HostState {
         phase: Phase,
         database: Option<JsDatabaseConfig>,
         proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
+        event_tx: mpsc::Sender<WorkerEvent>,
     ) -> Self {
         let db_runtime = database.as_ref().and_then(|_| {
             tokio::runtime::Builder::new_current_thread()
@@ -52,6 +59,8 @@ impl HostState {
             database,
             db_runtime,
             proxy_builder,
+            current_op: Cell::new(None),
+            event_tx,
         }
     }
 }
