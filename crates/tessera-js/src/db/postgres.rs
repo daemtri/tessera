@@ -2,19 +2,49 @@
 
 use super::error::{DbError, DbErrorKind};
 use super::pool::{Pool, PoolConfig, PoolFactory};
-use super::sqlx_common::{SqlxBind, classify_sqlx_error};
+use super::sqlx_common::{SqlxBind, classify_sqlx_error, decimal_to_json};
 use super::value::{DbValue, bytes_to_json_string, float_to_json, insert_own_property, int_to_json};
 use async_trait::async_trait;
+use bigdecimal::BigDecimal;
 use serde_json::{Map, Value as JsonValue};
 use sqlx::Column;
 use sqlx::Connection as SqlxConnection;
 use sqlx::Row;
 use sqlx::TypeInfo;
-use sqlx::postgres::{PgConnection, PgConnectOptions, PgRow};
+use sqlx::encode::IsNull;
+use sqlx::error::BoxDynError;
+use sqlx::postgres::types::Oid;
+use sqlx::postgres::{
+    PgArgumentBuffer, PgConnection, PgConnectOptions, PgRow, PgTypeInfo,
+};
 use std::sync::Arc;
 
 pub(crate) const POSTGRES_READ_ONLY_SQL: &str =
     "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
+
+fn read_only_init_sql(read_only_pool: bool) -> Option<&'static str> {
+    read_only_pool.then_some(POSTGRES_READ_ONLY_SQL)
+}
+
+/// A PostgreSQL NULL bind without a concrete parameter type.
+///
+/// OID 0 tells the server to infer the parameter type from context (for
+/// example, the column type in an INSERT/UPDATE), which makes NULL work for
+/// non-text columns such as integers, booleans and timestamps.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PgNull;
+
+impl sqlx::Type<sqlx::Postgres> for PgNull {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_oid(Oid(0))
+    }
+}
+
+impl<'q> sqlx::Encode<'q, sqlx::Postgres> for PgNull {
+    fn encode_by_ref(&self, _buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        Ok(IsNull::Yes)
+    }
+}
 
 pub(crate) struct PgConn {
     pub(crate) connection: PgConnection,
@@ -37,8 +67,8 @@ impl PoolFactory for PgFactory {
         let mut connection = PgConnection::connect_with(&options)
             .await
             .map_err(|_| DbError::from(DbErrorKind::ConnectionFailed))?;
-        if self.read_only_pool {
-            sqlx::query::<sqlx::Postgres>(POSTGRES_READ_ONLY_SQL)
+        if let Some(sql) = read_only_init_sql(self.read_only_pool) {
+            sqlx::query::<sqlx::Postgres>(sqlx::AssertSqlSafe(sql))
                 .execute(&mut connection)
                 .await
                 .map_err(|_| DbError::from(DbErrorKind::ConnectionFailed))?;
@@ -83,59 +113,122 @@ fn format_offset_datetime(value: time::OffsetDateTime) -> String {
         .unwrap_or_else(|_| value.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PgColumnKind {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Oid,
+    Float4,
+    Float8,
+    Numeric,
+    Text,
+    Bytea,
+    Json,
+    Date,
+    Time,
+    TimeTz,
+    Timestamp,
+    Timestamptz,
+}
+
+fn pg_column_kind(type_name: &str) -> Option<PgColumnKind> {
+    match type_name {
+        "BOOL" => Some(PgColumnKind::Bool),
+        "INT2" => Some(PgColumnKind::Int2),
+        "INT4" => Some(PgColumnKind::Int4),
+        "INT8" => Some(PgColumnKind::Int8),
+        "OID" => Some(PgColumnKind::Oid),
+        "FLOAT4" => Some(PgColumnKind::Float4),
+        "FLOAT8" => Some(PgColumnKind::Float8),
+        "NUMERIC" => Some(PgColumnKind::Numeric),
+        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" | "UNKNOWN" => {
+            Some(PgColumnKind::Text)
+        }
+        "BYTEA" => Some(PgColumnKind::Bytea),
+        "JSON" | "JSONB" => Some(PgColumnKind::Json),
+        "DATE" => Some(PgColumnKind::Date),
+        "TIME" => Some(PgColumnKind::Time),
+        "TIMETZ" => Some(PgColumnKind::TimeTz),
+        "TIMESTAMP" => Some(PgColumnKind::Timestamp),
+        "TIMESTAMPTZ" => Some(PgColumnKind::Timestamptz),
+        _ => None,
+    }
+}
+
+fn pg_numeric_json(row: &PgRow, index: usize) -> Result<JsonValue, DbError> {
+    match row.try_get::<Option<BigDecimal>, _>(index) {
+        Ok(Some(value)) => Ok(decimal_to_json(value)),
+        Ok(None) => Ok(JsonValue::Null),
+        Err(_) => Err(DbErrorKind::UnsupportedValue.into()),
+    }
+}
+
 fn pg_row_to_json(row: &PgRow) -> Result<Map<String, JsonValue>, DbError> {
     let mut map = Map::new();
     for (index, column) in row.columns().iter().enumerate() {
         let name = column.name().to_string();
         let type_name = column.type_info().name().to_ascii_uppercase();
-        let value = match type_name.as_str() {
-            "BOOL" => pg_get::<bool>(row, index)?.map_or(JsonValue::Null, JsonValue::Bool),
-            "INT2" => pg_get::<i16>(row, index)?
+        let Some(kind) = pg_column_kind(&type_name) else {
+            return Err(DbErrorKind::UnsupportedValue.into());
+        };
+        let value = match kind {
+            PgColumnKind::Bool => pg_get::<bool>(row, index)?.map_or(JsonValue::Null, JsonValue::Bool),
+            PgColumnKind::Int2 => pg_get::<i16>(row, index)?
                 .map_or(JsonValue::Null, |v| int_to_json(i64::from(v))),
-            "INT4" => pg_get::<i32>(row, index)?
+            PgColumnKind::Int4 => pg_get::<i32>(row, index)?
                 .map_or(JsonValue::Null, |v| int_to_json(i64::from(v))),
-            "INT8" => pg_get::<i64>(row, index)?.map_or(JsonValue::Null, int_to_json),
-            "OID" => pg_get::<i64>(row, index)?.map_or(JsonValue::Null, int_to_json),
-            "FLOAT4" => pg_get::<f32>(row, index)?
+            PgColumnKind::Int8 => pg_get::<i64>(row, index)?.map_or(JsonValue::Null, int_to_json),
+            PgColumnKind::Oid => pg_get::<i64>(row, index)?.map_or(JsonValue::Null, int_to_json),
+            PgColumnKind::Float4 => pg_get::<f32>(row, index)?
                 .map_or(JsonValue::Null, |v| float_to_json(f64::from(v))),
-            "FLOAT8" => pg_get::<f64>(row, index)?.map_or(JsonValue::Null, float_to_json),
-            "NUMERIC" => match row.try_get::<Option<String>, _>(index) {
-                Ok(Some(value)) => JsonValue::String(value),
-                Ok(None) => JsonValue::Null,
-                Err(_) => match row.try_get::<Option<f64>, _>(index) {
-                    Ok(Some(value)) => float_to_json(value),
-                    Ok(None) => JsonValue::Null,
-                    Err(_) => return Err(DbErrorKind::UnsupportedValue.into()),
-                },
-            },
-            "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" | "UNKNOWN" => {
+            PgColumnKind::Float8 => pg_get::<f64>(row, index)?.map_or(JsonValue::Null, float_to_json),
+            PgColumnKind::Numeric => pg_numeric_json(row, index)?,
+            PgColumnKind::Text => {
                 pg_get::<String>(row, index)?.map_or(JsonValue::Null, JsonValue::String)
             }
-            "BYTEA" => pg_get::<Vec<u8>>(row, index)?
+            PgColumnKind::Bytea => pg_get::<Vec<u8>>(row, index)?
                 .map_or(JsonValue::Null, |v| bytes_to_json_string(&v)),
-            "JSON" | "JSONB" => pg_get::<sqlx::types::Json<JsonValue>>(row, index)?
+            PgColumnKind::Json => pg_get::<sqlx::types::Json<JsonValue>>(row, index)?
                 .map_or(JsonValue::Null, |v| v.0),
-            "DATE" => pg_get::<time::Date>(row, index)?
+            PgColumnKind::Date => pg_get::<time::Date>(row, index)?
                 .map_or(JsonValue::Null, |v| JsonValue::String(v.to_string())),
-            "TIME" => pg_get::<time::Time>(row, index)?
+            PgColumnKind::Time => pg_get::<time::Time>(row, index)?
                 .map_or(JsonValue::Null, |v| JsonValue::String(v.to_string())),
-            "TIMETZ" => pg_get::<sqlx::postgres::types::PgTimeTz<time::Time, time::UtcOffset>>(
+            PgColumnKind::TimeTz => pg_get::<sqlx::postgres::types::PgTimeTz<time::Time, time::UtcOffset>>(
                 row, index,
             )?
             .map_or(JsonValue::Null, |v| {
                 JsonValue::String(format!("{}{}", v.time, v.offset))
             }),
-            "TIMESTAMP" => pg_get::<time::PrimitiveDateTime>(row, index)?
+            PgColumnKind::Timestamp => pg_get::<time::PrimitiveDateTime>(row, index)?
                 .map_or(JsonValue::Null, |v| JsonValue::String(v.to_string())),
-            "TIMESTAMPTZ" => pg_get::<time::OffsetDateTime>(row, index)?.map_or(
+            PgColumnKind::Timestamptz => pg_get::<time::OffsetDateTime>(row, index)?.map_or(
                 JsonValue::Null,
                 |v| JsonValue::String(format_offset_datetime(v)),
             ),
-            _ => return Err(DbErrorKind::UnsupportedValue.into()),
         };
         insert_own_property(&mut map, name, value);
     }
     Ok(map)
+}
+
+fn build_postgres_query<'q>(
+    sql: &'q str,
+    params: &'q [DbValue],
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    let mut query = sqlx::query::<sqlx::Postgres>(sqlx::AssertSqlSafe(sql));
+    for param in params.iter().map(SqlxBind::from) {
+        query = match param {
+            SqlxBind::Null => query.bind(PgNull),
+            SqlxBind::Bool(value) => query.bind(value),
+            SqlxBind::Int(value) => query.bind(value),
+            SqlxBind::Float(value) => query.bind(value),
+            SqlxBind::Text(value) => query.bind(value),
+        };
+    }
+    query
 }
 
 pub(crate) async fn postgres_query_on(
@@ -143,17 +236,7 @@ pub(crate) async fn postgres_query_on(
     sql: &str,
     params: &[DbValue],
 ) -> Result<Vec<Map<String, JsonValue>>, DbError> {
-    let mut query = sqlx::query::<sqlx::Postgres>(sqlx::AssertSqlSafe(sql));
-    for param in params.iter().map(SqlxBind::from) {
-        query = match param {
-            SqlxBind::Null => query.bind(Option::<String>::None),
-            SqlxBind::Bool(value) => query.bind(value),
-            SqlxBind::Int(value) => query.bind(value),
-            SqlxBind::Float(value) => query.bind(value),
-            SqlxBind::Text(value) => query.bind(value),
-        };
-    }
-    let rows = query
+    let rows = build_postgres_query(sql, params)
         .fetch_all(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
@@ -165,17 +248,7 @@ pub(crate) async fn postgres_execute_on(
     sql: &str,
     params: &[DbValue],
 ) -> Result<u64, DbError> {
-    let mut query = sqlx::query::<sqlx::Postgres>(sqlx::AssertSqlSafe(sql));
-    for param in params.iter().map(SqlxBind::from) {
-        query = match param {
-            SqlxBind::Null => query.bind(Option::<String>::None),
-            SqlxBind::Bool(value) => query.bind(value),
-            SqlxBind::Int(value) => query.bind(value),
-            SqlxBind::Float(value) => query.bind(value),
-            SqlxBind::Text(value) => query.bind(value),
-        };
-    }
-    let result = query
+    let result = build_postgres_query(sql, params)
         .execute(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
@@ -234,7 +307,11 @@ mod tests {
     use super::*;
     use crate::db::error::DbErrorKind;
     use crate::db::pool::PoolConfig;
-    use crate::db::sqlx_common::classify_sqlx_error;
+    use crate::db::sqlx_common::{classify_sqlx_error, decimal_to_json};
+    use bigdecimal::BigDecimal;
+    use serde_json::json;
+    use sqlx::postgres::types::Oid;
+    use sqlx::{Arguments, Execute, Type as SqlxType};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -258,6 +335,74 @@ mod tests {
             classify_sqlx_error(&sqlx::Error::Io(std::io::Error::other("SECRET"))),
             DbErrorKind::ConnectionFailed
         );
+    }
+
+    #[test]
+    fn postgres_column_kind_maps_documented_types() {
+        assert_eq!(pg_column_kind("BOOL"), Some(PgColumnKind::Bool));
+        assert_eq!(pg_column_kind("INT2"), Some(PgColumnKind::Int2));
+        assert_eq!(pg_column_kind("INT4"), Some(PgColumnKind::Int4));
+        assert_eq!(pg_column_kind("INT8"), Some(PgColumnKind::Int8));
+        assert_eq!(pg_column_kind("OID"), Some(PgColumnKind::Oid));
+        assert_eq!(pg_column_kind("FLOAT4"), Some(PgColumnKind::Float4));
+        assert_eq!(pg_column_kind("FLOAT8"), Some(PgColumnKind::Float8));
+        assert_eq!(pg_column_kind("NUMERIC"), Some(PgColumnKind::Numeric));
+        for name in ["TEXT", "VARCHAR", "BPCHAR", "NAME", "CHAR", "UNKNOWN"] {
+            assert_eq!(pg_column_kind(name), Some(PgColumnKind::Text), "{name}");
+        }
+        assert_eq!(pg_column_kind("BYTEA"), Some(PgColumnKind::Bytea));
+        for name in ["JSON", "JSONB"] {
+            assert_eq!(pg_column_kind(name), Some(PgColumnKind::Json), "{name}");
+        }
+        assert_eq!(pg_column_kind("DATE"), Some(PgColumnKind::Date));
+        assert_eq!(pg_column_kind("TIME"), Some(PgColumnKind::Time));
+        assert_eq!(pg_column_kind("TIMETZ"), Some(PgColumnKind::TimeTz));
+        assert_eq!(pg_column_kind("TIMESTAMP"), Some(PgColumnKind::Timestamp));
+        assert_eq!(
+            pg_column_kind("TIMESTAMPTZ"),
+            Some(PgColumnKind::Timestamptz)
+        );
+        assert_eq!(pg_column_kind("UUID"), None);
+    }
+
+    #[test]
+    fn postgres_null_binds_as_unspecified_and_decimal_decodes_bigdecimal() {
+        let null_info = <PgNull as SqlxType<sqlx::Postgres>>::type_info();
+        assert_eq!(null_info.oid(), Some(Oid(0)));
+        let legacy_text_info = <Option<String> as SqlxType<sqlx::Postgres>>::type_info();
+        assert_eq!(legacy_text_info.oid(), Some(Oid(25)));
+        let numeric_info = <BigDecimal as SqlxType<sqlx::Postgres>>::type_info();
+        assert!(<BigDecimal as SqlxType<sqlx::Postgres>>::compatible(&numeric_info));
+        assert!(!<String as SqlxType<sqlx::Postgres>>::compatible(&numeric_info));
+        assert_eq!(
+            decimal_to_json("123.4500".parse::<BigDecimal>().unwrap()),
+            json!("123.4500")
+        );
+    }
+
+    #[test]
+    fn postgres_query_builder_preserves_sql_and_positional_binds() {
+        let sql = "SELECT $1, $2, $3, $4, $5";
+        let params = [
+            DbValue::Null,
+            DbValue::Bool(true),
+            DbValue::Int(7),
+            DbValue::Float(1.5),
+            DbValue::Text("x".into()),
+        ];
+        let mut query = build_postgres_query(sql, &params);
+        let arguments = query.take_arguments().unwrap().unwrap();
+        assert_eq!(arguments.len(), 5);
+        assert_eq!(query.sql().as_str(), sql);
+    }
+
+    #[test]
+    fn postgres_read_only_pool_selects_session_sql() {
+        assert_eq!(
+            read_only_init_sql(true),
+            Some("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        );
+        assert_eq!(read_only_init_sql(false), None);
     }
 
     #[tokio::test]

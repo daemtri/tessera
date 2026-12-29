@@ -2,9 +2,10 @@
 
 use super::error::{DbError, DbErrorKind};
 use super::pool::{Pool, PoolConfig, PoolFactory};
-use super::sqlx_common::{SqlxBind, classify_sqlx_error};
+use super::sqlx_common::{SqlxBind, classify_sqlx_error, decimal_to_json};
 use super::value::{DbValue, bytes_to_json_string, float_to_json, insert_own_property, int_to_json, u64_to_json};
 use async_trait::async_trait;
+use bigdecimal::BigDecimal;
 use serde_json::{Map, Value as JsonValue};
 use sqlx::Column;
 use sqlx::Connection as SqlxConnection;
@@ -14,6 +15,10 @@ use sqlx::mysql::{MySqlConnection, MySqlConnectOptions, MySqlRow};
 use std::sync::Arc;
 
 pub(crate) const MYSQL_READ_ONLY_SQL: &str = "SET SESSION TRANSACTION READ ONLY";
+
+fn read_only_init_sql(read_only_pool: bool) -> Option<&'static str> {
+    read_only_pool.then_some(MYSQL_READ_ONLY_SQL)
+}
 
 pub(crate) struct MySqlConn {
     pub(crate) connection: MySqlConnection,
@@ -36,8 +41,8 @@ impl PoolFactory for MySqlFactory {
         let mut connection = MySqlConnection::connect_with(&options)
             .await
             .map_err(|_| DbError::from(DbErrorKind::ConnectionFailed))?;
-        if self.read_only_pool {
-            sqlx::query::<sqlx::MySql>(MYSQL_READ_ONLY_SQL)
+        if let Some(sql) = read_only_init_sql(self.read_only_pool) {
+            sqlx::query::<sqlx::MySql>(sqlx::AssertSqlSafe(sql))
                 .execute(&mut connection)
                 .await
                 .map_err(|_| DbError::from(DbErrorKind::ConnectionFailed))?;
@@ -89,14 +94,10 @@ fn mysql_int_json(row: &MySqlRow, index: usize) -> Result<JsonValue, DbError> {
 }
 
 fn mysql_decimal_json(row: &MySqlRow, index: usize) -> Result<JsonValue, DbError> {
-    match row.try_get::<Option<String>, _>(index) {
-        Ok(Some(value)) => Ok(JsonValue::String(value)),
+    match row.try_get::<Option<BigDecimal>, _>(index) {
+        Ok(Some(value)) => Ok(decimal_to_json(value)),
         Ok(None) => Ok(JsonValue::Null),
-        Err(_) => match row.try_get::<Option<f64>, _>(index) {
-            Ok(Some(value)) => Ok(float_to_json(value)),
-            Ok(None) => Ok(JsonValue::Null),
-            Err(_) => Err(DbErrorKind::UnsupportedValue.into()),
-        },
+        Err(_) => Err(DbErrorKind::UnsupportedValue.into()),
     }
 }
 
@@ -110,52 +111,87 @@ fn format_offset_datetime(value: time::OffsetDateTime) -> String {
         .unwrap_or_else(|_| value.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MySqlColumnKind {
+    Bool,
+    Int,
+    Float,
+    Decimal,
+    Json,
+    Text,
+    Bytes,
+    Date,
+    Time,
+    DateTime,
+}
+
+fn mysql_column_kind(type_name: &str) -> Option<MySqlColumnKind> {
+    match type_name {
+        "BOOLEAN" | "BOOL" => Some(MySqlColumnKind::Bool),
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
+        | "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "MEDIUMINT UNSIGNED"
+        | "INT UNSIGNED" | "BIGINT UNSIGNED" => Some(MySqlColumnKind::Int),
+        "FLOAT" | "DOUBLE" => Some(MySqlColumnKind::Float),
+        "DECIMAL" | "NUMERIC" | "NEWDECIMAL" => Some(MySqlColumnKind::Decimal),
+        "JSON" => Some(MySqlColumnKind::Json),
+        "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM"
+        | "SET" => Some(MySqlColumnKind::Text),
+        "BINARY" | "VARBINARY" | "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
+            Some(MySqlColumnKind::Bytes)
+        }
+        "DATE" => Some(MySqlColumnKind::Date),
+        "TIME" => Some(MySqlColumnKind::Time),
+        "DATETIME" | "TIMESTAMP" => Some(MySqlColumnKind::DateTime),
+        _ => None,
+    }
+}
+
 fn mysql_row_to_json(row: &MySqlRow) -> Result<Map<String, JsonValue>, DbError> {
     let mut map = Map::new();
     for (index, column) in row.columns().iter().enumerate() {
         let name = column.name().to_string();
         let type_name = column.type_info().name().to_ascii_uppercase();
-        let value = match type_name.as_str() {
-            "BOOLEAN" | "BOOL" => {
+        let Some(kind) = mysql_column_kind(&type_name) else {
+            return Err(DbErrorKind::UnsupportedValue.into());
+        };
+        let value = match kind {
+            MySqlColumnKind::Bool => {
                 mysql_get::<bool>(row, index)?.map_or(JsonValue::Null, JsonValue::Bool)
             }
-            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
-            | "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "MEDIUMINT UNSIGNED"
-            | "INT UNSIGNED" | "BIGINT UNSIGNED" => mysql_int_json(row, index)?,
-            "FLOAT" | "DOUBLE" => {
+            MySqlColumnKind::Int => mysql_int_json(row, index)?,
+            MySqlColumnKind::Float => {
                 mysql_get::<f64>(row, index)?.map_or(JsonValue::Null, float_to_json)
             }
-            "DECIMAL" | "NUMERIC" | "NEWDECIMAL" => mysql_decimal_json(row, index)?,
-            "JSON" => mysql_get::<sqlx::types::Json<JsonValue>>(row, index)?
+            MySqlColumnKind::Decimal => mysql_decimal_json(row, index)?,
+            MySqlColumnKind::Json => mysql_get::<sqlx::types::Json<JsonValue>>(row, index)?
                 .map_or(JsonValue::Null, |v| v.0),
-            "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT"
-            | "ENUM" | "SET" => mysql_get::<String>(row, index)?
+            MySqlColumnKind::Text => mysql_get::<String>(row, index)?
                 .map_or(JsonValue::Null, JsonValue::String),
-            "BINARY" | "VARBINARY" | "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
-                mysql_get::<Vec<u8>>(row, index)?
-                    .map_or(JsonValue::Null, |v| bytes_to_json_string(&v))
+            MySqlColumnKind::Bytes => mysql_get::<Vec<u8>>(row, index)?
+                .map_or(JsonValue::Null, |v| bytes_to_json_string(&v)),
+            MySqlColumnKind::Date => {
+                mysql_time_value(mysql_get::<time::Date>(row, index)?, |v| v.to_string())
             }
-            "DATE" => mysql_time_value(mysql_get::<time::Date>(row, index)?, |v| v.to_string()),
-            "TIME" => mysql_time_value(mysql_get::<time::Time>(row, index)?, |v| v.to_string()),
-            "DATETIME" | "TIMESTAMP" => match mysql_get::<time::PrimitiveDateTime>(row, index) {
+            MySqlColumnKind::Time => {
+                mysql_time_value(mysql_get::<time::Time>(row, index)?, |v| v.to_string())
+            }
+            MySqlColumnKind::DateTime => match mysql_get::<time::PrimitiveDateTime>(row, index) {
                 Ok(value) => mysql_time_value(value, |v| format_offset_datetime(v.assume_utc())),
                 Err(_) => mysql_time_value(
                     mysql_get::<time::OffsetDateTime>(row, index)?,
                     format_offset_datetime,
                 ),
             },
-            _ => return Err(DbErrorKind::UnsupportedValue.into()),
         };
         insert_own_property(&mut map, name, value);
     }
     Ok(map)
 }
 
-pub(crate) async fn mysql_query_on(
-    conn: &mut MySqlConnection,
-    sql: &str,
-    params: &[DbValue],
-) -> Result<Vec<Map<String, JsonValue>>, DbError> {
+fn build_mysql_query<'q>(
+    sql: &'q str,
+    params: &'q [DbValue],
+) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
     let mut query = sqlx::query::<sqlx::MySql>(sqlx::AssertSqlSafe(sql));
     for param in params.iter().map(SqlxBind::from) {
         query = match param {
@@ -166,7 +202,15 @@ pub(crate) async fn mysql_query_on(
             SqlxBind::Text(value) => query.bind(value),
         };
     }
-    let rows = query
+    query
+}
+
+pub(crate) async fn mysql_query_on(
+    conn: &mut MySqlConnection,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<Map<String, JsonValue>>, DbError> {
+    let rows = build_mysql_query(sql, params)
         .fetch_all(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
@@ -178,17 +222,7 @@ pub(crate) async fn mysql_execute_on(
     sql: &str,
     params: &[DbValue],
 ) -> Result<u64, DbError> {
-    let mut query = sqlx::query::<sqlx::MySql>(sqlx::AssertSqlSafe(sql));
-    for param in params.iter().map(SqlxBind::from) {
-        query = match param {
-            SqlxBind::Null => query.bind(Option::<String>::None),
-            SqlxBind::Bool(value) => query.bind(value),
-            SqlxBind::Int(value) => query.bind(value),
-            SqlxBind::Float(value) => query.bind(value),
-            SqlxBind::Text(value) => query.bind(value),
-        };
-    }
-    let result = query
+    let result = build_mysql_query(sql, params)
         .execute(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
@@ -247,8 +281,11 @@ mod tests {
     use super::*;
     use crate::db::error::DbErrorKind;
     use crate::db::pool::PoolConfig;
-    use crate::db::sqlx_common::{SqlxBind, classify_sqlx_error};
+    use crate::db::sqlx_common::{SqlxBind, classify_sqlx_error, decimal_to_json};
     use crate::db::value::DbValue;
+    use bigdecimal::BigDecimal;
+    use serde_json::json;
+    use sqlx::{Arguments, Execute, Type as SqlxType};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -291,6 +328,104 @@ mod tests {
         );
 
         let _lazy = create_mysql_pool("mysql://user:SECRET@localhost/db", false, cfg());
+    }
+
+    #[test]
+    fn mysql_column_kind_maps_documented_types() {
+        for name in ["BOOLEAN", "BOOL"] {
+            assert_eq!(mysql_column_kind(name), Some(MySqlColumnKind::Bool));
+        }
+        for name in [
+            "TINYINT",
+            "SMALLINT",
+            "MEDIUMINT",
+            "INT",
+            "INTEGER",
+            "BIGINT",
+            "TINYINT UNSIGNED",
+            "SMALLINT UNSIGNED",
+            "MEDIUMINT UNSIGNED",
+            "INT UNSIGNED",
+            "BIGINT UNSIGNED",
+        ] {
+            assert_eq!(mysql_column_kind(name), Some(MySqlColumnKind::Int), "{name}");
+        }
+        for name in ["FLOAT", "DOUBLE"] {
+            assert_eq!(mysql_column_kind(name), Some(MySqlColumnKind::Float));
+        }
+        for name in ["DECIMAL", "NUMERIC", "NEWDECIMAL"] {
+            assert_eq!(
+                mysql_column_kind(name),
+                Some(MySqlColumnKind::Decimal),
+                "{name}"
+            );
+        }
+        assert_eq!(mysql_column_kind("JSON"), Some(MySqlColumnKind::Json));
+        for name in [
+            "CHAR", "VARCHAR", "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT", "ENUM", "SET",
+        ] {
+            assert_eq!(mysql_column_kind(name), Some(MySqlColumnKind::Text), "{name}");
+        }
+        for name in [
+            "BINARY",
+            "VARBINARY",
+            "BLOB",
+            "TINYBLOB",
+            "MEDIUMBLOB",
+            "LONGBLOB",
+        ] {
+            assert_eq!(mysql_column_kind(name), Some(MySqlColumnKind::Bytes), "{name}");
+        }
+        assert_eq!(mysql_column_kind("DATE"), Some(MySqlColumnKind::Date));
+        assert_eq!(mysql_column_kind("TIME"), Some(MySqlColumnKind::Time));
+        for name in ["DATETIME", "TIMESTAMP"] {
+            assert_eq!(
+                mysql_column_kind(name),
+                Some(MySqlColumnKind::DateTime),
+                "{name}"
+            );
+        }
+        assert_eq!(mysql_column_kind("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn mysql_decimal_uses_bigdecimal_plain_format() {
+        let info = <BigDecimal as SqlxType<sqlx::MySql>>::type_info();
+        assert!(<BigDecimal as SqlxType<sqlx::MySql>>::compatible(&info));
+        assert!(!<String as SqlxType<sqlx::MySql>>::compatible(&info));
+        assert_eq!(
+            decimal_to_json("123.4500".parse::<BigDecimal>().unwrap()),
+            json!("123.4500")
+        );
+        assert_eq!(
+            decimal_to_json("0.0000001".parse::<BigDecimal>().unwrap()),
+            json!("0.0000001")
+        );
+    }
+
+    #[test]
+    fn mysql_query_builder_preserves_sql_and_positional_binds() {
+        let sql = "SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e";
+        let params = [
+            DbValue::Null,
+            DbValue::Bool(true),
+            DbValue::Int(7),
+            DbValue::Float(1.5),
+            DbValue::Text("x".into()),
+        ];
+        let mut query = build_mysql_query(sql, &params);
+        let arguments = query.take_arguments().unwrap().unwrap();
+        assert_eq!(arguments.len(), 5);
+        assert_eq!(query.sql().as_str(), sql);
+    }
+
+    #[test]
+    fn mysql_read_only_pool_selects_session_sql() {
+        assert_eq!(
+            read_only_init_sql(true),
+            Some("SET SESSION TRANSACTION READ ONLY")
+        );
+        assert_eq!(read_only_init_sql(false), None);
     }
 
     #[tokio::test]

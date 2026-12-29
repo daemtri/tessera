@@ -787,6 +787,62 @@ where
     }
 }
 
+async fn race_cancel<F, T>(cancel: &CancellationToken, future: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = &mut future => Some(result),
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TestTxPhase {
+    Begin,
+    Terminal,
+}
+
+#[cfg(test)]
+static TEST_TX_DELAYS: Mutex<Option<BTreeMap<(u64, TestTxPhase), std::time::Duration>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_tx_delay(tx_id: u64, phase: TestTxPhase, delay: std::time::Duration) {
+    let mut delays = TEST_TX_DELAYS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    delays
+        .get_or_insert_with(BTreeMap::new)
+        .insert((tx_id, phase), delay);
+}
+
+#[cfg(test)]
+fn clear_test_tx_delays() {
+    let mut delays = TEST_TX_DELAYS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *delays = None;
+}
+
+#[cfg(test)]
+async fn test_tx_delay(tx_id: u64, phase: TestTxPhase) {
+    let delay = {
+        let delays = TEST_TX_DELAYS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        delays
+            .as_ref()
+            .and_then(|map| map.get(&(tx_id, phase)).copied())
+    };
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 enum TxPlan {
     Single {
         kind: StatementKind,
@@ -974,14 +1030,56 @@ async fn run_sqlite_transaction(
     cancel: CancellationToken,
     transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
 ) {
-    let transaction = match pooled.conn_mut().connection.unchecked_transaction().await {
-        Ok(transaction) => transaction,
-        Err(err) => {
+    #[cfg(test)]
+    if race_cancel(&cancel, async {
+        test_tx_delay(tx_id, TestTxPhase::Begin).await;
+    })
+    .await
+    .is_none()
+    {
+        remove_tx(&transactions, tx_id);
+        send_completion(
+            &event_tx,
+            op_id,
+            request_id,
+            Err(DbErrorKind::Canceled.into()),
+        );
+        return;
+    }
+    let transaction = match race_cancel(
+        &cancel,
+        pooled.conn_mut().connection.unchecked_transaction(),
+    )
+    .await
+    {
+        Some(Ok(transaction)) => transaction,
+        Some(Err(err)) => {
             remove_tx(&transactions, tx_id);
             send_completion(&event_tx, op_id, request_id, Err(map_turso_error(err)));
             return;
         }
+        None => {
+            remove_tx(&transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::Canceled.into()),
+            );
+            return;
+        }
     };
+    if cancel.is_cancelled() {
+        drop(transaction);
+        remove_tx(&transactions, tx_id);
+        send_completion(
+            &event_tx,
+            op_id,
+            request_id,
+            Err(DbErrorKind::Canceled.into()),
+        );
+        return;
+    }
     if event_tx
         .send(WorkerEvent::DbComplete(DbCompletion {
             op_id,
@@ -990,17 +1088,16 @@ async fn run_sqlite_transaction(
         }))
         .is_err()
     {
-        let _ = transaction.rollback().await;
+        drop(transaction);
         remove_tx(&transactions, tx_id);
         return;
     }
-    let mut end: Option<(bool, u64, u64)> = None;
-    loop {
+    let end = loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => { end = None; break; }
+            _ = cancel.cancelled() => break None,
             command = receiver.recv() => {
-                let Some(command) = command else { end = None; break; };
+                let Some(command) = command else { break None; };
                 match command {
                     TxCommand::Operation { request_id: req, op_id: op, spec } => {
                         let outcome = {
@@ -1012,7 +1109,7 @@ async fn run_sqlite_transaction(
                                 result = &mut future => Some(result),
                             }
                         };
-                        let Some(result) = outcome else { end = None; break; };
+                        let Some(result) = outcome else { break None; };
                         if event_tx
                             .send(WorkerEvent::DbComplete(DbCompletion {
                                 op_id: op,
@@ -1021,52 +1118,75 @@ async fn run_sqlite_transaction(
                             }))
                             .is_err()
                         {
-                            end = None;
-                            break;
+                            break None;
                         }
                     }
                     TxCommand::Commit { request_id: req, op_id: op } => {
-                        end = Some((true, req, op));
-                        break;
+                        break Some((true, req, op));
                     }
                     TxCommand::Rollback { request_id: req, op_id: op } => {
-                        end = Some((false, req, op));
-                        break;
+                        break Some((false, req, op));
                     }
                 }
             }
         }
-    }
+    };
     match end {
         Some((commit, req, op)) => {
+            #[cfg(test)]
+            if race_cancel(&cancel, async {
+                test_tx_delay(tx_id, TestTxPhase::Terminal).await;
+            })
+            .await
+            .is_none()
+            {
+                drop(transaction);
+                drop(pooled);
+                remove_tx(&transactions, tx_id);
+                return;
+            }
+            if cancel.is_cancelled() {
+                drop(transaction);
+                drop(pooled);
+                remove_tx(&transactions, tx_id);
+                return;
+            }
             let result = if commit {
-                transaction
-                    .commit()
+                race_cancel(&cancel, transaction.commit())
                     .await
-                    .map(|_| JsonValue::Null)
-                    .map_err(map_turso_error)
+                    .map(|res| res.map(|_| JsonValue::Null).map_err(map_turso_error))
             } else {
-                transaction
-                    .rollback()
+                race_cancel(&cancel, transaction.rollback())
                     .await
-                    .map(|_| JsonValue::Null)
-                    .map_err(map_turso_error)
+                    .map(|res| res.map(|_| JsonValue::Null).map_err(map_turso_error))
             };
             match result {
-                Ok(value) => {
-                    pooled.release();
-                    remove_tx(&transactions, tx_id);
-                    send_completion(&event_tx, op, req, Ok(value));
+                Some(Ok(value)) => {
+                    if cancel.is_cancelled() {
+                        drop(pooled);
+                        remove_tx(&transactions, tx_id);
+                    } else {
+                        pooled.release();
+                        remove_tx(&transactions, tx_id);
+                        send_completion(&event_tx, op, req, Ok(value));
+                    }
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     drop(pooled);
                     remove_tx(&transactions, tx_id);
-                    send_completion(&event_tx, op, req, Err(err));
+                    if !cancel.is_cancelled() {
+                        send_completion(&event_tx, op, req, Err(err));
+                    }
+                }
+                None => {
+                    drop(pooled);
+                    remove_tx(&transactions, tx_id);
                 }
             }
         }
         None => {
-            let _ = transaction.rollback().await;
+            drop(transaction);
+            drop(pooled);
             remove_tx(&transactions, tx_id);
         }
     }
@@ -1082,9 +1202,30 @@ async fn run_mysql_transaction(
     cancel: CancellationToken,
     transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
 ) {
-    let mut transaction = match SqlxConnection::begin(&mut pooled.conn_mut().connection).await {
-        Ok(transaction) => transaction,
-        Err(err) => {
+    #[cfg(test)]
+    if race_cancel(&cancel, async {
+        test_tx_delay(tx_id, TestTxPhase::Begin).await;
+    })
+    .await
+    .is_none()
+    {
+        remove_tx(&transactions, tx_id);
+        send_completion(
+            &event_tx,
+            op_id,
+            request_id,
+            Err(DbErrorKind::Canceled.into()),
+        );
+        return;
+    }
+    let mut transaction = match race_cancel(
+        &cancel,
+        SqlxConnection::begin(&mut pooled.conn_mut().connection),
+    )
+    .await
+    {
+        Some(Ok(transaction)) => transaction,
+        Some(Err(err)) => {
             remove_tx(&transactions, tx_id);
             send_completion(
                 &event_tx,
@@ -1094,7 +1235,28 @@ async fn run_mysql_transaction(
             );
             return;
         }
+        None => {
+            remove_tx(&transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::Canceled.into()),
+            );
+            return;
+        }
     };
+    if cancel.is_cancelled() {
+        drop(transaction);
+        remove_tx(&transactions, tx_id);
+        send_completion(
+            &event_tx,
+            op_id,
+            request_id,
+            Err(DbErrorKind::Canceled.into()),
+        );
+        return;
+    }
     if event_tx
         .send(WorkerEvent::DbComplete(DbCompletion {
             op_id,
@@ -1103,17 +1265,16 @@ async fn run_mysql_transaction(
         }))
         .is_err()
     {
-        let _ = transaction.rollback().await;
+        drop(transaction);
         remove_tx(&transactions, tx_id);
         return;
     }
-    let mut end: Option<(bool, u64, u64)> = None;
-    loop {
+    let end = loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => { end = None; break; }
+            _ = cancel.cancelled() => break None,
             command = receiver.recv() => {
-                let Some(command) = command else { end = None; break; };
+                let Some(command) = command else { break None; };
                 match command {
                     TxCommand::Operation { request_id: req, op_id: op, spec } => {
                         let outcome = {
@@ -1125,7 +1286,7 @@ async fn run_mysql_transaction(
                                 result = &mut future => Some(result),
                             }
                         };
-                        let Some(result) = outcome else { end = None; break; };
+                        let Some(result) = outcome else { break None; };
                         if event_tx
                             .send(WorkerEvent::DbComplete(DbCompletion {
                                 op_id: op,
@@ -1134,52 +1295,77 @@ async fn run_mysql_transaction(
                             }))
                             .is_err()
                         {
-                            end = None;
-                            break;
+                            break None;
                         }
                     }
                     TxCommand::Commit { request_id: req, op_id: op } => {
-                        end = Some((true, req, op));
-                        break;
+                        break Some((true, req, op));
                     }
                     TxCommand::Rollback { request_id: req, op_id: op } => {
-                        end = Some((false, req, op));
-                        break;
+                        break Some((false, req, op));
                     }
                 }
             }
         }
-    }
+    };
     match end {
         Some((commit, req, op)) => {
+            #[cfg(test)]
+            if race_cancel(&cancel, async {
+                test_tx_delay(tx_id, TestTxPhase::Terminal).await;
+            })
+            .await
+            .is_none()
+            {
+                drop(transaction);
+                drop(pooled);
+                remove_tx(&transactions, tx_id);
+                return;
+            }
+            if cancel.is_cancelled() {
+                drop(transaction);
+                drop(pooled);
+                remove_tx(&transactions, tx_id);
+                return;
+            }
             let result = if commit {
-                transaction
-                    .commit()
-                    .await
-                    .map(|_| JsonValue::Null)
-                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                race_cancel(&cancel, transaction.commit()).await.map(|res| {
+                    res.map(|_| JsonValue::Null)
+                        .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                })
             } else {
-                transaction
-                    .rollback()
-                    .await
-                    .map(|_| JsonValue::Null)
-                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                race_cancel(&cancel, transaction.rollback()).await.map(|res| {
+                    res.map(|_| JsonValue::Null)
+                        .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                })
             };
             match result {
-                Ok(value) => {
-                    pooled.release();
-                    remove_tx(&transactions, tx_id);
-                    send_completion(&event_tx, op, req, Ok(value));
+                Some(Ok(value)) => {
+                    if cancel.is_cancelled() {
+                        drop(pooled);
+                        remove_tx(&transactions, tx_id);
+                    } else {
+                        pooled.release();
+                        remove_tx(&transactions, tx_id);
+                        send_completion(&event_tx, op, req, Ok(value));
+                    }
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     drop(pooled);
                     remove_tx(&transactions, tx_id);
-                    send_completion(&event_tx, op, req, Err(err));
+                    if !cancel.is_cancelled() {
+                        send_completion(&event_tx, op, req, Err(err));
+                    }
+                }
+                None => {
+                    drop(pooled);
+                    remove_tx(&transactions, tx_id);
                 }
             }
         }
         None => {
-            let _ = transaction.rollback().await;
+            drop(transaction);
+            drop(pooled);
             remove_tx(&transactions, tx_id);
         }
     }
@@ -1195,9 +1381,30 @@ async fn run_postgres_transaction(
     cancel: CancellationToken,
     transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
 ) {
-    let mut transaction = match SqlxConnection::begin(&mut pooled.conn_mut().connection).await {
-        Ok(transaction) => transaction,
-        Err(err) => {
+    #[cfg(test)]
+    if race_cancel(&cancel, async {
+        test_tx_delay(tx_id, TestTxPhase::Begin).await;
+    })
+    .await
+    .is_none()
+    {
+        remove_tx(&transactions, tx_id);
+        send_completion(
+            &event_tx,
+            op_id,
+            request_id,
+            Err(DbErrorKind::Canceled.into()),
+        );
+        return;
+    }
+    let mut transaction = match race_cancel(
+        &cancel,
+        SqlxConnection::begin(&mut pooled.conn_mut().connection),
+    )
+    .await
+    {
+        Some(Ok(transaction)) => transaction,
+        Some(Err(err)) => {
             remove_tx(&transactions, tx_id);
             send_completion(
                 &event_tx,
@@ -1207,7 +1414,28 @@ async fn run_postgres_transaction(
             );
             return;
         }
+        None => {
+            remove_tx(&transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::Canceled.into()),
+            );
+            return;
+        }
     };
+    if cancel.is_cancelled() {
+        drop(transaction);
+        remove_tx(&transactions, tx_id);
+        send_completion(
+            &event_tx,
+            op_id,
+            request_id,
+            Err(DbErrorKind::Canceled.into()),
+        );
+        return;
+    }
     if event_tx
         .send(WorkerEvent::DbComplete(DbCompletion {
             op_id,
@@ -1216,17 +1444,16 @@ async fn run_postgres_transaction(
         }))
         .is_err()
     {
-        let _ = transaction.rollback().await;
+        drop(transaction);
         remove_tx(&transactions, tx_id);
         return;
     }
-    let mut end: Option<(bool, u64, u64)> = None;
-    loop {
+    let end = loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => { end = None; break; }
+            _ = cancel.cancelled() => break None,
             command = receiver.recv() => {
-                let Some(command) = command else { end = None; break; };
+                let Some(command) = command else { break None; };
                 match command {
                     TxCommand::Operation { request_id: req, op_id: op, spec } => {
                         let outcome = {
@@ -1238,7 +1465,7 @@ async fn run_postgres_transaction(
                                 result = &mut future => Some(result),
                             }
                         };
-                        let Some(result) = outcome else { end = None; break; };
+                        let Some(result) = outcome else { break None; };
                         if event_tx
                             .send(WorkerEvent::DbComplete(DbCompletion {
                                 op_id: op,
@@ -1247,52 +1474,77 @@ async fn run_postgres_transaction(
                             }))
                             .is_err()
                         {
-                            end = None;
-                            break;
+                            break None;
                         }
                     }
                     TxCommand::Commit { request_id: req, op_id: op } => {
-                        end = Some((true, req, op));
-                        break;
+                        break Some((true, req, op));
                     }
                     TxCommand::Rollback { request_id: req, op_id: op } => {
-                        end = Some((false, req, op));
-                        break;
+                        break Some((false, req, op));
                     }
                 }
             }
         }
-    }
+    };
     match end {
         Some((commit, req, op)) => {
+            #[cfg(test)]
+            if race_cancel(&cancel, async {
+                test_tx_delay(tx_id, TestTxPhase::Terminal).await;
+            })
+            .await
+            .is_none()
+            {
+                drop(transaction);
+                drop(pooled);
+                remove_tx(&transactions, tx_id);
+                return;
+            }
+            if cancel.is_cancelled() {
+                drop(transaction);
+                drop(pooled);
+                remove_tx(&transactions, tx_id);
+                return;
+            }
             let result = if commit {
-                transaction
-                    .commit()
-                    .await
-                    .map(|_| JsonValue::Null)
-                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                race_cancel(&cancel, transaction.commit()).await.map(|res| {
+                    res.map(|_| JsonValue::Null)
+                        .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                })
             } else {
-                transaction
-                    .rollback()
-                    .await
-                    .map(|_| JsonValue::Null)
-                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                race_cancel(&cancel, transaction.rollback()).await.map(|res| {
+                    res.map(|_| JsonValue::Null)
+                        .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+                })
             };
             match result {
-                Ok(value) => {
-                    pooled.release();
-                    remove_tx(&transactions, tx_id);
-                    send_completion(&event_tx, op, req, Ok(value));
+                Some(Ok(value)) => {
+                    if cancel.is_cancelled() {
+                        drop(pooled);
+                        remove_tx(&transactions, tx_id);
+                    } else {
+                        pooled.release();
+                        remove_tx(&transactions, tx_id);
+                        send_completion(&event_tx, op, req, Ok(value));
+                    }
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     drop(pooled);
                     remove_tx(&transactions, tx_id);
-                    send_completion(&event_tx, op, req, Err(err));
+                    if !cancel.is_cancelled() {
+                        send_completion(&event_tx, op, req, Err(err));
+                    }
+                }
+                None => {
+                    drop(pooled);
+                    remove_tx(&transactions, tx_id);
                 }
             }
         }
         None => {
-            let _ = transaction.rollback().await;
+            drop(transaction);
+            drop(pooled);
             remove_tx(&transactions, tx_id);
         }
     }
@@ -2159,5 +2411,216 @@ mod tests {
                 .kind,
             DbErrorKind::TransactionClosed
         );
+    }
+
+    fn sqlite_write_pool_idle(manager: &DatabaseManager, name: &str) -> usize {
+        let runtime = manager.connections.get(name).expect("connection");
+        let slot = runtime.write_pool.as_ref().expect("write pool");
+        match slot {
+            PoolSlot::Sqlite { cell, .. } => cell.get().map_or(0, |pool| pool.idle_count()),
+            _ => panic!("expected sqlite write pool"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_cancel_during_commit_discards_connection_without_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.db");
+        let mut cfg = db_config("main", &file_dsn(&primary), vec![], true);
+        cfg.max_open_conns = 1;
+        cfg.max_idle_conns = 1;
+        let manager = make_manager(vec![cfg]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE items (id TEXT PRIMARY KEY)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::worker::WorkerEvent>();
+        let op_token = CancellationToken::new();
+        manager.start_transaction(event_tx.clone(), 30, 300, 1030, "main", op_token.clone());
+        let begin = recv_db(&event_rx).await;
+        assert_eq!(begin.result.unwrap(), json!({"txId": 1030}));
+        manager
+            .send_tx_command(
+                1030,
+                tx_command_operation(301, 30, create("items", vec![json!({"id": "ghost"})])),
+            )
+            .unwrap();
+        let inserted = recv_db(&event_rx).await;
+        assert_eq!(inserted.result.unwrap(), json!({"rowsAffected": 1}));
+
+        set_test_tx_delay(1030, TestTxPhase::Terminal, Duration::from_millis(250));
+        manager
+            .send_tx_command(
+                1030,
+                TxCommand::Commit {
+                    request_id: 302,
+                    op_id: 30,
+                },
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        op_token.cancel();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "canceled commit must not send a completion"
+        );
+        assert_eq!(
+            sqlite_write_pool_idle(&manager, "main"),
+            0,
+            "canceled terminal connection must be discarded"
+        );
+        clear_test_tx_delays();
+        let rows = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(rows, json!([]), "canceled commit must not persist rows");
+    }
+
+    #[tokio::test]
+    async fn transaction_cancel_during_begin_discards_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.db");
+        let mut cfg = db_config("main", &file_dsn(&primary), vec![], true);
+        cfg.max_open_conns = 1;
+        cfg.max_idle_conns = 1;
+        let manager = make_manager(vec![cfg]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE items (id TEXT PRIMARY KEY)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::worker::WorkerEvent>();
+        let op_token = CancellationToken::new();
+        set_test_tx_delay(1031, TestTxPhase::Begin, Duration::from_millis(250));
+        manager.start_transaction(event_tx.clone(), 31, 310, 1031, "main", op_token.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        op_token.cancel();
+        let begin = recv_db(&event_rx).await;
+        assert_eq!(begin.result.unwrap_err().kind, DbErrorKind::Canceled);
+        clear_test_tx_delays();
+        assert_eq!(
+            sqlite_write_pool_idle(&manager, "main"),
+            0,
+            "canceled begin connection must be discarded"
+        );
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    1031,
+                    TxCommand::Rollback {
+                        request_id: 311,
+                        op_id: 31,
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
+        let rows = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(rows, json!([]));
+    }
+
+    #[tokio::test]
+    async fn transaction_commit_failure_returns_safe_constraint_error_and_discards() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.db");
+        let dsn = format!("{}?_pragma=foreign_keys(1)", file_dsn(&primary));
+        let mut cfg = db_config("main", &dsn, vec![], true);
+        cfg.max_open_conns = 1;
+        cfg.max_idle_conns = 1;
+        let manager = make_manager(vec![cfg]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE parents (id TEXT PRIMARY KEY)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec(
+                    "CREATE TABLE children (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)",
+                ),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::worker::WorkerEvent>();
+        manager.start_transaction(
+            event_tx.clone(),
+            32,
+            320,
+            1032,
+            "main",
+            CancellationToken::new(),
+        );
+        assert_eq!(
+            recv_db(&event_rx).await.result.unwrap(),
+            json!({"txId": 1032})
+        );
+        manager
+            .send_tx_command(
+                1032,
+                tx_command_operation(
+                    321,
+                    32,
+                    create(
+                        "children",
+                        vec![json!({"id": "c1", "parent_id": "missing-parent"})],
+                    ),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            recv_db(&event_rx).await.result.unwrap(),
+            json!({"rowsAffected": 1})
+        );
+        manager
+            .send_tx_command(
+                1032,
+                TxCommand::Commit {
+                    request_id: 322,
+                    op_id: 32,
+                },
+            )
+            .unwrap();
+        let committed = recv_db(&event_rx).await;
+        let err = committed.result.unwrap_err();
+        assert_eq!(err.kind, DbErrorKind::ConstraintViolation);
+        assert_eq!(err.message(), "database constraint violation");
+        assert!(!err.message().contains("children"));
+        assert!(!err.message().contains("missing-parent"));
+        assert_eq!(
+            sqlite_write_pool_idle(&manager, "main"),
+            0,
+            "failed commit connection must be discarded"
+        );
+        let rows = manager
+            .execute_operation("main", DbMode::Auto, &find("children"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(rows, json!([]));
+        assert_eq!(sqlite_write_pool_idle(&manager, "main"), 1);
     }
 }

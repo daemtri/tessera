@@ -60,6 +60,15 @@ impl<F: PoolFactory> Pool<F> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn idle_count(&self) -> usize {
+        self.inner
+            .idle
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
     pub(crate) async fn acquire(
         &self,
         cancel: &CancellationToken,

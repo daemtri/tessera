@@ -2,6 +2,13 @@
 
 use super::error::DbErrorKind;
 use super::value::DbValue;
+use bigdecimal::BigDecimal;
+use serde_json::Value as JsonValue;
+
+/// Format a decoded decimal as a plain (non-scientific) decimal string.
+pub(crate) fn decimal_to_json(value: BigDecimal) -> JsonValue {
+    JsonValue::String(value.to_plain_string())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SqlxBind {
@@ -65,5 +72,26 @@ pub(crate) fn classify_sqlx_error(err: &sqlx::Error) -> DbErrorKind {
         | sqlx::Error::Decode(_)
         | sqlx::Error::ColumnDecode { .. } => DbErrorKind::UnsupportedValue,
         other => classify_text(&other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_to_json_uses_plain_decimal_notation() {
+        assert_eq!(
+            decimal_to_json("123.4500".parse::<BigDecimal>().unwrap()),
+            serde_json::json!("123.4500")
+        );
+        assert_eq!(
+            decimal_to_json("0.0000001".parse::<BigDecimal>().unwrap()),
+            serde_json::json!("0.0000001")
+        );
+        assert_eq!(
+            decimal_to_json("-100000000000000000000.00".parse::<BigDecimal>().unwrap()),
+            serde_json::json!("-100000000000000000000.00")
+        );
     }
 }
