@@ -1060,6 +1060,18 @@ impl JsEngine {
         if deadline_passed(template_deadline) {
             return Err(load_timeout_error(&config.site_id));
         }
+        let default_database = config
+            .databases
+            .values()
+            .find(|db| db.default)
+            .cloned()
+            .or_else(|| {
+                if config.databases.len() == 1 {
+                    config.databases.values().next().cloned()
+                } else {
+                    None
+                }
+            });
         let executor = Rc::new(SimpleJobExecutor::new());
         let active_ops = Rc::new(RefCell::new(BTreeSet::new()));
         let context = ContextBuilder::new()
@@ -1096,7 +1108,7 @@ impl JsEngine {
             engine.config.site_id.clone(),
             root.clone(),
             Phase::Loading,
-            engine.config.database.clone(),
+            default_database,
             engine.proxy_builder.clone(),
             event_tx,
         ));
@@ -1171,7 +1183,8 @@ impl JsEngine {
             "settings": self.config.settings,
             "rootDir": root_dir,
             "rootPath": root_path,
-            "hasDatabase": self.config.database.is_some(),
+            "hasDatabase": self.config.databases.values().any(|db| db.default)
+                || self.config.databases.len() == 1,
         });
         let code = format!(
             "__tessera_boot({})",
@@ -2535,7 +2548,7 @@ mod tests {
             runtime_timeout: Duration::from_millis(timeout_ms),
             max_request_body: 1 << 20,
             max_response_body: 16 << 20,
-            database: None,
+            databases: Default::default(),
         }
     }
 

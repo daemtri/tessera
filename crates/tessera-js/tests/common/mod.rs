@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Uri};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tessera_js::{JsConfig, JsDatabaseConfig};
 use tessera_runtime::RuntimeRequest;
@@ -16,17 +17,27 @@ pub fn cfg(dir: &std::path::Path, timeout_ms: u64) -> JsConfig {
         runtime_timeout: Duration::from_millis(timeout_ms),
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,
-        database: None,
+        databases: BTreeMap::new(),
     }
 }
 
 #[allow(dead_code)]
 pub fn cfg_with_db(dir: &std::path::Path, timeout_ms: u64, driver: &str, dsn: &str) -> JsConfig {
     let mut config = cfg(dir, timeout_ms);
-    config.database = Some(JsDatabaseConfig {
-        driver: driver.into(),
-        dsn: dsn.into(),
-    });
+    config.databases.insert(
+        "main".into(),
+        JsDatabaseConfig {
+            name: "main".into(),
+            driver: driver.into(),
+            dsn: dsn.into(),
+            read_dsns: Vec::new(),
+            default: true,
+            max_open_conns: 10,
+            max_idle_conns: 5,
+            conn_max_lifetime: Duration::from_secs(30 * 60),
+            conn_max_idle_time: Duration::from_secs(5 * 60),
+        },
+    );
     config
 }
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ fn spawn_site(
         runtime_timeout: Duration::from_secs(2),
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,
-        database: None,
+        databases: BTreeMap::new(),
     };
     (dir, spawn_js_runtime(config))
 }
@@ -73,7 +74,7 @@ fn accepts_frozen_settings_proxy_config() {
         runtime_timeout: Duration::from_secs(2),
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,
-        database: None,
+        databases: BTreeMap::new(),
     })
     .expect("frozen settings proxy");
     let table = runtime.proxy_table().expect("proxy table");

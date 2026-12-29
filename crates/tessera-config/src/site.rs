@@ -117,7 +117,7 @@ impl std::fmt::Debug for DeployConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub driver: String,
     pub dsn: String,
@@ -127,6 +127,21 @@ pub struct DatabaseConfig {
     pub max_idle_conns: u32,
     pub conn_max_lifetime: Duration,
     pub conn_max_idle_time: Duration,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("driver", &self.driver)
+            .field("dsn", &"<redacted>")
+            .field("read_dsns", &"<redacted>")
+            .field("default", &self.default)
+            .field("max_open_conns", &self.max_open_conns)
+            .field("max_idle_conns", &self.max_idle_conns)
+            .field("conn_max_lifetime", &self.conn_max_lifetime)
+            .field("conn_max_idle_time", &self.conn_max_idle_time)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1147,4 +1162,27 @@ fn is_reserved_database_name(name: &str) -> bool {
             | "hasOwnProperty"
             | "__proto__"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_debug_is_redacted() {
+        let cfg = DatabaseConfig {
+            driver: "postgres".into(),
+            dsn: "postgres://user:SECRET_PASSWORD@db/app".into(),
+            read_dsns: vec!["mysql://user:READSECRET_PASSWORD@db/app".into()],
+            default: true,
+            max_open_conns: 10,
+            max_idle_conns: 5,
+            conn_max_lifetime: Duration::from_secs(1800),
+            conn_max_idle_time: Duration::from_secs(300),
+        };
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("SECRET_PASSWORD"), "{debug}");
+        assert!(!debug.contains("READSECRET_PASSWORD"), "{debug}");
+    }
 }

@@ -944,15 +944,27 @@ fn spawn_slot_runtime(
     match loaded.entry {
         SiteEntryKind::Js => {
             let asset_version = compute_asset_version(&loaded.dir, id);
-            let database = loaded
+            let databases = loaded
                 .config
                 .databases
-                .values()
-                .find(|db| db.default)
-                .map(|db| JsDatabaseConfig {
-                    driver: db.driver.clone(),
-                    dsn: db.dsn.clone(),
-                });
+                .iter()
+                .map(|(name, db)| {
+                    (
+                        name.clone(),
+                        JsDatabaseConfig {
+                            name: name.clone(),
+                            driver: db.driver.clone(),
+                            dsn: db.dsn.clone(),
+                            read_dsns: db.read_dsns.clone(),
+                            default: db.default,
+                            max_open_conns: db.max_open_conns,
+                            max_idle_conns: db.max_idle_conns,
+                            conn_max_lifetime: db.conn_max_lifetime,
+                            conn_max_idle_time: db.conn_max_idle_time,
+                        },
+                    )
+                })
+                .collect();
             let js_config = JsConfig {
                 site_id: id.to_string(),
                 site_dir: loaded.dir.clone(),
@@ -962,7 +974,7 @@ fn spawn_slot_runtime(
                 runtime_timeout: loaded.config.runtime_timeout,
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
-                database,
+                databases,
             };
             spawn_js_runtime(js_config)
                 .map_err(|err| SpawnFailure::Js(truncate_chars(&err.to_string(), 300)))
