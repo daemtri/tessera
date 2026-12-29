@@ -227,11 +227,33 @@ fn native_parse(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .query()
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
-    let query = query_object(decode_query_entries(parsed.query().unwrap_or(""))?, context);
+    let entries = decode_query_entries(parsed.query().unwrap_or(""))?;
     let hash = parsed
         .fragment()
         .map(|fragment| format!("#{fragment}"))
         .unwrap_or_default();
+
+    let mut output_size = protocol
+        .len()
+        .saturating_add(hostname.len())
+        .saturating_add(port.len())
+        .saturating_add(host.len())
+        .saturating_add(pathname.len())
+        .saturating_add(search.len())
+        .saturating_add(hash.len());
+    for (key, value) in &entries {
+        output_size = output_size.saturating_add(key.len());
+        match value {
+            QueryValue::Single(text) => output_size = output_size.saturating_add(text.len()),
+            QueryValue::Multiple(values) => {
+                for text in values {
+                    output_size = output_size.saturating_add(text.len());
+                }
+            }
+        }
+    }
+    check_sync_size(output_size, "output")?;
+    let query = query_object(entries, context);
 
     let mut builder = ObjectInitializer::new(context);
     builder.property(
@@ -279,6 +301,56 @@ fn string_field(
     }
 }
 
+fn validate_scheme(scheme: &str) -> JsResult<()> {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(error("invalid url protocol"));
+    };
+    let valid = first.is_ascii_alphabetic()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(error("invalid url protocol"))
+    }
+}
+
+fn validate_host_component(value: &str) -> JsResult<()> {
+    if value.is_empty()
+        || value.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '@' | '/' | '\\' | '?' | '#')
+        })
+    {
+        return Err(error("invalid host"));
+    }
+    Ok(())
+}
+
+fn parse_port(value: &JsValue) -> JsResult<Option<u16>> {
+    if let Some(text) = value.as_string() {
+        let text = text.to_std_string_lossy();
+        check_sync_size(text.len(), "port")?;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(error("invalid port"));
+        }
+        let port = text.parse::<u16>().map_err(|_| error("invalid port"))?;
+        return Ok(Some(port));
+    }
+    if let Some(number) = value.as_number() {
+        if !number.is_finite() || number.fract() != 0.0 || number < 0.0 {
+            return Err(type_error("port must be a string or non-negative integer"));
+        }
+        if number > f64::from(u16::MAX) {
+            return Err(error("invalid port"));
+        }
+        return Ok(Some(number as u16));
+    }
+    Err(type_error("port must be a string or non-negative integer"))
+}
+
 fn native_format(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let value = args
         .first()
@@ -289,35 +361,17 @@ fn native_format(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     let protocol_raw = string_field(parts, "protocol", context)?
         .ok_or_else(|| type_error("protocol is required"))?;
     let scheme = protocol_raw.trim_end_matches(':');
-    if scheme.is_empty() {
-        return Err(error("invalid url protocol"));
-    }
-    let protocol = format!("{scheme}:");
+    validate_scheme(scheme)?;
 
-    let authority = match string_field(parts, "host", context)? {
-        Some(host) if !host.is_empty() => host,
+    let mut parsed = match string_field(parts, "host", context)? {
+        Some(host) if !host.is_empty() => {
+            validate_host_component(&host)?;
+            Url::parse(&format!("{scheme}://{host}/")).map_err(|_| error("invalid url"))?
+        }
         _ => {
             let hostname = string_field(parts, "hostname", context)?
                 .ok_or_else(|| type_error("hostname is required"))?;
-            let port = match option_value(parts, "port", context)? {
-                Some(value) => {
-                    if let Some(text) = value.as_string() {
-                        let text = text.to_std_string_lossy();
-                        check_sync_size(text.len(), "port")?;
-                        text
-                    } else if let Some(number) = value.as_number() {
-                        if !number.is_finite() || number.fract() != 0.0 || number < 0.0 {
-                            return Err(type_error(
-                                "port must be a string or non-negative integer",
-                            ));
-                        }
-                        value.to_string(context)?.to_std_string_lossy()
-                    } else {
-                        return Err(type_error("port must be a string or non-negative integer"));
-                    }
-                }
-                None => String::new(),
-            };
+            validate_host_component(&hostname)?;
             let bracketed = if hostname.starts_with('[') {
                 hostname
             } else if hostname.contains(':') {
@@ -325,11 +379,16 @@ fn native_format(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             } else {
                 hostname
             };
-            if port.is_empty() {
-                bracketed
-            } else {
-                format!("{bracketed}:{port}")
+            let mut parsed = Url::parse(&format!("{scheme}://{bracketed}/"))
+                .map_err(|_| error("invalid url"))?;
+            if let Some(value) = option_value(parts, "port", context)? {
+                if let Some(port) = parse_port(&value)? {
+                    parsed
+                        .set_port(Some(port))
+                        .map_err(|_| error("invalid url"))?;
+                }
             }
+            parsed
         }
     };
 
@@ -339,45 +398,47 @@ fn native_format(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         Some(path) if path.starts_with('/') => path,
         Some(_) => return Err(error("pathname must start with /")),
     };
+    parsed.set_path(&pathname);
 
-    let query_part = match option_value(parts, "query", context)? {
+    let query = match option_value(parts, "query", context)? {
         Some(query) => {
             let encoded = encode_query_value(&query, context)?;
             if encoded.is_empty() {
-                String::new()
+                None
             } else {
-                format!("?{encoded}")
+                Some(encoded)
             }
         }
         None => match string_field(parts, "search", context)? {
             Some(search) => {
                 let stripped = search.strip_prefix('?').unwrap_or(&search);
                 if stripped.is_empty() {
-                    String::new()
+                    None
                 } else {
-                    format!("?{stripped}")
+                    Some(stripped.to_string())
                 }
             }
-            None => String::new(),
+            None => None,
         },
     };
+    parsed.set_query(query.as_deref());
 
-    let hash_part = match string_field(parts, "hash", context)? {
+    let hash = match string_field(parts, "hash", context)? {
         Some(hash) => {
             let stripped = hash.strip_prefix('#').unwrap_or(&hash);
             if stripped.is_empty() {
-                String::new()
+                None
             } else {
-                format!("#{stripped}")
+                Some(stripped.to_string())
             }
         }
-        None => String::new(),
+        None => None,
     };
+    parsed.set_fragment(hash.as_deref());
 
-    let joined = format!("{protocol}//{authority}{pathname}{query_part}{hash_part}");
-    check_sync_size(joined.len(), "url")?;
-    let parsed = Url::parse(&joined).map_err(|_| error("invalid url"))?;
-    Ok(JsValue::from(JsString::from(parsed.as_str())))
+    let formatted = parsed.as_str().to_string();
+    check_sync_size(formatted.len(), "url")?;
+    Ok(JsValue::from(JsString::from(formatted)))
 }
 
 fn native_encode_query(
@@ -398,6 +459,7 @@ fn native_decode_query(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let input = arg_string(args, 0, "input")?;
+    check_sync_size(input.len(), "input")?;
     let input = input.strip_prefix('?').unwrap_or(&input);
     let entries = decode_query_entries(input)?;
     Ok(query_object(entries, context))

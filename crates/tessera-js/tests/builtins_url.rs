@@ -329,3 +329,123 @@ async fn url_query_and_percent_encode() {
     }
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn url_format_rejects_component_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r##"
+      var u = require("url");
+      function errName(fn) {
+        try { fn(); return "no-error"; }
+        catch (e) { return e && e.name ? e.name : String(e); }
+      }
+      var pathInjection = u.format({
+        protocol: "https",
+        host: "example.com",
+        pathname: "/a?b",
+        hash: "h"
+      });
+      var pathHashInjection = u.format({
+        protocol: "https",
+        host: "example.com",
+        pathname: "/a#b"
+      });
+      var searchInjection = u.format({
+        protocol: "https",
+        host: "example.com",
+        search: "?a=1#frag"
+      });
+      var hashInjection = u.format({
+        protocol: "https",
+        host: "example.com",
+        hash: "#frag x?y=1"
+      });
+      var validPortString = u.format({ protocol: "https", hostname: "example.com", port: "8443" });
+      var validPortNumber = u.format({ protocol: "https", hostname: "example.com", port: 8443 });
+      var defaultPortString = u.format({ protocol: "https", hostname: "example.com", port: "443" });
+      var validHost = u.format({ protocol: "https", host: "trusted.com:8443" });
+      app.get("/api/url-injection", function () {
+        return {
+          pathInjection: pathInjection,
+          pathHashInjection: pathHashInjection,
+          searchInjection: searchInjection,
+          hashInjection: hashInjection,
+          validPortString: validPortString,
+          validPortNumber: validPortNumber,
+          defaultPortString: defaultPortString,
+          validHost: validHost,
+          errors: {
+            protocolOrigin: errName(function () { u.format({ protocol: "https://evil.com", host: "trusted.com" }); }),
+            protocolPath: errName(function () { u.format({ protocol: "https:evil", host: "trusted.com" }); }),
+            protocolDigitStart: errName(function () { u.format({ protocol: "1https", host: "trusted.com" }); }),
+            hostUserinfo: errName(function () { u.format({ protocol: "https", host: "trusted.com@evil.com" }); }),
+            hostPath: errName(function () { u.format({ protocol: "https", host: "evil.com/x" }); }),
+            hostBackslash: errName(function () { u.format({ protocol: "https", host: "evil.com\\x" }); }),
+            hostQuery: errName(function () { u.format({ protocol: "https", host: "evil.com?x" }); }),
+            hostHash: errName(function () { u.format({ protocol: "https", host: "evil.com#x" }); }),
+            hostSpace: errName(function () { u.format({ protocol: "https", host: "evil .com" }); }),
+            hostControl: errName(function () { u.format({ protocol: "https", host: "evil.com\t" }); }),
+            hostnameUserinfo: errName(function () { u.format({ protocol: "https", hostname: "trusted.com@evil.com" }); }),
+            hostnamePath: errName(function () { u.format({ protocol: "https", hostname: "evil.com/x" }); }),
+            hostnameQuery: errName(function () { u.format({ protocol: "https", hostname: "evil.com?x" }); }),
+            hostnameHash: errName(function () { u.format({ protocol: "https", hostname: "evil.com#x" }); }),
+            hostnameWhitespace: errName(function () { u.format({ protocol: "https", hostname: "evil .com" }); }),
+            hostnameColonPort: errName(function () { u.format({ protocol: "https", hostname: "evil.com:80" }); }),
+            portUserinfo: errName(function () { u.format({ protocol: "https", hostname: "example.com", port: "443@evil.com" }); }),
+            portNonDigit: errName(function () { u.format({ protocol: "https", hostname: "example.com", port: "44 3" }); }),
+            portTooLargeString: errName(function () { u.format({ protocol: "https", hostname: "example.com", port: "70000" }); }),
+            portTooLargeNumber: errName(function () { u.format({ protocol: "https", hostname: "example.com", port: 70000 }); }),
+            portNegativeString: errName(function () { u.format({ protocol: "https", hostname: "example.com", port: "-1" }); })
+          }
+        };
+      });
+    "##,
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 2000)).unwrap();
+    let resp = runtime
+        .handle(get(runtime.as_ref(), "/api/url-injection"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, http::StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+
+    assert_eq!(body["pathInjection"], "https://example.com/a%3Fb#h");
+    assert_eq!(body["pathHashInjection"], "https://example.com/a%23b");
+    assert_eq!(body["searchInjection"], "https://example.com/?a=1%23frag");
+    assert_eq!(body["hashInjection"], "https://example.com/#frag%20x?y=1");
+    assert_eq!(body["validPortString"], "https://example.com:8443/");
+    assert_eq!(body["validPortNumber"], "https://example.com:8443/");
+    assert_eq!(body["defaultPortString"], "https://example.com/");
+    assert_eq!(body["validHost"], "https://trusted.com:8443/");
+
+    let errors = &body["errors"];
+    for key in [
+        "protocolOrigin",
+        "protocolPath",
+        "protocolDigitStart",
+        "hostUserinfo",
+        "hostPath",
+        "hostBackslash",
+        "hostQuery",
+        "hostHash",
+        "hostSpace",
+        "hostControl",
+        "hostnameUserinfo",
+        "hostnamePath",
+        "hostnameQuery",
+        "hostnameHash",
+        "hostnameWhitespace",
+        "hostnameColonPort",
+        "portUserinfo",
+        "portNonDigit",
+        "portTooLargeString",
+        "portTooLargeNumber",
+        "portNegativeString",
+    ] {
+        assert_eq!(errors[key], "Error", "case {key}: {}", errors[key]);
+    }
+    runtime.shutdown();
+}
