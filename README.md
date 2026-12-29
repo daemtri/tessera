@@ -128,11 +128,21 @@ apiBase = "https://api.example.com"
 [[domains]]
 host = "demo.example.com"   # 精确域名，小写，不支持通配符/IP/端口
 # certificate = "website"   # 可选，绑定证书分组
+
+[databases.main]            # 可选；完整字段与行为见“数据库 app.db”
+driver = "sqlite"           # sqlite | mysql | postgres
+dsn = "file:data/site.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+default = true
+# read_dsns = ["file:data/site-ro.db?mode=ro"]  # 只读副本；轮询并在全部失败后回退主库
+# max_open_conns = 10       # 默认 10
+# max_idle_conns = 5        # 默认 5，不能大于 max_open_conns
+# conn_max_lifetime = "30m" # 默认 30m
+# conn_max_idle_time = "5m" # 默认 5m
 ```
 
 - 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须在 `domains` 中。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
-- `[databases.<name>]` 的配置结构会被解析和校验（如未知字段、范围、重复项）。JS 站点的 `app.db` 当前支持默认数据库为 SQLite（Turso 引擎）的最小 CRUD 能力。
+- `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），详见下方“数据库 app.db”。
 - `[certificates.<name>]` 配置自动 SSL 证书分组，结构见下方“证书配置”。
 - `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
 - 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
@@ -345,8 +355,7 @@ app.proxy("/api", {
 - `require` 仅支持内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`）；相对模块解析顺序为 `<path>.js` → `<path>/index.js`，只允许在加载阶段使用，越界加载会被拒绝。
 - 支持 `async`/`await`/Promise；同一站点可同时存在多个等待中的操作（如等待 `http` 的请求或定时任务），等待期间其他请求与定时任务继续执行。未捕获异常返回 500，操作超过 `runtime_timeout` 时请求返回 504、定时任务记录超时日志并继续后续调度，站点 worker 在错误后仍可继续处理后续请求。
 - 除 `http`、`hash`、`crypto`、`jwt`、`url` 五个内置模块外，不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 等其他 Node 内置模块或全局；也不提供 Web `fetch`/Web Crypto/动态 `import()`；`console.log/info/warn/error` 写入宿主结构化日志。
-- 当站点配置了默认数据库且驱动为 `sqlite` 时提供 `app.db`（Turso 引擎）：`app.db.exec(sql, ...args)`、`app.db.table(name).where(clause, ...args).create(rowOrRows)`、`.where(...).delete()`；调用返回 Promise，仅在请求处理器与定时任务中可用，DSN 不会暴露给 JS 或日志。
-- MySQL/PostgreSQL 运行时及完整数据库查询能力尚未提供（完整 `app.db` 留待后续任务）。
+- 配置任意 `[databases.<name>]` 后提供完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离）；未配置数据库时 `app.db === undefined`。调用返回 Promise，仅在加载完成后的请求处理器与定时任务中可用，DSN 不会暴露给 JS 或日志。详见下方“数据库 app.db”。
 
 ### JS 内置模块
 
@@ -362,7 +371,7 @@ const url = require("url");
 - **加载阶段限制**：`require` 只在加载阶段可用，请在入口或相对模块顶层保存模块对象供处理器/定时任务使用。`hash` / `crypto` / `jwt` / `url` 在加载阶段与请求/定时任务执行期间均可调用；`http` 可以在加载阶段 `require` 得到对象，但 `http.request` / `get` / `head` / `post` / `put` / `patch` / `delete` 只有在存在当前活动操作（请求处理器、`notFound`、定时任务回调）时才能调用，在加载阶段或操作结束后调用会同步抛 `Error`（加载阶段调用会导致站点加载失败）。
 - **通用选项与错误**：选项省略、`undefined` 或 `null` 时使用默认值；提供时必须是普通对象（非数组/函数），出现未知字段、字段类型错误、非有限数字或越界值同步抛 `TypeError`。算法、数据、密钥、认证校验失败抛 `Error`。错误信息只包含字段名、选项名或安全原因，不回显密钥、PEM、token、密码、请求/响应体、Header 值或 URL 查询串。
 - **编码**：支持 `utf8`、`utf-8`（等价 `utf8`）、`hex`、`base64`、`base64url`，编码名忽略大小写与首尾空白，其他值同步抛 `TypeError`。`utf8` 输出要求字节为合法 UTF-8，否则抛 `Error`（`http` 的 `responseType: "text"` 例外，非法字节替换为 U+FFFD）；`hex` 必须是偶数长度十六进制且不含空白；`base64` 必须是严格标准 Base64（带 `=` 填充、不接受空白）；`base64url` 输出无填充，输入接受无填充或正确带填充，使用 `-`/`_` 字母表且不接受空白。所有同步工具单次输入与输出上限均为 16 MiB，超限抛 `Error`。
-- **并发与生命周期**：同一站点同一时刻只有一段 JS 串行执行，但等待 `http` 的操作会让出 worker，其他请求与定时任务可继续推进；同一站点任意时刻最多一个定时任务回调在执行或等待，不重叠。每个请求处理器与定时任务回调受 `runtime_timeout` 总时限约束：操作超时后，该请求返回 504、取消该操作全部在途 HTTP 并丢弃迟到结果，定时任务记录超时日志后继续按完成时刻安排后续调度。热重载成功时新请求立即使用新 runtime，旧 runtime 的在途请求（含 HTTP）可优雅完成，最后引用释放后停止 worker；热重载失败保留旧 runtime 与旧代理；宿主关闭时立即取消全部在途 HTTP 与操作并停止定时器，不执行旧 JS 回调。
+- **并发与生命周期**：同一站点同一时刻只有一段 JS 串行执行，但等待 `http`/`app.db` 的操作会让出 worker，其他请求与定时任务可继续推进；同一站点任意时刻最多一个定时任务回调在执行或等待，不重叠。每个请求处理器与定时任务回调受 `runtime_timeout` 总时限约束：操作超时后，该请求返回 504、取消该操作全部在途 HTTP/数据库任务与事务并丢弃迟到结果，定时任务记录超时日志后继续按完成时刻安排后续调度。热重载成功时新请求立即使用新 runtime，旧 runtime 的在途请求（含 HTTP 与数据库操作/事务）可优雅完成，最后引用释放后停止 worker 与连接池；热重载失败保留旧 runtime、旧数据库配置与旧代理；宿主关闭时立即取消全部在途 HTTP/数据库操作与事务并停止定时器，不执行旧 JS 回调。
 
 #### `hash`
 
@@ -512,6 +521,114 @@ app.every(60000, async function () {
 });
 ```
 
+### 数据库 app.db
+
+JS 站点配置任意 `[databases.<name>]` 后获得 `app.db` 对象（`app.db` 本身冻结）；未配置任何数据库时 `app.db === undefined`。Wasm 站点没有 `app.db`。连接池按命名连接和池惰性初始化，站点加载阶段不连接数据库、不创建数据库文件；加载完成前调用终端或事务方法返回 rejected Promise `database is only available after load`。DSN 只来自 `site.toml`，不会出现在 `app.settings`、JS、错误或日志中。
+
+#### 配置 `[databases.<name>]`
+
+```toml
+[databases.main]
+driver = "sqlite"                 # sqlite | mysql | postgres
+dsn = "file:data/site.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+read_dsns = ["file:data/site-ro.db?mode=ro"]  # 可选；只读副本列表，不能为空数组或重复
+default = true                    # 可选；最多一个默认连接；仅一个连接时自动成为默认
+max_open_conns = 10               # 可选；默认 10，必须为正整数
+max_idle_conns = 5                # 可选；默认 5，0..=max_open_conns
+conn_max_lifetime = "30m"         # 可选；连接最大存活时间，默认 30m
+conn_max_idle_time = "5m"         # 可选；空闲连接最大存活时间，默认 5m
+```
+
+- **SQLite DSN（Turso）**：支持可选的 `file:` 前缀与本地路径，查询参数支持 `mode=ro`（`rw`/`rwc`）与重复的 `_pragma=<name>(<value>)`（如 `busy_timeout(5000)`、`journal_mode(WAL)`）；未知/非法参数或非法 pragma 返回安全错误 `invalid database configuration`。只读池连接以只读方式打开并启用 `PRAGMA query_only = 1`。
+- **MySQL/PostgreSQL DSN**：由 sqlx 解析并支持其 rustls TLS；只读池连接建立后分别执行 `SET SESSION TRANSACTION READ ONLY` / `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`。SQLite 在本仓库通过真实本地集成测试；MySQL/PostgreSQL 本轮仅覆盖驱动适配编译与单元测试，真实数据库联调待后续安排。
+- **连接池**：`max_open_conns` 限制单池连接数，获取连接可被操作截止时间取消；`max_idle_conns` 限制空闲队列；`conn_max_lifetime` / `conn_max_idle_time` 过期连接不复用；操作失败、取消或超时的连接直接丢弃不归还池；池初始化/建连失败不缓存失败结果，后续操作可重试。
+
+#### 连接与模式
+
+- **默认连接快捷方式**：`app.db.table(name)`、`app.db.raw(sql, ...args)`、`app.db.exec(sql, ...args)`、`app.db.transaction(callback)` 等价于默认连接的 `auto` 句柄；没有默认连接时同步抛 `default database connection is not configured`。现有 `app.db.exec`、`app.db.table(...).create`、`.where(...).delete` 用法保持兼容（终端返回 Promise，旧代码忽略返回值不受影响）。
+- `app.db.connection(name?, options?)`：`name` 省略/`undefined`/`null` 取默认连接，字符串按名称匹配（不存在同步抛 `database connection not found`），其他类型同步抛 `TypeError`。`options` 省略/`null` 视为 `{}`，必须是普通对象且仅允许 `mode`：`"auto"`（默认）、`"read"`、`"write"`；未知字段或非法 `mode` 同步抛 `TypeError`。
+- 返回冻结并缓存的连接句柄（同一 runtime 内相同 `name` 与 `mode` 返回同一对象），包含只读属性 `name`、`mode` 及 `table`/`raw`/`exec`/`transaction` 方法。
+- 模式语义：
+  - `auto`：`find`/`first`/`count`/`pluck`/`raw` 走只读路由；`create`/`update`/`delete`/`exec`/`transaction` 走主库。
+  - `read`：读终端与 `raw` 仍走只读路由（只读副本全部失败时回退主库）；写终端与 `exec` reject `read-only connection does not support write operations`；`transaction` reject `transaction is not supported on read-only connection`。
+  - `write`：所有操作（含读终端与 `raw`、事务）强制走主库。
+- **读写分离**：`auto`/`read` 的读操作与 `raw` 在配置 `read_dsns` 时按连接级原子 round-robin 起点轮流尝试只读池；单个只读池创建或查询失败时尝试下一个；取消/超时立即停止；全部失败记录一条安全 WARN（`site`、`connection`、`driver`、安全错误分类，不含 DSN/SQL/参数/行内容）后回退主库执行同一读操作。写操作、`exec`、`transaction` 以及 `write` 模式始终走主库；事务内所有操作都走该事务的主库连接。
+
+#### 查询构建器
+
+`handle.table(name)` 返回不可变查询构建器（每次链式调用都返回新构建器，原对象保持不变并冻结）：
+
+- `table(name)`：表名为 `[A-Za-z_][A-Za-z0-9_]*`，可带一个 `schema.` 前缀；非法同步抛 `Error`。
+- `where(clause, ...args)` 或 `where(object)`：可按 AND 累积并混用。字符串形式要求 `clause` 非空，占位符按驱动原生风格并在本次调用内校验（见下方“占位符与参数”）；对象形式为 `{ column: value }` 生成列等值条件，`null` 生成 `IS NULL`，空对象忽略，列名必须是合法标识符且值必须是标量。参数个数/占位符不匹配、非法值/类型同步抛 `TypeError`/`Error`。
+- `select(...columns)`：接受多个字符串参数或单个逗号分隔字符串，允许合法列标识符、`*`、`table.*`；调用替换之前的选择，未设置时为 `*`。
+- `order(expr)`：非空 SQL 排序片段，按调用顺序累积（如 `"created_at desc"`）。`limit(n)` / `offset(n)`：非负安全整数，替换之前的值。
+- 所有终端方法均返回 Promise（加载阶段/只读/校验/运行错误都以安全 `Error` 或 `TypeError` reject，支持 `.catch`）：
+
+| 方法 | 语义 | 结果 |
+| --- | --- | --- |
+| `find()` | 按 `select`/`where`/`order`/`limit`/`offset` 查询 | `Array<Object>`（空结果 `[]`） |
+| `first()` | 查询首行；未设置 `limit` 时追加 `LIMIT 1` | `Object \| null` |
+| `count()` | `COUNT(*)`，只应用 `where`，忽略 `select`/`order`/`limit`/`offset` | `number` |
+| `pluck(column)` | 只取一列，应用 `where`/`order`/`limit`/`offset` | `Array<scalar>` |
+| `create(rowOrRows)` | 单行一条 INSERT；非空对象数组在主库事务中逐条 INSERT，全成或全滚 | `{ rowsAffected: number }` |
+| `update(values)` | `values` 非空对象；必须已设置至少一个有效 `where` 条件，否则 reject `update requires a where condition` | `{ rowsAffected: number }` |
+| `delete()` | 必须已设置至少一个有效 `where` 条件，否则 reject `delete requires a where condition` | `{ rowsAffected: number }` |
+
+#### `raw` / `exec` 与事务
+
+- `handle.raw(sql, ...args)` → `Promise<Array<Object>>`：原样执行原生占位符 SQL 行查询，空结果 `[]`。
+- `handle.exec(sql, ...args)` → `Promise<{ rowsAffected: number }>`：执行单条 DDL/DML/写 SQL（原生占位符）；多语句脚本请拆分为多次调用。`raw`/`exec` 的 SQL 必须是非空字符串，`args` 仅支持标量；类型/空 SQL/参数校验失败返回 rejected Promise。
+- `handle.transaction(callback)` → `Promise<any>`：`callback` 必须是函数（否则 reject `TypeError`）；`read` 模式 reject `transaction is not supported on read-only connection`。回调接收冻结的 `tx` 对象（仅含 `table`/`raw`/`exec`，没有 `transaction`），其中所有操作都在该主库事务连接内串行执行。
+- 回调可同步或返回 Promise；回调返回值（或 Promise 结果）作为外层 Promise 的 resolve 值。回调抛错/reject 时自动回滚并原样 reject 回调错误；commit/rollback 自身失败 reject 安全错误。
+- 同一操作内已处于事务时再次调用任意连接的 `transaction` 返回 rejected Promise `nested transactions are not supported`；事务结束（commit/rollback/取消）后继续调用旧 `tx` 方法返回 rejected Promise `transaction is no longer active`。不同请求可并发持有各自独立的事务。
+- 操作超时、取消或宿主关闭时：取消事务命令通道并回滚（尽力）且连接直接销毁不归还池，不会继续提交，也不执行迟到 JS 回调；等待事务回调或数据库操作期间其他请求与定时任务正常推进。
+
+#### 占位符与参数
+
+- `raw`/`exec` SQL 原样传给驱动，不重写占位符：SQLite 与 MySQL 使用 `?`；PostgreSQL 使用 `$1`、`$2`…。
+- 构建器自动生成 SQL 时使用驱动原生占位符：对象 `where`、`create` 列值、`update` SET 值自动编号；PostgreSQL 的 `where` 字符串子句在每次调用内使用连续 `$1..$n`（`n == args.length`）校验，并在合并多个 `where` 或与 `update` 的 SET 参数拼接时按偏移自动重编号；SQLite/MySQL 的 `where` 子句 `?` 数量必须等于该次调用的 `args.length`。占位符扫描跳过字符串字面量、引用标识符与 SQL 注释；`where`/`order` 原始 SQL 片段由站点负责，用户输入应通过参数传入。
+- 参数值支持 `null`、布尔、有限数字（整数/浮点）、字符串；`NaN`/无穷、数组、对象、函数、symbol、bigint、`undefined` 等 reject `TypeError`（unsupported database value）。SQLite 布尔绑定为 `0`/`1`，其他驱动按驱动布尔类型绑定。`limit`/`offset` 以非负整数文本写入 SQL，不通过参数绑定。
+- 结果行转换：`NULL` → `null`；布尔 → `boolean`；整数在 JS 安全整数范围（`±(2^53−1)`）内 → `number`，超出 → 十进制字符串；浮点非有限值 → `null`；`decimal`/`numeric` → 十进制字符串；文本/字符 → 字符串；二进制/bytes/BLOB → UTF-8 替换解码字符串；日期/时间/时间戳 → ISO-8601 字符串；JSON/JSONB → 解析后的 JSON 值；不支持类型 reject `unsupported database value`。行对象为普通对象，列名（含 `__proto__`）通过安全自有属性写入，不触发原型 setter。
+
+#### 示例
+
+```js
+app.get("/api/items", async function (ctx) {
+  await app.db.exec(
+    "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT, n INTEGER)"
+  );
+  await app.db.table("items").create([
+    { id: "a", name: "alpha", n: 1 },
+    { id: "b", name: "beta", n: 2 }
+  ]);
+  await app.db.table("items").where({ id: "a" }).update({ n: 10 });
+  await app.db.table("items").where("id = ?", "b").delete();
+
+  const row = await app.db.table("items").select("id", "name").where("n >= ?", 1).first();
+  const total = await app.db.table("items").count();
+  const raw = await app.db.raw("SELECT id, n FROM items WHERE id = ?", "a");
+  await app.db.exec("UPDATE items SET n = ? WHERE id = ?", 11, "a");
+
+  // 命名连接、只读副本读取与事务（PostgreSQL 使用 $1/$2 占位符）
+  const analytics = app.db.connection("analytics", { mode: "read" });
+  const names = await analytics.table("items").pluck("name");
+  const committed = await app.db.connection("main", { mode: "write" })
+    .transaction(async function (tx) {
+      await tx.table("items").create({ id: "c", name: "gamma", n: 3 });
+      return await tx.table("items").order("id asc").pluck("id");
+    });
+
+  return { row, total, raw, names, committed };
+});
+```
+
+#### 限制、错误与生命周期
+
+- 每个站点最多 **64** 个在途数据库请求（含查询/执行与事务 begin/commit/rollback 命令）；满额时新调用返回 rejected Promise `too many concurrent database operations`，不排队。单次操作结果序列化后不超过 **16 MiB**，超出 reject `database result exceeds limit`。所有数据库操作、连接池等待、建连、事务 begin/commit/rollback 都受所属操作 `runtime_timeout` 与取消令牌约束。
+- 安全错误信息为固定摘要，不含 DSN、用户名、密码、SQL 文本、参数值、行内容或原始驱动文本：`default database connection is not configured`、`database connection not found`、`database is only available after load`、`read-only connection does not support write operations`、`transaction is not supported on read-only connection`、`nested transactions are not supported`、`transaction is no longer active`、`update requires a where condition`、`delete requires a where condition`、`database connection failed`、`database operation failed`、`database constraint violation`、`database operation is no longer active`、`too many concurrent database operations`、`database result exceeds limit`、`unsupported database value`、`invalid database configuration`。参数/选项类型错误使用 `TypeError`，其余使用 `Error`；工厂/构建器链式校验同步抛出，终端/事务命令一律返回 rejected Promise。
+- 日志只记录只读副本全部失败回退主库的安全 WARN（含 `site`、`connection`、`driver`、安全错误分类）以及现有请求/定时任务错误处理中的安全摘要；不记录 SQL、参数、行数据、DSN 或结果内容。
+- 热重载/配置变更成功时新请求使用新 runtime 与新数据库配置/连接池；旧 runtime 仅为在途请求/事务保留，最后引用释放后关闭其连接池；失败的热重载保留旧 runtime、旧数据库配置与旧连接池。显式 `shutdown` 立即取消所有在途数据库操作与活动事务、释放名额并丢弃 pending Promise 与迟到结果，连接池随 runtime 释放关闭。
+
 ## Wasm 站点运行时
 
 站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 线程中的持久实例里运行，请求间状态保留；trap、失败、超时或热重载后实例销毁并在下一次请求重建。
@@ -550,7 +667,7 @@ mounts = [
 - 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担，自动 SSL 只负责签发/续期并将证书部署到 ALB 或本地文件。
 - 配置不使用环境变量；日志与内置模块错误不记录请求体/响应体、查询串、userinfo、Authorization/Cookie、完整 Header、密钥、PEM/TLS 私钥、JWT token、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
-- JS 内置模块 `http` / `hash` / `crypto` / `jwt` / `url` 已提供；当前阶段尚未实现完整 `app.db` 数据库能力与 MySQL/PostgreSQL 驱动（当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD，完整数据库能力留待后续任务）。
+- JS 内置模块 `http` / `hash` / `crypto` / `jwt` / `url` 已提供；JS 站点的完整 `app.db` 数据库运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、连接池、查询构建器、`raw`/`exec`、事务、命名连接与读写分离）已提供。SQLite 通过真实本地集成测试；MySQL/PostgreSQL 本轮仅覆盖编译与单元测试，真实数据库联调待后续安排。
 - 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env`、`setTimeout` 或上述 5 个模块之外的 Node 内置模块。
 - `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
 
