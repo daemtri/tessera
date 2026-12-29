@@ -21,7 +21,9 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
-use crate::wasi::{HostState, ResolvedMount, build_host_state, config_view, resolve_mounts};
+use crate::wasi::{
+    HostState, ResolvedMount, build_host_state, config_view, keyvalue_view, resolve_mounts,
+};
 use crate::{WasmConfig, WasmError};
 
 const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -158,6 +160,11 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
         .map_err(|err| WasmError::Load(format!("failed to add WASI HTTP imports: {err:#}")))?;
     wasmtime_wasi_config::add_to_linker(&mut linker, config_view)
         .map_err(|err| WasmError::Load(format!("failed to add WASI config imports: {err:#}")))?;
+    wasmtime_wasi_keyvalue::add_to_linker(&mut linker, keyvalue_view).map_err(|err| {
+        WasmError::Load(format!(
+            "failed to add WASI keyvalue imports: {err:#}"
+        ))
+    })?;
     Ok(linker)
 }
 

@@ -18,6 +18,7 @@ use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError};
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_config::{WasiConfig, WasiConfigVariables};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
+use wasmtime_wasi_keyvalue::{WasiKeyValue, WasiKeyValueCtx, WasiKeyValueCtxBuilder};
 
 use crate::{WasmConfig, WasmError};
 
@@ -140,6 +141,7 @@ pub(crate) struct ResolvedMount {
 pub(crate) struct HostState {
     pub(crate) wasi: WasiCtx,
     pub(crate) http: WasiHttpCtx,
+    pub(crate) keyvalue: WasiKeyValueCtx,
     pub(crate) table: ResourceTable,
     pub(crate) limits: StoreLimits,
     pub(crate) config_vars: WasiConfigVariables,
@@ -395,6 +397,7 @@ pub(crate) fn build_host_state(
     Ok(HostState {
         wasi: build_wasi_ctx(config, mounts, stdio.clone())?,
         http: WasiHttpCtx::new(),
+        keyvalue: WasiKeyValueCtxBuilder::new().build(),
         table: ResourceTable::new(),
         limits,
         config_vars,
@@ -469,4 +472,12 @@ impl WasiHttpView for HostState {
 /// Build a read-only `wasi:config/store` view from flattened `[settings]`.
 pub(crate) fn config_view(state: &mut HostState) -> WasiConfig<'_> {
     WasiConfig::from(&state.config_vars)
+}
+
+/// Build an in-memory `wasi:keyvalue` view for this store instance.
+pub(crate) fn keyvalue_view(state: &mut HostState) -> WasiKeyValue<'_> {
+    let HostState {
+        keyvalue, table, ..
+    } = state;
+    WasiKeyValue::new(keyvalue, table)
 }

@@ -494,3 +494,105 @@ async fn guest_stdio_is_captured_and_truncated_without_trapping() {
     );
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn keyvalue_is_per_instance_and_persists_across_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    write_fixture(&site);
+    let runtime = tessera_wasm::spawn_wasm_runtime(cfg(&site, 3000)).unwrap();
+
+    for (uri, expected) in [
+        ("/kv-set?key=alpha&value=one", "ok"),
+        ("/kv-get?key=alpha", "one"),
+        ("/kv-exists?key=alpha", "true"),
+        ("/kv-set?key=beta&value=two", "ok"),
+        ("/kv-list", "alpha,beta"),
+        ("/kv-delete?key=alpha", "ok"),
+        ("/kv-exists?key=alpha", "false"),
+        ("/kv-get?key=alpha", ""),
+        ("/kv-open?bucket=other", "no-such-store"),
+        ("/kv-open?bucket=", "ok"),
+        ("/kv-set?key=counter&value=5", "ok"),
+        ("/kv-inc?key=counter&delta=3", "8"),
+        ("/kv-batch-set?pairs=k1:v1,k2:v2", "ok"),
+        ("/kv-batch-get?keys=k1,missing,k2", "k1=v1\nmissing\nk2=v2"),
+        ("/kv-batch-delete?keys=k1,k2", "ok"),
+    ] {
+        let resp = runtime.handle(get(uri)).await.unwrap();
+        let expected_status = if uri == "/kv-open?bucket=other" {
+            http::StatusCode::NOT_FOUND
+        } else {
+            http::StatusCode::OK
+        };
+        assert_eq!(resp.status, expected_status, "{uri}");
+        assert_eq!(resp.body, bytes::Bytes::from(expected.to_string()), "{uri}");
+    }
+    let overflow = runtime
+        .handle(get("/kv-inc?key=counter&delta=18446744073709551615"))
+        .await
+        .unwrap();
+    assert_eq!(overflow.status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(String::from_utf8_lossy(&overflow.body).starts_with("err"));
+
+    // A guest trap destroys the instance; the rebuilt instance starts with an empty KV.
+    runtime
+        .handle(get("/kv-set?key=ephemeral&value=1"))
+        .await
+        .unwrap();
+    assert!(runtime.handle(get("/trap")).await.is_err());
+    let cleared = runtime.handle(get("/kv-get?key=ephemeral")).await.unwrap();
+    assert_eq!(cleared.status, http::StatusCode::OK);
+    assert!(cleared.body.is_empty());
+    runtime.shutdown();
+
+    // Two Wasm site instances are isolated.
+    let site_b = root.path().join("site-b");
+    std::fs::create_dir_all(&site_b).unwrap();
+    write_fixture(&site_b);
+    let mut cfg_a = cfg(&site, 3000);
+    cfg_a.site_id = "wasm-a".into();
+    let mut cfg_b = cfg(&site_b, 3000);
+    cfg_b.site_id = "wasm-b".into();
+    let rt_a = tessera_wasm::spawn_wasm_runtime(cfg_a).unwrap();
+    let rt_b = tessera_wasm::spawn_wasm_runtime(cfg_b).unwrap();
+    rt_a.handle(get("/kv-set?key=shared&value=a")).await.unwrap();
+    let b_before = rt_b.handle(get("/kv-get?key=shared")).await.unwrap();
+    assert!(b_before.body.is_empty());
+    rt_b.handle(get("/kv-set?key=shared&value=b")).await.unwrap();
+    assert_eq!(
+        rt_a.handle(get("/kv-get?key=shared")).await.unwrap().body,
+        bytes::Bytes::from_static(b"a")
+    );
+    assert_eq!(
+        rt_b.handle(get("/kv-get?key=shared")).await.unwrap().body,
+        bytes::Bytes::from_static(b"b")
+    );
+    rt_a.shutdown();
+    rt_b.shutdown();
+}
+
+#[tokio::test]
+async fn clocks_and_random_are_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    write_fixture(&site);
+    let runtime = tessera_wasm::spawn_wasm_runtime(cfg(&site, 2000)).unwrap();
+
+    let clock = runtime.handle(get("/clock")).await.unwrap();
+    assert_eq!(clock.status, http::StatusCode::OK);
+    let clock_text = String::from_utf8_lossy(&clock.body);
+    assert!(clock_text.contains("wall="), "{clock_text}");
+    assert!(clock_text.contains("mono="), "{clock_text}");
+
+    let random = runtime.handle(get("/random?bytes=16")).await.unwrap();
+    assert_eq!(random.status, http::StatusCode::OK);
+    let text = String::from_utf8_lossy(&random.body);
+    assert_eq!(text.len(), 32, "{text}");
+    assert!(text.bytes().all(|b| b.is_ascii_hexdigit()));
+    let random2 = runtime.handle(get("/random?bytes=16")).await.unwrap();
+    assert_ne!(random.body, random2.body);
+    runtime.shutdown();
+}

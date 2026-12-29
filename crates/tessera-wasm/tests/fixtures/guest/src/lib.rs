@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{Read, Write as _};
 
 use wasi::http::types::{
@@ -13,6 +14,19 @@ mod config_store {
         world: "fixture:host/config-imports",
         generate_all,
     });
+}
+
+mod keyvalue_store {
+    wit_bindgen::generate!({
+        path: "wit",
+        world: "fixture:host/keyvalue-imports",
+        generate_all,
+    });
+}
+
+thread_local! {
+    static KEYVALUE_BUCKET: RefCell<Option<keyvalue_store::wasi::keyvalue::store::Bucket>> =
+        const { RefCell::new(None) };
 }
 
 wasi::http::proxy::export!(Guest);
@@ -209,6 +223,43 @@ impl wasi::exports::http::incoming_handler::Guest for Guest {
             }
             let text = format!("wrote {bytes}");
             respond(response_out, 200, "text/plain", text.as_bytes());
+            return;
+        }
+
+        if path == "/clock" {
+            let wall = wasi::clocks::wall_clock::now();
+            let mono = wasi::clocks::monotonic_clock::now();
+            let text = format!("wall={}.{} mono={mono}", wall.seconds, wall.nanoseconds);
+            respond(response_out, 200, "text/plain", text.as_bytes());
+            return;
+        }
+
+        if path == "/random" {
+            let count = query_param(&query, "bytes")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(16);
+            if count > 4096 {
+                respond(response_out, 400, "text/plain", b"too many bytes");
+                return;
+            }
+            let bytes = wasi::random::random::get_random_bytes(count as u64);
+            let text = hex_bytes(&bytes);
+            respond(response_out, 200, "text/plain", text.as_bytes());
+            return;
+        }
+
+        if path == "/kv-open"
+            || path == "/kv-set"
+            || path == "/kv-get"
+            || path == "/kv-exists"
+            || path == "/kv-delete"
+            || path == "/kv-list"
+            || path == "/kv-inc"
+            || path == "/kv-batch-set"
+            || path == "/kv-batch-get"
+            || path == "/kv-batch-delete"
+        {
+            handle_keyvalue(&path, &query, response_out);
             return;
         }
 
@@ -603,4 +654,190 @@ fn respond(response_out: ResponseOutparam, status: u16, content_type: &str, body
     let _ = out.flush();
     drop(out);
     let _ = OutgoingBody::finish(body_out, None);
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn with_kv_bucket<T>(
+    f: impl FnOnce(
+        &keyvalue_store::wasi::keyvalue::store::Bucket,
+    ) -> Result<T, keyvalue_store::wasi::keyvalue::store::Error>,
+) -> Result<T, String> {
+    KEYVALUE_BUCKET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let bucket = keyvalue_store::wasi::keyvalue::store::open("")
+                .map_err(|err| format!("open: {err:?}"))?;
+            *slot = Some(bucket);
+        }
+        let bucket = slot.as_ref().expect("bucket initialized");
+        f(bucket).map_err(|err| format!("kv: {err:?}"))
+    })
+}
+
+fn handle_keyvalue(path: &str, query: &str, response_out: ResponseOutparam) {
+    use keyvalue_store::wasi::keyvalue::{atomics, batch, store};
+
+    match path {
+        "/kv-open" => {
+            let bucket_id = query_param(query, "bucket").unwrap_or_default();
+            match store::open(&bucket_id) {
+                Ok(_) => respond(response_out, 200, "text/plain", b"ok"),
+                Err(store::Error::NoSuchStore) => {
+                    respond(response_out, 404, "text/plain", b"no-such-store")
+                }
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-set" => {
+            let (Some(key), Some(value)) =
+                (query_param(query, "key"), query_param(query, "value"))
+            else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            match with_kv_bucket(|bucket| bucket.set(&key, value.as_bytes())) {
+                Ok(()) => respond(response_out, 200, "text/plain", b"ok"),
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-get" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            match with_kv_bucket(|bucket| bucket.get(&key)) {
+                Ok(Some(value)) => {
+                    respond(response_out, 200, "application/octet-stream", &value)
+                }
+                Ok(None) => respond(response_out, 200, "text/plain", b""),
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-exists" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            match with_kv_bucket(|bucket| bucket.exists(&key)) {
+                Ok(exists) => respond(
+                    response_out,
+                    200,
+                    "text/plain",
+                    if exists { b"true" } else { b"false" },
+                ),
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-delete" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            match with_kv_bucket(|bucket| bucket.delete(&key)) {
+                Ok(()) => respond(response_out, 200, "text/plain", b"ok"),
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-list" => match with_kv_bucket(|bucket| bucket.list_keys(None)) {
+            Ok(mut response) => {
+                response.keys.sort();
+                let text = response.keys.join(",");
+                respond(response_out, 200, "text/plain", text.as_bytes());
+            }
+            Err(_) => respond(response_out, 500, "text/plain", b"err"),
+        },
+        "/kv-inc" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let delta = match query_param(query, "delta") {
+                Some(value) => match value.parse::<u64>() {
+                    Ok(delta) => delta,
+                    Err(_) => {
+                        respond(response_out, 400, "text/plain", b"invalid delta");
+                        return;
+                    }
+                },
+                None => 1,
+            };
+            match with_kv_bucket(|bucket| atomics::increment(bucket, &key, delta)) {
+                Ok(value) => {
+                    let text = value.to_string();
+                    respond(response_out, 200, "text/plain", text.as_bytes());
+                }
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-batch-set" => {
+            let Some(raw) = query_param(query, "pairs") else {
+                respond(response_out, 400, "text/plain", b"invalid pairs");
+                return;
+            };
+            let mut pairs = Vec::new();
+            for entry in raw.split(',').filter(|entry| !entry.is_empty()) {
+                let Some((key, value)) = entry.split_once(':') else {
+                    respond(response_out, 400, "text/plain", b"invalid pairs");
+                    return;
+                };
+                pairs.push((key.to_string(), value.as_bytes().to_vec()));
+            }
+            match with_kv_bucket(|bucket| batch::set_many(bucket, &pairs)) {
+                Ok(()) => respond(response_out, 200, "text/plain", b"ok"),
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-batch-get" => {
+            let Some(raw) = query_param(query, "keys") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let keys: Vec<String> = raw
+                .split(',')
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+                .collect();
+            match with_kv_bucket(|bucket| batch::get_many(bucket, &keys)) {
+                Ok(entries) => {
+                    let text = entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            Some((key, value)) => {
+                                format!("{key}={}", String::from_utf8_lossy(&value))
+                            }
+                            None => "missing".to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    respond(response_out, 200, "text/plain", text.as_bytes());
+                }
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        "/kv-batch-delete" => {
+            let Some(raw) = query_param(query, "keys") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let keys: Vec<String> = raw
+                .split(',')
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+                .collect();
+            match with_kv_bucket(|bucket| batch::delete_many(bucket, &keys)) {
+                Ok(()) => respond(response_out, 200, "text/plain", b"ok"),
+                Err(_) => respond(response_out, 500, "text/plain", b"err"),
+            }
+        }
+        _ => respond(response_out, 404, "text/plain", b"not found"),
+    }
 }

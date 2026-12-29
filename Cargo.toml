@@ -60,4 +60,5 @@ wasmtime = { version = "52.0.1", features = ["component-model", "async"] }
 wasmtime-wasi = { version = "52.0.1", features = ["p2"] }
 wasmtime-wasi-http = "52.0.1"
 wasmtime-wasi-config = "52.0.1"
+wasmtime-wasi-keyvalue = "52.0.1"
 x509-parser = "0.18"

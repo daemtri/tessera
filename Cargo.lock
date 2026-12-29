@@ -5244,6 +5244,7 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-config",
  "wasmtime-wasi-http",
+ "wasmtime-wasi-keyvalue",
 ]
 
 [[package]]
@@ -6415,6 +6416,15 @@ dependencies = [
  "bytes",
  "futures",
  "tracing",
+ "wasmtime",
+]
+
+[[package]]
+name = "wasmtime-wasi-keyvalue"
+version = "52.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f7ed200cb05bc337d3af473bbcfa7877e816be67e7ff743d9bfe1e65f346616"
+dependencies = [
  "wasmtime",
 ]
 
