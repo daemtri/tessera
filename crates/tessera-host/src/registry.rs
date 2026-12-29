@@ -1732,6 +1732,67 @@ mod tests {
         registry.shutdown();
     }
 
+    #[tokio::test]
+    async fn wasm_site_receives_configured_databases() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let dir = sites.join("wasm-db");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = root.path().join("host-wasm.db");
+        let dsn_path = db_path.display().to_string().replace('\\', "/");
+        std::fs::write(
+            dir.join("site.toml"),
+            format!(
+                "id=\"wasm-db\"\nbase_url=\"https://wasm.example.com\"\n[[domains]]\nhost=\"wasm.example.com\"\n[databases.main]\ndriver=\"sqlite\"\ndsn=\"file:{dsn_path}?_pragma=busy_timeout(5000)\"\ndefault=true\n"
+            ),
+        )
+        .unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tessera-wasm/tests/fixtures/wasi_http_guest.wasm");
+        std::fs::copy(fixture, dir.join("index.wasm")).unwrap();
+        let config = test_config(root.path(), sites);
+        let registry = SiteRegistry::scan(&config).unwrap();
+        let slot = registry.resolve("wasm.example.com").unwrap();
+        let runtime = slot.runtime.as_ref().unwrap();
+        let post = |uri: &str, body: &'static str| RuntimeRequest {
+            method: http::Method::POST,
+            uri: uri.parse().unwrap(),
+            host: "wasm.example.com".into(),
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::from_static(body.as_bytes()),
+        };
+        let open = runtime
+            .handle(post("/db-open?slot=main", ""))
+            .await
+            .unwrap();
+        assert_eq!(&open.body[..], b"ok");
+        let create = runtime
+            .handle(post(
+                "/db-exec?slot=main",
+                "CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT)",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(&create.body[..], b"0");
+        let insert = runtime
+            .handle(post(
+                "/db-exec?slot=main&p=text:a&p=text:host-config",
+                "INSERT INTO items (id, value) VALUES (?, ?)",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(&insert.body[..], b"1");
+        let query = runtime
+            .handle(post(
+                "/db-query?slot=main&p=text:a",
+                "SELECT value FROM items WHERE id = ?",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(&query.body[..], b"value=text:host-config");
+        registry.shutdown();
+    }
+
     #[derive(Clone)]
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);
 

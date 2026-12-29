@@ -7,3 +7,7 @@ world config-imports {
 world keyvalue-imports {
   include wasi:keyvalue/imports@0.2.0-draft;
 }
+
+world database-imports {
+  import tessera:database/database@0.1.0;
+}

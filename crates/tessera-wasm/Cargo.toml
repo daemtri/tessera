@@ -25,3 +25,4 @@ wasmtime-wasi-keyvalue.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+turso.workspace = true

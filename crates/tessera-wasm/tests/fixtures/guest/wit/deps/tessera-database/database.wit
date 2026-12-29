@@ -1,0 +1,54 @@
+package tessera:database@0.1.0;
+
+interface database {
+  enum mode { auto, read, write }
+
+  variant value {
+    null,
+    boolean(bool),
+    integer(s64),
+    float(f64),
+    text(string),
+    json(string),
+  }
+
+  record column {
+    name: string,
+    value: value,
+  }
+
+  type row = list<column>;
+
+  variant error {
+    invalid-argument,
+    not-found,
+    no-default-connection,
+    read-only-connection,
+    read-only-transaction,
+    nested-transaction,
+    transaction-closed,
+    invalid-config,
+    connection-failed,
+    operation-failed,
+    constraint-violation,
+    too-many-requests,
+    result-too-large,
+    unsupported-value,
+    canceled,
+  }
+
+  resource transaction {
+    query: func(sql: string, params: list<value>) -> result<list<row>, error>;
+    exec: func(sql: string, params: list<value>) -> result<u64, error>;
+    commit: func() -> result<_, error>;
+    rollback: func() -> result<_, error>;
+  }
+
+  resource connection {
+    query: func(sql: string, params: list<value>) -> result<list<row>, error>;
+    exec: func(sql: string, params: list<value>) -> result<u64, error>;
+    begin-transaction: func() -> result<transaction, error>;
+  }
+
+  open: func(name: option<string>, mode: mode) -> result<connection, error>;
+}

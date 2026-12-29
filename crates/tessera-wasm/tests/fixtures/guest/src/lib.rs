@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{Read, Write as _};
 
 use wasi::http::types::{
@@ -24,9 +25,28 @@ mod keyvalue_store {
     });
 }
 
+mod database_imports {
+    wit_bindgen::generate!({
+        path: "wit",
+        world: "fixture:host/database-imports",
+        generate_all,
+    });
+}
+
+struct DbState {
+    connections: BTreeMap<String, database_imports::tessera::database::database::Connection>,
+    transactions: BTreeMap<String, database_imports::tessera::database::database::Transaction>,
+}
+
 thread_local! {
     static KEYVALUE_BUCKET: RefCell<Option<keyvalue_store::wasi::keyvalue::store::Bucket>> =
         const { RefCell::new(None) };
+    static DB_STATE: RefCell<DbState> = const {
+        RefCell::new(DbState {
+            connections: BTreeMap::new(),
+            transactions: BTreeMap::new(),
+        })
+    };
 }
 
 wasi::http::proxy::export!(Guest);
@@ -260,6 +280,22 @@ impl wasi::exports::http::incoming_handler::Guest for Guest {
             || path == "/kv-batch-delete"
         {
             handle_keyvalue(&path, &query, response_out);
+            return;
+        }
+
+        if path == "/db-open"
+            || path == "/db-query"
+            || path == "/db-exec"
+            || path == "/db-begin"
+            || path == "/db-tx-query"
+            || path == "/db-tx-exec"
+            || path == "/db-tx-commit"
+            || path == "/db-tx-rollback"
+            || path == "/db-tx-drop"
+            || path == "/db-close"
+        {
+            let body = read_body(&request);
+            handle_database(&path, &query, &body, response_out);
             return;
         }
 
@@ -837,6 +873,267 @@ fn handle_keyvalue(path: &str, query: &str, response_out: ResponseOutparam) {
                 Ok(()) => respond(response_out, 200, "text/plain", b"ok"),
                 Err(_) => respond(response_out, 500, "text/plain", b"err"),
             }
+        }
+        _ => respond(response_out, 404, "text/plain", b"not found"),
+    }
+}
+
+fn query_params(query: &str, key: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for pair in query.split('&') {
+        let (name, value) = match pair.split_once('=') {
+            Some((n, v)) => (n, v),
+            None => (pair, ""),
+        };
+        if name == key {
+            values.push(value.to_string());
+        }
+    }
+    values
+}
+
+fn db_error_code(err: &database_imports::tessera::database::database::Error) -> &'static str {
+    use database_imports::tessera::database::database::Error;
+    match err {
+        Error::InvalidArgument => "invalid-argument",
+        Error::NotFound => "not-found",
+        Error::NoDefaultConnection => "no-default-connection",
+        Error::ReadOnlyConnection => "read-only-connection",
+        Error::ReadOnlyTransaction => "read-only-transaction",
+        Error::NestedTransaction => "nested-transaction",
+        Error::TransactionClosed => "transaction-closed",
+        Error::InvalidConfig => "invalid-config",
+        Error::ConnectionFailed => "connection-failed",
+        Error::OperationFailed => "operation-failed",
+        Error::ConstraintViolation => "constraint-violation",
+        Error::TooManyRequests => "too-many-requests",
+        Error::ResultTooLarge => "result-too-large",
+        Error::UnsupportedValue => "unsupported-value",
+        Error::Canceled => "canceled",
+    }
+}
+
+fn parse_db_param(raw: &str) -> Option<database_imports::tessera::database::database::Value> {
+    use database_imports::tessera::database::database::Value;
+    if raw == "null" {
+        return Some(Value::Null);
+    }
+    let (kind, value) = raw.split_once(':')?;
+    match kind {
+        "bool" => match value {
+            "true" => Some(Value::Boolean(true)),
+            "false" => Some(Value::Boolean(false)),
+            _ => None,
+        },
+        "int" => value.parse::<i64>().ok().map(Value::Integer),
+        "float" => value.parse::<f64>().ok().map(Value::Float),
+        "text" => Some(Value::Text(value.to_string())),
+        "json" => Some(Value::Json(value.to_string())),
+        _ => None,
+    }
+}
+
+fn parse_db_params(query: &str) -> Option<Vec<database_imports::tessera::database::database::Value>> {
+    query_params(query, "p")
+        .iter()
+        .map(|raw| parse_db_param(raw))
+        .collect()
+}
+
+fn format_db_value(value: &database_imports::tessera::database::database::Value) -> String {
+    use database_imports::tessera::database::database::Value;
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Boolean(flag) => format!("bool:{flag}"),
+        Value::Integer(integer) => format!("int:{integer}"),
+        Value::Float(float) => format!("float:{float}"),
+        Value::Text(text) => format!("text:{text}"),
+        Value::Json(text) => format!("json:{text}"),
+    }
+}
+
+fn format_db_rows(rows: Vec<database_imports::tessera::database::database::Row>) -> String {
+    rows.into_iter()
+        .map(|mut row| {
+            row.sort_by(|a, b| a.name.cmp(&b.name));
+            row.iter()
+                .map(|column| format!("{}={}", column.name, format_db_value(&column.value)))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn respond_db_error(response_out: ResponseOutparam, code: &str) {
+    if code == "missing arg" {
+        respond(response_out, 400, "text/plain", b"missing arg");
+    } else {
+        let text = format!("err:{code}");
+        respond(response_out, 200, "text/plain", text.as_bytes());
+    }
+}
+
+fn handle_database(path: &str, query: &str, body: &[u8], response_out: ResponseOutparam) {
+    use database_imports::tessera::database::database as db;
+
+    let sql = String::from_utf8_lossy(body).to_string();
+    let params = parse_db_params(query);
+    if params.is_none() {
+        respond(response_out, 400, "text/plain", b"invalid params");
+        return;
+    }
+    let params = params.unwrap();
+
+    match path {
+        "/db-open" => {
+            let slot = query_param(query, "slot").unwrap_or_else(|| "main".to_string());
+            let name = query_param(query, "name");
+            let mode = match query_param(query, "mode").as_deref() {
+                Some("read") => db::Mode::Read,
+                Some("write") => db::Mode::Write,
+                _ => db::Mode::Auto,
+            };
+            let result = match db::open(name.as_deref(), mode) {
+                Ok(connection) => {
+                    DB_STATE.with(|cell| {
+                        cell.borrow_mut().connections.insert(slot, connection);
+                    });
+                    Ok("ok".to_string())
+                }
+                Err(err) => Err(db_error_code(&err).to_string()),
+            };
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-close" => {
+            let slot = query_param(query, "slot").unwrap_or_else(|| "main".to_string());
+            DB_STATE.with(|cell| {
+                cell.borrow_mut().connections.remove(&slot);
+            });
+            respond(response_out, 200, "text/plain", b"ok");
+        }
+        "/db-query" => {
+            let slot = query_param(query, "slot").unwrap_or_else(|| "main".to_string());
+            let result = DB_STATE.with(|cell| {
+                let state = cell.borrow();
+                let Some(connection) = state.connections.get(&slot) else {
+                    return Err("missing arg".to_string());
+                };
+                connection
+                    .query(&sql, &params)
+                    .map(format_db_rows)
+                    .map_err(|err| db_error_code(&err).to_string())
+            });
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-exec" => {
+            let slot = query_param(query, "slot").unwrap_or_else(|| "main".to_string());
+            let result = DB_STATE.with(|cell| {
+                let state = cell.borrow();
+                let Some(connection) = state.connections.get(&slot) else {
+                    return Err("missing arg".to_string());
+                };
+                connection
+                    .exec(&sql, &params)
+                    .map(|affected| affected.to_string())
+                    .map_err(|err| db_error_code(&err).to_string())
+            });
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-begin" => {
+            let slot = query_param(query, "slot").unwrap_or_else(|| "main".to_string());
+            let tx_slot = query_param(query, "tx").unwrap_or_else(|| "tx".to_string());
+            let result = DB_STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let DbState {
+                    connections,
+                    transactions,
+                } = &mut *state;
+                let Some(connection) = connections.get(&slot) else {
+                    return Err("missing arg".to_string());
+                };
+                match connection.begin_transaction() {
+                    Ok(transaction) => {
+                        transactions.insert(tx_slot, transaction);
+                        Ok("ok".to_string())
+                    }
+                    Err(err) => Err(db_error_code(&err).to_string()),
+                }
+            });
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-tx-query" => {
+            let tx_slot = query_param(query, "tx").unwrap_or_else(|| "tx".to_string());
+            let result = DB_STATE.with(|cell| {
+                let state = cell.borrow();
+                let Some(transaction) = state.transactions.get(&tx_slot) else {
+                    return Err("missing arg".to_string());
+                };
+                transaction
+                    .query(&sql, &params)
+                    .map(format_db_rows)
+                    .map_err(|err| db_error_code(&err).to_string())
+            });
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-tx-exec" => {
+            let tx_slot = query_param(query, "tx").unwrap_or_else(|| "tx".to_string());
+            let result = DB_STATE.with(|cell| {
+                let state = cell.borrow();
+                let Some(transaction) = state.transactions.get(&tx_slot) else {
+                    return Err("missing arg".to_string());
+                };
+                transaction
+                    .exec(&sql, &params)
+                    .map(|affected| affected.to_string())
+                    .map_err(|err| db_error_code(&err).to_string())
+            });
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-tx-commit" | "/db-tx-rollback" => {
+            let tx_slot = query_param(query, "tx").unwrap_or_else(|| "tx".to_string());
+            let result = DB_STATE.with(|cell| {
+                let state = cell.borrow();
+                let Some(transaction) = state.transactions.get(&tx_slot) else {
+                    return Err("missing arg".to_string());
+                };
+                if path == "/db-tx-commit" {
+                    transaction.commit()
+                } else {
+                    transaction.rollback()
+                }
+                .map(|()| "ok".to_string())
+                .map_err(|err| db_error_code(&err).to_string())
+            });
+            match result {
+                Ok(text) => respond(response_out, 200, "text/plain", text.as_bytes()),
+                Err(code) => respond_db_error(response_out, &code),
+            }
+        }
+        "/db-tx-drop" => {
+            let tx_slot = query_param(query, "tx").unwrap_or_else(|| "tx".to_string());
+            DB_STATE.with(|cell| {
+                cell.borrow_mut().transactions.remove(&tx_slot);
+            });
+            respond(response_out, 200, "text/plain", b"ok");
         }
         _ => respond(response_out, 404, "text/plain", b"not found"),
     }

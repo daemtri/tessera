@@ -580,10 +580,19 @@ fn run_worker(
             return;
         }
     };
+    let db_runtime = match crate::database::database_runtime() {
+        Ok(runtime) => runtime,
+        Err(()) => {
+            let _ = init_tx.send(Err(WasmError::Runtime(
+                "failed to create wasm database runtime".to_string(),
+            )));
+            return;
+        }
+    };
     let databases = Arc::new(DatabaseManager::new(
         config.site_id.clone(),
         config.databases.clone(),
-        rt.handle().clone(),
+        db_runtime.handle().clone(),
     ));
     let mut loaded = match rt.block_on(instantiate_with_timeout(
         &engine,
