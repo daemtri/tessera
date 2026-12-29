@@ -8,7 +8,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
-- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；可选导出 `tessera:scheduler/handler@0.1.0` 的 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务。
+- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；可选导出 `tessera:scheduler/handler@0.1.0` 的 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
 - **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
@@ -632,13 +632,14 @@ app.get("/api/items", async function (ctx) {
 
 ## Wasm 站点运行时
 
-站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 线程中的持久实例里运行，请求间状态保留；trap、失败、超时或热重载后实例销毁并在下一次请求重建。
+站点入口 `index.wasm` 必须是 WebAssembly Component，并导出标准接口 `wasi:http/incoming-handler@0.2.x`；核心模块或缺少该导出的组件会被拒绝。组件在站点 worker 实例中运行（默认 1 个 worker，可配置多个并行 HTTP worker，见下），同一实例请求间状态保留；trap、失败、超时只销毁并重建对应实例，热重载后由新实例替换。
 
 Wasm 站点的 `site.toml` 可额外配置：
 
 ```toml
 [wasm]
-max_memory_bytes = 67108864     # 默认 64 MiB
+workers = 4                     # 可选；HTTP worker 实例数，默认 1，范围 1–32（每个实例独立 max_memory_bytes）
+max_memory_bytes = 67108864     # 默认 64 MiB（按实例计算）
 fuel = 50000000                 # 可选；未设置时不设 fuel 上限（仍受 runtime_timeout 约束）
 schedule_interval = "60s"       # 可选；定时调用组件导出的 scheduler tick，默认关闭；范围 100ms–1h
 
@@ -654,6 +655,15 @@ mounts = [
 ]
 ```
 
+Worker 与并发（`[wasm] workers`）：
+
+- `workers = 1`（默认）：单个站点 worker 线程/实例串行处理 HTTP 请求与 `tick`，行为与之前一致；`stop_background` 停止 tick，`shutdown` 排空已排队请求后退出。
+- `workers > 1`：启动 N 个独立 HTTP worker 线程，每个持有独立 Wasm Store/Component 实例与线程本地状态，HTTP 请求按轮询（round-robin）分发并行处理；所有实例共享同一份已编译 `Component`、挂载配置与站点级 `DatabaseManager`（一个数据库执行运行时/连接池；站点级 64 个在途数据库操作上限不变，各 worker 的数据库资源表与内存状态仍独立）。
+- `workers > 1` 且配置 `schedule_interval` 时，额外启动 1 个独立调度 worker（独立线程/实例，线程名 `tessera-wasm-sched-<site>`）只执行 `tick`，HTTP worker 不再执行 tick；未配置 `schedule_interval` 时不创建调度 worker。
+- 每个实例的线性内存分别受 `max_memory_bytes` 限制，总内存上界约为 `(workers + 有独立调度 worker 时 1) × max_memory_bytes`；`fuel` 与 `runtime_timeout` 对每个请求/tick 单独生效。
+- 故障隔离：某个 HTTP worker 内 trap、超时或失败只销毁并重建该 worker 的实例，不影响其他 worker；调度实例 trap/超时只重建调度实例，不阻塞 HTTP 请求。
+- 生命周期：热重载/下线时 `stop_background` 停止旧调度 tick，`shutdown` 停止全部旧 worker 与调度 worker；初始化阶段任意 worker 失败会停止并回收已启动线程后返回错误。
+
 标准 WASI Preview 2 能力：
 
 - **`wasi:http`**：通过 `wasi:http/incoming-handler` 接收请求；`wasi:http/outgoing-handler` 可访问任意 `http`/`https` 目标（含本地/内网），强制 TLS 证书校验。请求体由宿主完整读入内存后分发（上限 1 MiB，超出返回 413），Wasm 响应体也在返回前完整收集到内存（上限 16 MiB，超出返回 500）；WASI 流类型仅在组件内部使用。
@@ -664,7 +674,7 @@ mounts = [
 - **暂不支持的 WASI 接口**：`wasi:crypto`（WASI 0.2 WIT 仍不稳定，Wasmtime 52 没有组件级 host crate，仅存在旧 preview1 witx 适配）、`wasi:url`（上游尚无标准 WIT 接口定义）、`wasi:threads`（preview1 核心线程 ABI，`wasmtime-wasi-threads` 最新仅到 Wasmtime 46 且官方明确声明不适合多租户嵌入，组件模型线程能力尚未上游稳定）。
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
 - **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
-- **资源限制**：线性内存受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
+- **资源限制**：线性内存按实例受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后该 worker 的实例被销毁并在下一次请求重建，错误不会污染其他 worker、后续请求或其他站点。
 
 ### Wasm 定时任务（`tessera:scheduler@0.1.0`）
 
@@ -680,8 +690,8 @@ interface handler {
 
 - 组件导出接口名 `tessera:scheduler/handler@0.1.0`，`now-ms` 为 Unix 纪元毫秒时间戳。
 - 导出是可选的：未配置 `schedule_interval` 时，不导出 scheduler 的组件照常加载，即使导出了 `tick` 也不会被调用；配置了 `schedule_interval` 时，组件必须导出正确签名的 `tick(now-ms: u64)`，否则站点加载失败；组件若导出了该接口但签名不符，即使未配置 `schedule_interval` 也会被拒绝。`tessera check --site` 会在配置了 `schedule_interval` 时校验该导出。
-- 调度在站点 worker 线程的事件循环中执行：首次 tick 在一个 `schedule_interval` 之后触发；tick 与 HTTP 请求串行、不并发；每轮先检查 tick 是否到期，因此持续请求不会饿死 tick；错过的周期不补跑，下一次从本次完成后重新计时。
-- 每次 tick 受 `runtime_timeout`、fuel 与 epoch 中断约束；tick 内 trap、超时或失败时记录含 `site` 与错误类别的日志（不记录 guest 错误详情），销毁实例并在下一次请求或 tick 前重建；热重载/下线时旧 worker 停止计时，新 worker 使用新的 `schedule_interval` 重新开始。
+- 调度执行位置取决于 `workers`：`workers = 1` 时在站点 worker 的事件循环中执行，首次 tick 在一个 `schedule_interval` 之后触发，tick 与 HTTP 请求串行、不并发，每轮先检查 tick 是否到期因此持续请求不会饿死 tick；`workers > 1` 时由独立调度 worker 线程/实例执行（HTTP worker 不执行 tick），同样首次在一个周期后触发、单实例串行执行 tick、错过的周期不补跑且下一次从本次完成后重新计时，调度不阻塞 HTTP worker 请求，也不会因多 HTTP worker 重复执行。
+- 每次 tick 受 `runtime_timeout`、fuel 与 epoch 中断约束；tick 内 trap、超时或失败时记录含 `site` 与错误类别的日志（不记录 guest 错误详情），销毁对应实例并在下一次 tick（`workers = 1` 时也包含下一次请求）前重建；`workers > 1` 时调度实例故障不影响 HTTP worker。热重载/下线时 `stop_background`/`shutdown` 停止旧调度 tick，新 worker/调度实例使用新的 `schedule_interval` 重新开始。
 - 最小 guest 导出示例（`wit-bindgen`）：
 
 ```rust
@@ -708,7 +718,7 @@ Wasm 站点复用站点现有的 `[databases.<name>]` 配置（`sqlite` / `mysql
 - `connection.begin-transaction() -> result<transaction, error>`：每个连接资源同时最多一个活动事务，重复开启返回 `nested-transaction`，`read` 模式返回 `read-only-transaction`。`transaction` 提供 `query` / `exec` / `commit` / `rollback`，事务内固定走主库；`commit`/`rollback` 后继续操作返回 `transaction-closed`；事务资源被 drop 或实例销毁时自动回滚。
 - 强类型值：参数支持 `null`、`boolean`、`integer`（s64）、`float`（有限值）、`text`；`json` 或非有限浮点参数返回 `unsupported-value`。结果沿用 JS 转换规则：安全整数为 `integer`，超出安全范围的整数、decimal、日期时间、BLOB（UTF-8 lossy）为 `text`，JSON/JSONB 数组或对象为 `json`（紧凑 JSON 文本）。
 - 限制：每站点最多 64 个在途数据库操作（`too-many-requests`，不排队），单次查询结果不超过 16 MiB（`result-too-large`）；错误只返回固定 `error` variant，不含 DSN、SQL、参数、行内容或驱动原始文本。
-- 生命周期与取消：每个 Wasm 站点 worker 持有独立的数据库执行运行时与 `DatabaseManager`，连接池在组件实例因 trap/超时/失败重建后复用；请求受 `runtime_timeout` 约束，超时/失败/实例销毁会取消进行中的操作（SQLite 通过进度回调中断慢查询）并回滚未提交事务。连接资源可跨请求复用，但实例重建后资源表清空，guest 需重新 `open`。
+- 生命周期与取消：每个 Wasm 站点持有站点级共享的数据库执行运行时与 `DatabaseManager`（`workers > 1` 时所有 HTTP worker 与调度 worker 共用同一连接池和 64 个在途操作上限），连接池在组件实例因 trap/超时/失败重建后复用；请求受 `runtime_timeout` 约束，超时/失败/实例销毁会取消进行中的操作（SQLite 通过进度回调中断慢查询）并回滚未提交事务。连接资源可跨请求复用，但每个实例的资源表独立且实例重建后清空，guest 需重新 `open`。
 - 测试边界：SQLite 使用真实文件集成测试；MySQL/PostgreSQL 由共享 `tessera-db` 驱动编译与单元测试覆盖，真实外部数据库联调不在本轮范围。
 
 最小 guest 示例（`wit-bindgen`）：
