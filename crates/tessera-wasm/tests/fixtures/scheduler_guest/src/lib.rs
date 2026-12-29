@@ -6,6 +6,8 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+use wasi::filesystem::preopens;
+use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 use wasi::http::types::{Fields, IncomingRequest, OutgoingBody, OutgoingResponse, ResponseOutparam};
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -36,6 +38,17 @@ impl exports::wasi::http::incoming_handler::Guest for Component {
                 HANG_NEXT.store(true, Ordering::SeqCst);
                 "ok".to_string()
             }
+            "/file-ticks" => read_data_file("ticks")
+                .map(|data| String::from_utf8_lossy(&data).into_owned())
+                .unwrap_or_default(),
+            "/file-trap" => {
+                write_data_file("trap", b"1");
+                "ok".to_string()
+            }
+            "/file-hang" => {
+                write_data_file("hang", b"1");
+                "ok".to_string()
+            }
             _ => "ok".to_string(),
         };
         respond(response_out, 200, "text/plain", body.as_bytes());
@@ -52,9 +65,76 @@ impl exports::tessera::scheduler::handler::Guest for Component {
         if TRAP_NEXT.swap(false, Ordering::SeqCst) {
             panic!("scheduled trap");
         }
-        TICKS.fetch_add(1, Ordering::SeqCst);
+        if remove_data_file("hang") {
+            loop {
+                std::hint::spin_loop();
+            }
+        }
+        if remove_data_file("trap") {
+            panic!("scheduled trap");
+        }
+        let count = TICKS.fetch_add(1, Ordering::SeqCst) + 1;
         LAST_NOW.store(now_ms, Ordering::SeqCst);
+        write_data_file("ticks", format!("{count}:{now_ms}").as_bytes());
     }
+}
+
+fn find_data_preopen() -> Option<wasi::filesystem::types::Descriptor> {
+    preopens::get_directories()
+        .into_iter()
+        .find(|(_, path)| path == "/data")
+        .map(|(descriptor, _)| descriptor)
+}
+
+fn read_data_file(name: &str) -> Option<Vec<u8>> {
+    let root = find_data_preopen()?;
+    let descriptor = root
+        .open_at(
+            PathFlags::SYMLINK_FOLLOW,
+            name,
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        )
+        .ok()?;
+    let mut data = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let (chunk, eof) = descriptor.read(64 * 1024, offset).ok()?;
+        offset += chunk.len() as u64;
+        data.extend_from_slice(&chunk);
+        if eof || chunk.is_empty() {
+            break;
+        }
+    }
+    Some(data)
+}
+
+fn write_data_file(name: &str, data: &[u8]) {
+    let Some(root) = find_data_preopen() else {
+        return;
+    };
+    let Ok(descriptor) = root.open_at(
+        PathFlags::empty(),
+        name,
+        OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        DescriptorFlags::WRITE,
+    ) else {
+        return;
+    };
+    let mut offset = 0u64;
+    while (offset as usize) < data.len() {
+        match descriptor.write(&data[offset as usize..], offset) {
+            Ok(0) | Err(_) => break,
+            Ok(written) => offset += written,
+        }
+    }
+}
+
+fn remove_data_file(name: &str) -> bool {
+    let Some(root) = find_data_preopen() else {
+        return false;
+    };
+    root.unlink_file_at(name).is_ok()
 }
 
 fn respond(response_out: ResponseOutparam, status: u16, content_type: &str, body: &[u8]) {

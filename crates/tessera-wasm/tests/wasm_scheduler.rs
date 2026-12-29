@@ -3,7 +3,8 @@ mod common;
 use common::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tessera_config::{WasmMount, WasmMountSource};
 use tessera_runtime::{RuntimeError, SiteRuntime};
 use tessera_wasm::{WasmError, check_wasm_component, check_wasm_component_with_schedule};
 
@@ -269,4 +270,182 @@ async fn shutdown_stops_worker() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let err = runtime.handle(get("/ticks")).await.unwrap_err();
     assert!(matches!(err, RuntimeError::Unavailable(_)), "{err:?}");
+}
+
+fn workers_scheduler_runtime(
+    dir: &Path,
+    workers: usize,
+    timeout_ms: u64,
+    schedule_interval: Option<Duration>,
+) -> Arc<dyn SiteRuntime> {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(
+        fixture("wasi_scheduler_guest.wasm"),
+        dir.join("index.wasm"),
+    )
+    .unwrap();
+    let mut config = cfg(dir, timeout_ms);
+    config.wasm.workers = workers;
+    config.wasm.schedule_interval = schedule_interval;
+    config.wasm.mounts = vec![WasmMount {
+        guest: "/data".into(),
+        source: WasmMountSource::Data,
+        path: "shared".into(),
+        writable: true,
+    }];
+    tessera_wasm::spawn_wasm_runtime(config).unwrap()
+}
+
+fn parse_tick_record(text: &str) -> Option<(u64, u64)> {
+    let (count, now_ms) = text.split_once(':')?;
+    Some((count.parse().ok()?, now_ms.parse().ok()?))
+}
+
+async fn file_ticks(runtime: &Arc<dyn SiteRuntime>) -> String {
+    let resp = runtime.handle(get("/file-ticks")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    String::from_utf8_lossy(&resp.body).into_owned()
+}
+
+async fn wait_file_ticks(
+    runtime: &Arc<dyn SiteRuntime>,
+    predicate: impl Fn(&str) -> bool,
+    deadline_ms: u64,
+) -> String {
+    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    loop {
+        let current = file_ticks(runtime).await;
+        if predicate(&current) {
+            return current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for file ticks, last {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn workers_two_scheduler_runs_on_dedicated_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = workers_scheduler_runtime(
+        dir.path(),
+        2,
+        400,
+        Some(Duration::from_millis(100)),
+    );
+    let record = wait_file_ticks(
+        &runtime,
+        |text| parse_tick_record(text).is_some(),
+        3000,
+    )
+    .await;
+    let (count, now_ms) = parse_tick_record(&record).unwrap();
+    assert!(count >= 1);
+    assert!(now_ms > 1_600_000_000_000);
+
+    for _ in 0..4 {
+        let (http_count, _) = ticks(&runtime).await;
+        assert_eq!(http_count, 0, "HTTP workers must never run tick");
+    }
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn scheduler_hang_does_not_block_http_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = workers_scheduler_runtime(
+        dir.path(),
+        2,
+        400,
+        Some(Duration::from_millis(100)),
+    );
+    wait_file_ticks(&runtime, |text| parse_tick_record(text).is_some(), 3000).await;
+
+    let resp = runtime.handle(get("/file-hang")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    let hang_at = unix_ms();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    for _ in 0..3 {
+        let start = Instant::now();
+        let resp = runtime.handle(get("/")).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "scheduler hang blocked HTTP requests: {:?}",
+            start.elapsed()
+        );
+    }
+
+    let recovered = wait_file_ticks(
+        &runtime,
+        |text| {
+            parse_tick_record(text)
+                .is_some_and(|(_, now_ms)| now_ms > hang_at + 300)
+        },
+        3000,
+    )
+    .await;
+    assert!(parse_tick_record(&recovered).is_some());
+    let resp = runtime.handle(get("/")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn workers_two_scheduler_export_still_required() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture_bytes(dir.path(), "wasi_http_guest.wasm");
+
+    let mut config = cfg(dir.path(), 2000);
+    config.wasm.workers = 2;
+    config.wasm.schedule_interval = None;
+    let runtime = tessera_wasm::spawn_wasm_runtime(config).unwrap();
+    let resp = runtime.handle(get("/")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    runtime.shutdown();
+
+    let mut config = cfg(dir.path(), 2000);
+    config.wasm.workers = 2;
+    config.wasm.schedule_interval = Some(Duration::from_millis(100));
+    match tessera_wasm::spawn_wasm_runtime(config) {
+        Err(WasmError::MissingExport(message)) => {
+            assert!(message.contains("tessera:scheduler/handler@0.1.0"));
+        }
+        Err(other) => panic!("expected MissingExport, got {other:?}"),
+        Ok(_) => panic!("expected MissingExport, got a running runtime"),
+    }
+}
+
+#[tokio::test]
+async fn workers_two_stop_background_stops_scheduler() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = workers_scheduler_runtime(
+        dir.path(),
+        2,
+        400,
+        Some(Duration::from_millis(100)),
+    );
+    wait_file_ticks(&runtime, |text| parse_tick_record(text).is_some(), 3000).await;
+    runtime.stop_background();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let settled = file_ticks(&runtime).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let later = file_ticks(&runtime).await;
+    assert_eq!(
+        later, settled,
+        "ticks must stop after stop_background while HTTP requests still work"
+    );
+    let resp = runtime.handle(get("/")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    runtime.shutdown();
 }

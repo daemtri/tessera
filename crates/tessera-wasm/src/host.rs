@@ -659,6 +659,33 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
     let shutdown = Arc::new(AtomicBool::new(false));
     let ticks_enabled = Arc::new(AtomicBool::new(true));
 
+    let dedicated_scheduler = worker_count > 1 && shared.config.wasm.schedule_interval.is_some();
+    let mut scheduler_sender: Option<mpsc::Sender<SchedulerCommand>> = None;
+    let mut scheduler_handle: Option<std::thread::JoinHandle<()>> = None;
+    let mut scheduler_init_rx: Option<mpsc::Receiver<Result<(), WasmError>>> = None;
+    if dedicated_scheduler {
+        let (tx, rx) = mpsc::channel::<SchedulerCommand>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
+        let shared_for_scheduler = Arc::clone(&shared);
+        let ticks_for_scheduler = Arc::clone(&ticks_enabled);
+        let handle = std::thread::Builder::new()
+            .name(format!("tessera-wasm-sched-{site_id}"))
+            .spawn(move || {
+                run_scheduler_worker(
+                    shared_for_scheduler,
+                    rx,
+                    init_tx,
+                    ticks_for_scheduler,
+                )
+            })
+            .map_err(|err| {
+                WasmError::Runtime(format!("failed to spawn wasm scheduler worker: {err}"))
+            })?;
+        scheduler_sender = Some(tx);
+        scheduler_handle = Some(handle);
+        scheduler_init_rx = Some(init_rx);
+    }
+
     let mut senders = Vec::with_capacity(worker_count);
     let mut handles = Vec::with_capacity(worker_count);
     let mut init_rxs = Vec::with_capacity(worker_count);
@@ -689,8 +716,14 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
                 init_rxs.push(init_rx);
             }
             Err(err) => {
+                if let Some(sender) = &scheduler_sender {
+                    let _ = sender.send(SchedulerCommand::Shutdown);
+                }
                 for sender in &senders {
                     let _ = sender.send(Command::Shutdown);
+                }
+                if let Some(handle) = scheduler_handle.take() {
+                    let _ = handle.join();
                 }
                 for handle in handles {
                     let _ = handle.join();
@@ -720,9 +753,32 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
             }
         }
     }
+    if let Some(init_rx) = scheduler_init_rx.take() {
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            Err(_) => {
+                if first_error.is_none() {
+                    first_error = Some(WasmError::Runtime(
+                        "wasm scheduler worker exited during initialization".to_string(),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(err) = first_error {
+        if let Some(sender) = &scheduler_sender {
+            let _ = sender.send(SchedulerCommand::Shutdown);
+        }
         for sender in &senders {
             let _ = sender.send(Command::Shutdown);
+        }
+        if let Some(handle) = scheduler_handle.take() {
+            let _ = handle.join();
         }
         for handle in handles {
             let _ = handle.join();
@@ -740,7 +796,11 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
             senders,
             next: AtomicUsize::new(0),
         },
-        scheduler: None,
+        scheduler: if dedicated_scheduler {
+            scheduler_sender
+        } else {
+            None
+        },
     }))
 }
 
@@ -865,6 +925,99 @@ fn run_worker(
             // Requests queued before Shutdown are drained above; stop only
             // once the ordered Shutdown sentinel is reached.
             Command::Shutdown => break,
+        }
+    }
+    drop(loaded);
+    drop(databases);
+}
+
+fn run_scheduler_worker(
+    shared: Arc<SharedSite>,
+    rx: mpsc::Receiver<SchedulerCommand>,
+    init_tx: mpsc::SyncSender<Result<(), WasmError>>,
+    ticks_enabled: Arc<AtomicBool>,
+) {
+    let Some(schedule_interval) = shared.config.wasm.schedule_interval else {
+        let _ = init_tx.send(Err(WasmError::Runtime(
+            "wasm scheduler worker requires schedule_interval".to_string(),
+        )));
+        return;
+    };
+    let engine = match shared_engine() {
+        Ok(engine) => engine,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let pre = match build_pre(&engine, &shared.component) {
+        Ok(pre) => pre,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = init_tx.send(Err(WasmError::Runtime(format!(
+                "failed to create wasm scheduler runtime: {err}"
+            ))));
+            return;
+        }
+    };
+    let databases = shared.databases.manager();
+    let config = &shared.config;
+    let mut loaded = match rt.block_on(instantiate_with_timeout(
+        &engine,
+        &pre,
+        config,
+        &shared.mounts,
+        &databases,
+    )) {
+        Ok(loaded) => Some(loaded),
+        Err(err) => {
+            let _ = init_tx.send(Err(WasmError::Load(format!(
+                "failed to instantiate component: {err}"
+            ))));
+            return;
+        }
+    };
+    let _ = init_tx.send(Ok(()));
+
+    let mut next_due: Option<Instant> = Some(Instant::now() + schedule_interval);
+    loop {
+        if let Some(due) = next_due {
+            if Instant::now() >= due {
+                if ticks_enabled.load(Ordering::Acquire) {
+                    process_tick(
+                        &rt,
+                        &mut loaded,
+                        config,
+                        &engine,
+                        &pre,
+                        &shared.mounts,
+                        &databases,
+                    );
+                    next_due = Some(Instant::now() + schedule_interval);
+                } else {
+                    next_due = None;
+                }
+                continue;
+            }
+            let wait = due.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(SchedulerCommand::Shutdown) => break,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(SchedulerCommand::Shutdown) | Err(_) => break,
+            }
         }
     }
     drop(loaded);
@@ -1031,11 +1184,11 @@ impl SiteRuntime for WasmHandle {
 
     fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
-        for sender in &self.pool.senders {
-            let _ = sender.send(Command::Shutdown);
-        }
         if let Some(scheduler) = &self.scheduler {
             let _ = scheduler.send(SchedulerCommand::Shutdown);
+        }
+        for sender in &self.pool.senders {
+            let _ = sender.send(Command::Shutdown);
         }
     }
 
