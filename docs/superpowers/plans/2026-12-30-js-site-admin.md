@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 授权只来自 `config.toml` 的 `[capabilities.sites.<site_id>]`；不按站点名、URL、Host 或内置身份写死任何特权。
+- 授权只来自全局 `config.toml` 的 `[capabilities.sites.<site_id>]`；不得写入或读取 `site.toml` 作为授权来源；不按站点名、URL、Host 或内置身份写死任何特权。
 - 未配置授权的站点不得加载 `sites` 模块；普通站点仍无 `fs`、`process` 或通用文件能力。
 - `sites_root` 之外永不可写；`config.toml` 永不可被 `sites` 能力访问；授权站点自身永远不在可管理目标中。
 - 可写范围仅限授权目标站点 `sites_root/<id>/` 下白名单路径：`index.js`、`index.wasm`、`lib/**/*.js`、`templates/*.html`、`public/**`；`site.toml` 只能经配置 API 写入。
@@ -47,7 +47,7 @@
 - Produces:
   - `pub struct CapabilitiesConfig { pub sites: BTreeMap<String, SitesGrantConfig> }`（`Debug, Clone, PartialEq, Eq, Default`）
   - `pub struct SitesGrantConfig { pub allowed_sites: Vec<String>, pub allow_create: bool, pub allow_delete: bool }`
-  - `AppConfig.capabilities: CapabilitiesConfig`
+  - `AppConfig.capabilities: CapabilitiesConfig`（仅全局 `config.toml`；`site.toml` 中授权字段必须被拒绝）
   - `HostConfig.capabilities: CapabilitiesConfig`
 
 - [ ] **Step 1: 写失败的授权配置测试**
@@ -99,12 +99,38 @@ fn sites_grant_validation_rules() {
         assert!(parse_app_config(src, base).is_err(), "{src}");
     }
 }
+
+#[test]
+fn site_toml_does_not_accept_capability_grants() {
+    let base = parse_site_config(
+        "manager",
+        "base_url = \"https://manager.example.com\"\n[[domains]]\nhost = \"manager.example.com\"\n",
+        tessera_config::SiteEntryKind::Js,
+    )
+    .unwrap();
+    assert!(base.domains.len() == 1);
+    for src in [
+        "base_url = \"https://manager.example.com\"\n[[domains]]\nhost = \"manager.example.com\"\n[capabilities.sites.manager]\nallowed_sites = [\"*\"]\n",
+        "base_url = \"https://manager.example.com\"\n[[domains]]\nhost = \"manager.example.com\"\ncapabilities = { sites = {} }\n",
+        "base_url = \"https://manager.example.com\"\n[[domains]]\nhost = \"manager.example.com\"\n[sites_grant]\nallowed_sites = [\"*\"]\n",
+    ] {
+        assert!(
+            tessera_config::parse_site_config(
+                "manager",
+                src,
+                tessera_config::SiteEntryKind::Js
+            )
+            .is_err(),
+            "{src}"
+        );
+    }
+}
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cargo test -p tessera-config --test config sites_capability sites_grant -j 2`
-Expected: 编译失败（`AppConfig` 无 `capabilities` 字段）。
+Run: `cargo test -p tessera-config --test config sites_capability sites_grant site_toml_does_not_accept -j 2`
+Expected: 失败/编译失败（`AppConfig` 尚无 `capabilities` 字段；`parse_site_config` 未知字段测试应已通过，若当前 `site.toml` 意外接受 `capabilities` 则必须修复为拒绝）。
 
 - [ ] **Step 3: 实现授权配置解析**
 
@@ -126,7 +152,7 @@ Expected: 编译失败（`AppConfig` 无 `capabilities` 字段）。
 
 - [ ] **Step 5: 运行测试与提交**
 
-Run: `cargo test -p tessera-config --test config sites_ -j 2`
+Run: `cargo test -p tessera-config --test config sites_ site_toml_does_not_accept -j 2`
 Expected: PASS。
 Run: `cargo check --workspace --all-targets -j 2`
 Expected: PASS。
