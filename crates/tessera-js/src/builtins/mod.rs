@@ -3,6 +3,7 @@
 pub(crate) mod crypto;
 pub(crate) mod encoding;
 pub(crate) mod hash;
+pub(crate) mod http;
 pub(crate) mod http_client;
 pub(crate) mod jwt;
 pub(crate) mod url;
@@ -32,6 +33,7 @@ pub(crate) fn load(name: &str, context: &mut Context) -> JsResult<JsValue> {
     match name {
         "crypto" => crypto::build(context),
         "hash" => hash::build(context),
+        "http" => http::build(context),
         "jwt" => jwt::build(context),
         "url" => url::build(context),
         _ => Err(error("unknown builtin module")),

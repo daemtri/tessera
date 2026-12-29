@@ -3,17 +3,22 @@
 use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, js_string};
 use serde_json::Value as JsonValue;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::Instant;
 use tessera_proxy::ProxyTableBuilder;
 use tokio::runtime::Runtime;
+use tokio_util::sync::CancellationToken;
 use turso::Value as SqlValue;
 
 use crate::response::truncate_chars;
 use crate::worker::WorkerEvent;
 use crate::{JsDatabaseConfig, JsError};
+
+pub(crate) const MAX_INFLIGHT_HTTP: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -30,8 +35,18 @@ pub(crate) struct HostState {
     pub(crate) db_runtime: Option<Rc<Runtime>>,
     pub(crate) proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
     pub(crate) current_op: Cell<Option<u64>>,
+    /// Cancellation token of `current_op`, synchronized by the single
+    /// `set_host_current_op` writer in `context.rs`.
+    pub(crate) current_cancel: RefCell<Option<CancellationToken>>,
+    /// Per-operation cancellation tokens and deadlines, removed on abandon.
+    pub(crate) op_tokens: RefCell<BTreeMap<u64, CancellationToken>>,
+    pub(crate) op_deadlines: RefCell<BTreeMap<u64, Instant>>,
+    /// Count of in-flight HTTP requests for this site (max 64).
+    pub(crate) http_inflight: Cell<usize>,
+    /// Pending HTTP request ids owned by each active operation.
+    pub(crate) http_requests: RefCell<BTreeMap<u64, BTreeSet<u64>>>,
+    pub(crate) next_http_request_id: Cell<u64>,
     /// Event channel sender used by async operation tasks (HTTP completions).
-    #[allow(dead_code)]
     pub(crate) event_tx: mpsc::Sender<WorkerEvent>,
 }
 
@@ -60,8 +75,76 @@ impl HostState {
             db_runtime,
             proxy_builder,
             current_op: Cell::new(None),
+            current_cancel: RefCell::new(None),
+            op_tokens: RefCell::new(BTreeMap::new()),
+            op_deadlines: RefCell::new(BTreeMap::new()),
+            http_inflight: Cell::new(0),
+            http_requests: RefCell::new(BTreeMap::new()),
+            next_http_request_id: Cell::new(0),
             event_tx,
         }
+    }
+
+    pub(crate) fn register_op(&self, op_id: u64, deadline: Instant) {
+        self.op_tokens
+            .borrow_mut()
+            .insert(op_id, CancellationToken::new());
+        self.op_deadlines.borrow_mut().insert(op_id, deadline);
+    }
+
+    pub(crate) fn take_op_token(&self, op_id: u64) -> Option<CancellationToken> {
+        self.op_deadlines.borrow_mut().remove(&op_id);
+        self.op_tokens.borrow_mut().remove(&op_id)
+    }
+
+    pub(crate) fn next_http_request_id(&self) -> u64 {
+        let current = self.next_http_request_id.get();
+        let next = current.wrapping_add(1);
+        let next = if next == 0 { 1 } else { next };
+        self.next_http_request_id.set(next);
+        next
+    }
+
+    pub(crate) fn try_reserve_http(&self, op_id: u64, request_id: u64) -> bool {
+        if self.http_inflight.get() >= MAX_INFLIGHT_HTTP {
+            return false;
+        }
+        self.http_inflight.set(self.http_inflight.get() + 1);
+        self.http_requests
+            .borrow_mut()
+            .entry(op_id)
+            .or_default()
+            .insert(request_id);
+        true
+    }
+
+    pub(crate) fn release_http_request(&self, op_id: u64, request_id: u64) -> bool {
+        let removed = {
+            let mut requests = self.http_requests.borrow_mut();
+            requests
+                .get_mut(&op_id)
+                .map(|ids| ids.remove(&request_id))
+                .unwrap_or(false)
+        };
+        if removed {
+            self.http_inflight
+                .set(self.http_inflight.get().saturating_sub(1));
+        }
+        removed
+    }
+
+    pub(crate) fn release_op_http(&self, op_id: u64) -> usize {
+        let count = self
+            .http_requests
+            .borrow_mut()
+            .remove(&op_id)
+            .map(|ids| ids.len())
+            .unwrap_or(0);
+        if count > 0 {
+            self.http_inflight
+                .set(self.http_inflight.get().saturating_sub(count));
+        }
+        count
     }
 }
 

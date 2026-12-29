@@ -1,9 +1,24 @@
 mod common;
 use common::*;
 use http::StatusCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tessera_js::spawn_js_runtime;
 use tessera_runtime::RuntimeError;
+
+async fn spawn_axum(base: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, base).await;
+    });
+    format!("http://{addr}")
+}
+
+fn js_lit(value: &str) -> String {
+    serde_json::to_string(value).unwrap()
+}
 
 #[tokio::test]
 async fn pending_requests_and_timers_interleave_without_outcome_clobber() {
@@ -379,4 +394,195 @@ async fn shutdown_cancels_pending_operations() {
         .await
         .unwrap_err();
     assert!(matches!(after, RuntimeError::Unavailable(_)), "{after:?}");
+}
+
+#[tokio::test]
+async fn http_requests_pending_allow_timers_and_other_requests() {
+    let router = axum::Router::new()
+        .route(
+            "/slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                "slow-ok"
+            }),
+        )
+        .route("/fast", axum::routing::get(|| async { "fast-ok" }));
+    let base = spawn_axum(router).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r#"
+      var http = require("http");
+      var ticks = 0;
+      app.every(10, function () { ticks += 1; });
+      app.get("/slow", async function () {
+        var res = await http.get(__SLOW__);
+        return { body: res.body };
+      });
+      app.get("/fast", async function () {
+        return { fast: true, ticks: ticks };
+      });
+    "#
+        .replace("__SLOW__", &js_lit(&format!("{base}/slow"))),
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 2000)).unwrap();
+
+    let slow_task = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            let req = get(runtime.as_ref(), "/slow");
+            runtime.handle(req).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let started = Instant::now();
+    let fast = runtime
+        .handle(get(runtime.as_ref(), "/fast"))
+        .await
+        .unwrap();
+    assert_eq!(fast.status, StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "fast request must complete while slow HTTP is pending: {:?}",
+        started.elapsed()
+    );
+    let body: serde_json::Value = serde_json::from_slice(&fast.body).unwrap();
+    assert_eq!(body["fast"], true, "{body}");
+    assert!(
+        body["ticks"].as_u64().unwrap_or(0) >= 1,
+        "timer must fire while slow HTTP is pending: {body}"
+    );
+
+    let slow = tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("slow request did not complete")
+        .unwrap()
+        .unwrap();
+    assert_eq!(slow.status, StatusCode::OK);
+    let slow_body: serde_json::Value = serde_json::from_slice(&slow.body).unwrap();
+    assert_eq!(slow_body["body"], "slow-ok", "{slow_body}");
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn http_call_in_timer_resolved_continuation_uses_origin_operation() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_very_slow = hits.clone();
+    let router = axum::Router::new()
+        .route(
+            "/slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                "slow-ok"
+            }),
+        )
+        .route(
+            "/very-slow",
+            axum::routing::get(move || {
+                let hits = hits_very_slow.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    "too-late"
+                }
+            }),
+        );
+    let base = spawn_axum(router).await;
+
+    // Continuation resolved by a timer must bind to the originating request op
+    // and survive the timer operation finishing/abandoning.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r#"
+      var http = require("http");
+      var release = null;
+      app.every(10, function () {
+        if (release) {
+          var fn = release;
+          release = null;
+          fn();
+        }
+      });
+      app.get("/start", async function () {
+        await new Promise(function (resolve) { release = resolve; });
+        var res = await http.get(__SLOW__);
+        return { body: res.body, status: res.status };
+      });
+    "#
+        .replace("__SLOW__", &js_lit(&format!("{base}/slow"))),
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 3000)).unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.handle(get(runtime.as_ref(), "/start")),
+    )
+    .await
+    .expect("timer-resolved continuation HTTP request timed out")
+    .unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["body"], "slow-ok", "{body}");
+    assert_eq!(body["status"], 200, "{body}");
+    runtime.shutdown();
+
+    // The originating request operation's deadline/cancellation must govern
+    // the HTTP call made from the timer-resolved continuation.
+    let deadline_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        deadline_dir.path().join("index.js"),
+        r#"
+      var http = require("http");
+      var after = 0;
+      var release = null;
+      app.every(10, function () {
+        if (release) {
+          var fn = release;
+          release = null;
+          fn();
+        }
+      });
+      app.get("/deadline", async function () {
+        await new Promise(function (resolve) { release = resolve; });
+        var res = await http.get(__VERY_SLOW__);
+        after += 1;
+        return { status: res.status };
+      });
+      app.get("/probe", function () { return { after: after }; });
+    "#
+        .replace("__VERY_SLOW__", &js_lit(&format!("{base}/very-slow"))),
+    )
+    .unwrap();
+    let deadline_runtime = spawn_js_runtime(cfg(deadline_dir.path(), 120)).unwrap();
+    let started = Instant::now();
+    let err = deadline_runtime
+        .handle(get(deadline_runtime.as_ref(), "/deadline"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "operation deadline should cancel the HTTP call: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "HTTP request should have been in flight before the operation deadline"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let probe = deadline_runtime
+        .handle(get(deadline_runtime.as_ref(), "/probe"))
+        .await
+        .unwrap();
+    assert_eq!(probe.status, StatusCode::OK);
+    let probe_body: serde_json::Value = serde_json::from_slice(&probe.body).unwrap();
+    assert_eq!(
+        probe_body["after"], 0,
+        "late completion after operation deadline must not run continuation: {probe_body}"
+    );
+    deadline_runtime.shutdown();
 }

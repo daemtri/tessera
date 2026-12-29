@@ -10,13 +10,21 @@ use tokio::sync::oneshot;
 
 use crate::JsConfig;
 use crate::JsError;
+use crate::builtins::http_client::{HttpResponseData, HttpTaskError};
 use crate::context::JsEngine;
+
+pub(crate) struct HttpCompletion {
+    pub(crate) op_id: u64,
+    pub(crate) request_id: u64,
+    pub(crate) result: Result<HttpResponseData, HttpTaskError>,
+}
 
 pub(crate) enum WorkerEvent {
     Request {
         req: Box<RuntimeRequest>,
         reply: oneshot::Sender<Result<RuntimeResponse, RuntimeError>>,
     },
+    HttpComplete(HttpCompletion),
     Shutdown,
 }
 

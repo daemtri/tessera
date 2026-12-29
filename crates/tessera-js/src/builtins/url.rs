@@ -156,7 +156,15 @@ fn plain_object(value: &JsValue, context: &mut Context, name: &str) -> JsResult<
     Ok(object)
 }
 
-fn encode_query_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
+/// Collect own query fields in stable lexicographic key order.
+///
+/// Keys with only `null`/`undefined` values remain present with an empty value
+/// list so `http` query overrides can replace existing URL keys. `encodeQuery`
+/// simply appends no pairs for such keys.
+pub(crate) fn collect_query_entries(
+    value: &JsValue,
+    context: &mut Context,
+) -> JsResult<Vec<(String, Vec<String>)>> {
     let object = plain_object(value, context, "query")?;
     let mut keys: Vec<(String, JsString)> = Vec::new();
     for key in object.own_property_keys(context)? {
@@ -171,9 +179,10 @@ fn encode_query_value(value: &JsValue, context: &mut Context) -> JsResult<String
     }
     keys.sort_by(|left, right| left.0.cmp(&right.0));
 
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut entries = Vec::with_capacity(keys.len());
     for (name, key) in keys {
         let value = object.get(key, context)?;
+        let mut values = Vec::new();
         if let Some(array_object) = value.as_object().filter(|object| object.is_array()) {
             let array = JsArray::from_object(array_object)?;
             let length = array.length(context)?;
@@ -184,9 +193,21 @@ fn encode_query_value(value: &JsValue, context: &mut Context) -> JsResult<String
                         "query arrays must contain only strings, finite numbers, or booleans",
                     )
                 })?;
-                serializer.append_pair(&name, &scalar);
+                values.push(scalar);
             }
         } else if let Some(scalar) = scalar_query_string(&value, context)? {
+            values.push(scalar);
+        }
+        entries.push((name, values));
+    }
+    Ok(entries)
+}
+
+fn encode_query_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
+    let entries = collect_query_entries(value, context)?;
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (name, values) in entries {
+        for scalar in values {
             serializer.append_pair(&name, &scalar);
         }
     }

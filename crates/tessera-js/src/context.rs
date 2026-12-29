@@ -28,10 +28,11 @@ use tokio::sync::oneshot;
 
 use crate::JsConfig;
 use crate::JsError as LoadError;
+use crate::builtins::http as builtins_http;
 use crate::module::{self, HostState, Phase};
 use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
-use crate::worker::WorkerEvent;
+use crate::worker::{HttpCompletion, WorkerEvent};
 
 #[derive(Debug)]
 struct OpAwareHostHooks {
@@ -50,11 +51,14 @@ fn host_current_op(context: &Context) -> Option<u64> {
         .and_then(|state| state.current_op.get())
 }
 
-/// Single writer for `HostState.current_op`, including cross-operation promise
-/// continuations resumed through Boa's job callbacks.
+/// Single writer for `HostState.current_op` and its active cancellation token,
+/// including cross-operation promise continuations resumed through Boa's job
+/// callbacks.
 fn set_host_current_op(context: &Context, op_id: Option<u64>) {
     if let Some(state) = context.get_data::<HostState>() {
         state.current_op.set(op_id);
+        let token = op_id.and_then(|id| state.op_tokens.borrow().get(&id).cloned());
+        state.current_cancel.replace(token);
     }
 }
 
@@ -101,6 +105,7 @@ const PRELUDE_JS: &str = r###"
   var loading = true;
   var outcomes = Object.create(null);
   var activeOps = Object.create(null);
+  var httpPending = Object.create(null);
   var responseTag = Symbol("tessera.response");
   var moduleCache = Object.create(null);
   var builtinCache = Object.create(null);
@@ -668,6 +673,49 @@ const PRELUDE_JS: &str = r###"
   function abandonOp(opId) {
     delete outcomes[opId];
     delete activeOps[opId];
+    for (var key in httpPending) {
+      var entry = httpPending[key];
+      if (entry && entry.op === opId) {
+        delete httpPending[key];
+      }
+    }
+  }
+
+  function createHttpPending(requestId, opId) {
+    return new Promise(function (resolve, reject) {
+      httpPending[requestId] = { resolve: resolve, reject: reject, op: opId };
+    });
+  }
+
+  function settleHttpPending(requestId, ok, payloadJson) {
+    var entry = httpPending[requestId];
+    if (entry === undefined) {
+      return false;
+    }
+    delete httpPending[requestId];
+    if (ok) {
+      var data;
+      try {
+        data = JSON.parse(payloadJson);
+      } catch (err) {
+        entry.reject(new Error("invalid http response payload"));
+        return true;
+      }
+      entry.resolve(data);
+      return true;
+    }
+    var info = null;
+    try {
+      info = JSON.parse(payloadJson);
+    } catch (ignored) {}
+    var code = (info && typeof info.code === "string") ? info.code : "HTTP_NETWORK";
+    var message = (info && typeof info.message === "string")
+      ? info.message
+      : "http request failed";
+    var error = new Error(message);
+    error.code = code;
+    entry.reject(error);
+    return true;
   }
 
   function proxyValueTypeError(path) {
@@ -843,6 +891,8 @@ const PRELUDE_JS: &str = r###"
     global.__tessera_run_timer = runTimer;
     global.__tessera_take_outcome = takeOutcome;
     global.__tessera_abandon_op = abandonOp;
+    global.__tessera_http_create = createHttpPending;
+    global.__tessera_http_settle = settleHttpPending;
     global.__tessera_finish_load = function () {
       loading = false;
       global.__tessera_loading = false;
@@ -1460,6 +1510,10 @@ impl JsEngine {
                     self.start_request(op_id, *req, reply, &mut ops);
                     self.set_current_op(None);
                 }
+                WorkerEvent::HttpComplete(completion) => {
+                    self.handle_http_complete(&mut ops, &mut active_timer, completion);
+                    self.set_current_op(None);
+                }
                 WorkerEvent::Shutdown => {
                     self.set_current_op(None);
                     let op_ids: Vec<u64> = ops.keys().copied().collect();
@@ -1471,6 +1525,10 @@ impl JsEngine {
                     break;
                 }
             }
+        }
+        let leftover: Vec<u64> = ops.keys().copied().collect();
+        for op_id in leftover {
+            self.abandon_op(op_id);
         }
         ops.clear();
         self.active_ops.borrow_mut().clear();
@@ -1574,6 +1632,9 @@ impl JsEngine {
         let route_label = format!("{method} {path}");
         let is_api = path == "/api" || path.starts_with("/api/");
         self.active_ops.borrow_mut().insert(op_id);
+        if let Some(state) = self.context.get_data::<HostState>() {
+            state.register_op(op_id, deadline);
+        }
         self.set_route(&route_label);
         self.configure_limits();
         self.set_current_op(Some(op_id));
@@ -1778,6 +1839,9 @@ impl JsEngine {
         let js_index = timer.js_index;
         let deadline = Instant::now() + self.config.runtime_timeout;
         self.active_ops.borrow_mut().insert(op_id);
+        if let Some(state) = self.context.get_data::<HostState>() {
+            state.register_op(op_id, deadline);
+        }
         *active_timer = Some(op_id);
         ops.insert(
             op_id,
@@ -1939,12 +2003,100 @@ impl JsEngine {
 
     fn abandon_op(&mut self, op_id: u64) {
         self.active_ops.borrow_mut().remove(&op_id);
+        if let Some(state) = self.context.get_data::<HostState>() {
+            if let Some(token) = state.take_op_token(op_id) {
+                token.cancel();
+            }
+            state.release_op_http(op_id);
+        }
+        if host_current_op(&self.context) == Some(op_id) {
+            set_host_current_op(&self.context, None);
+        }
         if let Err(err) = self.eval_raw(&format!("__tessera_abandon_op({op_id})")) {
             tracing::error!(
                 site = %self.config.site_id,
                 error = %truncate_chars(&err.to_string(), 512),
                 "js operation cleanup failed"
             );
+        }
+    }
+
+    fn handle_http_complete(
+        &mut self,
+        ops: &mut BTreeMap<u64, Operation>,
+        active_timer: &mut Option<u64>,
+        completion: HttpCompletion,
+    ) {
+        let op_id = completion.op_id;
+        let Some(op) = ops.get(&op_id) else {
+            // Operation already finished/cancelled; drop stale completion.
+            return;
+        };
+        let (deadline, route_label, is_api, timer_index) = match op {
+            Operation::Request(request) => (
+                request.deadline,
+                request.route_label.clone(),
+                request.is_api,
+                None,
+            ),
+            Operation::Timer(timer) => {
+                let js_index = self
+                    .timers
+                    .get(timer.timer_index)
+                    .map(|timer| timer.js_index)
+                    .unwrap_or(timer.timer_index);
+                (
+                    timer.deadline,
+                    format!("timer:{js_index}"),
+                    false,
+                    Some(timer.timer_index),
+                )
+            }
+        };
+        if deadline_passed(deadline) {
+            // Let advance_operations record the operation timeout; the late
+            // completion is ignored.
+            return;
+        }
+        let consumed = match self.context.get_data::<HostState>() {
+            Some(state) => state.release_http_request(op_id, completion.request_id),
+            None => false,
+        };
+        if !consumed {
+            return;
+        }
+        let (ok, payload) = builtins_http::completion_payload(&completion.result);
+        self.set_route(&route_label);
+        self.set_current_op(Some(op_id));
+        let settle_result =
+            builtins_http::settle_pending(&mut self.context, completion.request_id, ok, &payload);
+        let job_result = match settle_result {
+            Ok(_) => self.run_jobs_until(deadline),
+            Err(err) => Err(err),
+        };
+        self.set_current_op(None);
+        if let Err(err) = job_result {
+            if let Some(timer_index) = timer_index {
+                let summary = if is_runtime_limit_error(&err) || deadline_passed(deadline) {
+                    "timeout".to_string()
+                } else {
+                    truncate_chars(&err.to_string(), 512)
+                };
+                let js_index = self
+                    .timers
+                    .get(timer_index)
+                    .map(|timer| timer.js_index)
+                    .unwrap_or(timer_index);
+                self.log_timer_error(js_index, &summary);
+                self.complete_timer_op(ops, active_timer, op_id, timer_index);
+            } else {
+                let result = if deadline_passed(deadline) {
+                    Err(self.timeout_failure(&route_label))
+                } else {
+                    self.handle_eval_error(err, is_api, &route_label)
+                };
+                self.complete_request_op(ops, op_id, result);
+            }
         }
     }
 

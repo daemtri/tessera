@@ -1,8 +1,5 @@
 //! Async HTTP client primitives for the JS `http` builtin.
 
-// The JS `http` module wires these primitives into the runtime in the next task.
-#![allow(dead_code)]
-
 use std::convert::Infallible;
 use std::fmt;
 use std::io::{self, Cursor, Write};
