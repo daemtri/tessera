@@ -289,6 +289,64 @@ async fn timers_are_serial_and_timeout_continues_scheduling() {
 }
 
 #[tokio::test]
+async fn timed_out_operation_late_resolution_is_abandoned() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r#"
+      var release = null;
+      app.get("/late", function () {
+        return new Promise(function (resolve) {
+          release = function () { resolve({ data: "x".repeat(4096) }); };
+        });
+      });
+      app.get("/release", function () {
+        if (release) {
+          var fn = release;
+          release = null;
+          fn();
+        }
+        return { released: true };
+      });
+      app.get("/probe", function (ctx) {
+        return { outcome: __tessera_take_outcome(Number(ctx.query.op)) };
+      });
+      app.get("/ok", function () { return { ok: true }; });
+    "#,
+    )
+    .unwrap();
+    let runtime = spawn_js_runtime(cfg(dir.path(), 50)).unwrap();
+
+    // First operation in this runtime is op 1.
+    let err = runtime
+        .handle(get(runtime.as_ref(), "/late"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
+
+    let released = runtime
+        .handle(get(runtime.as_ref(), "/release"))
+        .await
+        .unwrap();
+    assert_eq!(released.status, StatusCode::OK);
+
+    let probe = runtime
+        .handle(get(runtime.as_ref(), "/probe?op=1"))
+        .await
+        .unwrap();
+    assert_eq!(probe.status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&probe.body).unwrap();
+    assert!(
+        body["outcome"].is_null(),
+        "late settlement must not retain an outcome for a finished op"
+    );
+
+    let ok = runtime.handle(get(runtime.as_ref(), "/ok")).await.unwrap();
+    assert_eq!(ok.status, StatusCode::OK);
+    runtime.shutdown();
+}
+
+#[tokio::test]
 async fn shutdown_cancels_pending_operations() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

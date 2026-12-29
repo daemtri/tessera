@@ -2,11 +2,15 @@
 
 use boa_engine::{
     Context, EngineError, JsError, JsNativeError, JsNativeErrorKind, JsResult, JsValue, Script,
-    Source, context::ContextBuilder, job::SimpleJobExecutor, js_string,
+    Source,
+    context::{ContextBuilder, HostHooks},
+    job::{JobCallback, SimpleJobExecutor},
+    js_string,
+    object::builtins::JsFunction,
 };
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +33,60 @@ use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
 use crate::worker::WorkerEvent;
 
+#[derive(Debug)]
+struct OpAwareHostHooks {
+    active_ops: Rc<RefCell<BTreeSet<u64>>>,
+}
+
+impl OpAwareHostHooks {
+    fn new(active_ops: Rc<RefCell<BTreeSet<u64>>>) -> Self {
+        Self { active_ops }
+    }
+}
+
+fn host_current_op(context: &Context) -> Option<u64> {
+    context
+        .get_data::<HostState>()
+        .and_then(|state| state.current_op.get())
+}
+
+/// Single writer for `HostState.current_op`, including cross-operation promise
+/// continuations resumed through Boa's job callbacks.
+fn set_host_current_op(context: &Context, op_id: Option<u64>) {
+    if let Some(state) = context.get_data::<HostState>() {
+        state.current_op.set(op_id);
+    }
+}
+
+impl HostHooks for OpAwareHostHooks {
+    fn make_job_callback(&self, callback: JsFunction, context: &mut Context) -> JobCallback {
+        // Operation ids start at 1; 0 encodes "no active operation".
+        JobCallback::new(callback, host_current_op(context).unwrap_or(0))
+    }
+
+    fn call_job_callback(
+        &self,
+        job: &JobCallback,
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let Some(&encoded) = job.host_defined().downcast_ref::<u64>() else {
+            return job.callback().call(this, args, context);
+        };
+        let owner = if encoded == 0 {
+            None
+        } else {
+            Some(encoded).filter(|op_id| self.active_ops.borrow().contains(op_id))
+        };
+        let previous = host_current_op(context);
+        set_host_current_op(context, owner);
+        let result = job.callback().call(this, args, context);
+        set_host_current_op(context, previous);
+        result
+    }
+}
+
 const PRELUDE_JS: &str = r###"
 (function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete, nativeProxy, nativeLoadBuiltin) {
   var ROUTE_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -42,6 +100,7 @@ const PRELUDE_JS: &str = r###"
   var timers = [];
   var loading = true;
   var outcomes = Object.create(null);
+  var activeOps = Object.create(null);
   var responseTag = Symbol("tessera.response");
   var moduleCache = Object.create(null);
   var builtinCache = Object.create(null);
@@ -384,10 +443,16 @@ const PRELUDE_JS: &str = r###"
   }
 
   function finishError(opId, err) {
+    if (!hasOwn(activeOps, opId)) {
+      return;
+    }
     outcomes[opId] = JSON.stringify({ ok: false, error: errorSummary(err) });
   }
 
   function finishSuccess(opId, value) {
+    if (!hasOwn(activeOps, opId)) {
+      return;
+    }
     var outcome;
     try {
       outcome = buildSuccess(value);
@@ -395,7 +460,9 @@ const PRELUDE_JS: &str = r###"
       finishError(opId, err);
       return;
     }
-    outcomes[opId] = JSON.stringify(outcome);
+    if (hasOwn(activeOps, opId)) {
+      outcomes[opId] = JSON.stringify(outcome);
+    }
   }
 
   function handleResult(opId, result) {
@@ -449,10 +516,16 @@ const PRELUDE_JS: &str = r###"
   }
 
   function finishTimerError(opId, err) {
+    if (!hasOwn(activeOps, opId)) {
+      return;
+    }
     outcomes[opId] = JSON.stringify({ ok: false, error: errorSummary(err) });
   }
 
   function finishTimerSuccess(opId) {
+    if (!hasOwn(activeOps, opId)) {
+      return;
+    }
     outcomes[opId] = JSON.stringify({ ok: true });
   }
 
@@ -483,6 +556,7 @@ const PRELUDE_JS: &str = r###"
   }
 
   function runTimer(opId, index) {
+    activeOps[opId] = true;
     delete outcomes[opId];
     var timer = timers[index];
     if (timer === undefined) {
@@ -500,6 +574,7 @@ const PRELUDE_JS: &str = r###"
   }
 
   function dispatch(opId, method, path, ctxJson) {
+    activeOps[opId] = true;
     delete outcomes[opId];
 
     var ctx;
@@ -551,6 +626,7 @@ const PRELUDE_JS: &str = r###"
   }
 
   function dispatchNotFound(opId, ctxJson) {
+    activeOps[opId] = true;
     delete outcomes[opId];
     var ctx;
     try {
@@ -585,7 +661,13 @@ const PRELUDE_JS: &str = r###"
       return null;
     }
     delete outcomes[opId];
+    delete activeOps[opId];
     return value;
+  }
+
+  function abandonOp(opId) {
+    delete outcomes[opId];
+    delete activeOps[opId];
   }
 
   function proxyValueTypeError(path) {
@@ -760,6 +842,7 @@ const PRELUDE_JS: &str = r###"
     };
     global.__tessera_run_timer = runTimer;
     global.__tessera_take_outcome = takeOutcome;
+    global.__tessera_abandon_op = abandonOp;
     global.__tessera_finish_load = function () {
       loading = false;
       global.__tessera_loading = false;
@@ -823,6 +906,7 @@ pub(crate) struct JsEngine {
     static_files: Option<StaticFiles>,
     timers: Vec<Timer>,
     proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
+    active_ops: Rc<RefCell<BTreeSet<u64>>>,
 }
 
 enum JobRunOutcome {
@@ -923,8 +1007,10 @@ impl JsEngine {
             return Err(load_timeout_error(&config.site_id));
         }
         let executor = Rc::new(SimpleJobExecutor::new());
+        let active_ops = Rc::new(RefCell::new(BTreeSet::new()));
         let context = ContextBuilder::new()
             .job_executor(executor.clone())
+            .host_hooks(Rc::new(OpAwareHostHooks::new(active_ops.clone())))
             .build()
             .map_err(|err| {
                 LoadError::Load(format!("failed to create js context: {}", error_text(&err)))
@@ -940,6 +1026,7 @@ impl JsEngine {
             static_files: None,
             timers: Vec::new(),
             proxy_builder,
+            active_ops,
         };
         engine.configure_limits();
 
@@ -1375,12 +1462,18 @@ impl JsEngine {
                 }
                 WorkerEvent::Shutdown => {
                     self.set_current_op(None);
+                    let op_ids: Vec<u64> = ops.keys().copied().collect();
+                    for op_id in op_ids {
+                        self.abandon_op(op_id);
+                    }
                     ops.clear();
+                    self.active_ops.borrow_mut().clear();
                     break;
                 }
             }
         }
         ops.clear();
+        self.active_ops.borrow_mut().clear();
         self.set_current_op(None);
     }
 
@@ -1405,14 +1498,14 @@ impl JsEngine {
             };
             if deadline_passed(deadline) {
                 let result = Err(self.timeout_failure(&route_label));
-                complete_request_op(ops, op_id, result);
+                self.complete_request_op(ops, op_id, result);
                 continue;
             }
             match self.take_outcome(op_id) {
                 Ok(Some(raw)) => {
                     let result =
                         self.finish_from_outcome_raw(&raw, is_api, &route_label, &path, deadline);
-                    complete_request_op(ops, op_id, result);
+                    self.complete_request_op(ops, op_id, result);
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1421,7 +1514,7 @@ impl JsEngine {
                     } else {
                         self.handle_eval_error(err, is_api, &route_label)
                     };
-                    complete_request_op(ops, op_id, result);
+                    self.complete_request_op(ops, op_id, result);
                 }
             }
         }
@@ -1480,6 +1573,7 @@ impl JsEngine {
         let path = req.uri.path().to_string();
         let route_label = format!("{method} {path}");
         let is_api = path == "/api" || path.starts_with("/api/");
+        self.active_ops.borrow_mut().insert(op_id);
         self.set_route(&route_label);
         self.configure_limits();
         self.set_current_op(Some(op_id));
@@ -1506,13 +1600,13 @@ impl JsEngine {
             {
                 Ok(value) => value,
                 Err(result) => {
-                    reply_request(&mut op, result);
+                    self.finish_request_op(op_id, &mut op, result);
                     return;
                 }
             };
         let Some(mut state) = self.parse_state(value, &op.route_label) else {
             let result = Ok(response::handler_error_response(op.is_api));
-            reply_request(&mut op, result);
+            self.finish_request_op(op_id, &mut op, result);
             return;
         };
 
@@ -1523,12 +1617,12 @@ impl JsEngine {
                 } else {
                     Ok(resp)
                 };
-                reply_request(&mut op, result);
+                self.finish_request_op(op_id, &mut op, result);
                 return;
             }
             if deadline_passed(op.deadline) {
                 let result = Err(self.timeout_failure(&op.route_label));
-                reply_request(&mut op, result);
+                self.finish_request_op(op_id, &mut op, result);
                 return;
             }
             let not_found_code = format!(
@@ -1544,13 +1638,13 @@ impl JsEngine {
             ) {
                 Ok(value) => value,
                 Err(result) => {
-                    reply_request(&mut op, result);
+                    self.finish_request_op(op_id, &mut op, result);
                     return;
                 }
             };
             let Some(not_found_state) = self.parse_state(value, &op.route_label) else {
                 let result = Ok(response::handler_error_response(op.is_api));
-                reply_request(&mut op, result);
+                self.finish_request_op(op_id, &mut op, result);
                 return;
             };
             state = not_found_state;
@@ -1565,7 +1659,7 @@ impl JsEngine {
                     }
                     Err(err) => Err(err),
                 };
-                reply_request(&mut op, result);
+                self.finish_request_op(op_id, &mut op, result);
                 return;
             }
         }
@@ -1576,7 +1670,7 @@ impl JsEngine {
                     Ok(JobRunOutcome::Completed) => {}
                     Ok(JobRunOutcome::TimedOut) => {
                         let result = Err(self.timeout_failure(&op.route_label));
-                        reply_request(&mut op, result);
+                        self.finish_request_op(op_id, &mut op, result);
                         return;
                     }
                     Err(err) => {
@@ -1585,13 +1679,13 @@ impl JsEngine {
                         } else {
                             self.handle_eval_error(err, op.is_api, &op.route_label)
                         };
-                        reply_request(&mut op, result);
+                        self.finish_request_op(op_id, &mut op, result);
                         return;
                     }
                 }
                 if deadline_passed(op.deadline) {
                     let result = Err(self.timeout_failure(&op.route_label));
-                    reply_request(&mut op, result);
+                    self.finish_request_op(op_id, &mut op, result);
                     return;
                 }
                 match self.take_outcome(op_id) {
@@ -1603,13 +1697,13 @@ impl JsEngine {
                             &op.path,
                             op.deadline,
                         );
-                        reply_request(&mut op, result);
+                        self.finish_request_op(op_id, &mut op, result);
                     }
                     Ok(None) => {
                         if state == "done" {
                             if deadline_passed(op.deadline) {
                                 let result = Err(self.timeout_failure(&op.route_label));
-                                reply_request(&mut op, result);
+                                self.finish_request_op(op_id, &mut op, result);
                             } else {
                                 tracing::error!(
                                     site = %self.config.site_id,
@@ -1617,7 +1711,7 @@ impl JsEngine {
                                     "js handler completed without an outcome"
                                 );
                                 let result = Ok(response::handler_error_response(op.is_api));
-                                reply_request(&mut op, result);
+                                self.finish_request_op(op_id, &mut op, result);
                             }
                         } else {
                             ops.insert(op_id, Operation::Request(op));
@@ -1629,7 +1723,7 @@ impl JsEngine {
                         } else {
                             self.handle_eval_error(err, op.is_api, &op.route_label)
                         };
-                        reply_request(&mut op, result);
+                        self.finish_request_op(op_id, &mut op, result);
                     }
                 }
             }
@@ -1641,7 +1735,7 @@ impl JsEngine {
                     "js dispatch returned an unknown state"
                 );
                 let result = Ok(response::handler_error_response(op.is_api));
-                reply_request(&mut op, result);
+                self.finish_request_op(op_id, &mut op, result);
             }
         }
     }
@@ -1683,6 +1777,7 @@ impl JsEngine {
         };
         let js_index = timer.js_index;
         let deadline = Instant::now() + self.config.runtime_timeout;
+        self.active_ops.borrow_mut().insert(op_id);
         *active_timer = Some(op_id);
         ops.insert(
             op_id,
@@ -1778,6 +1873,28 @@ impl JsEngine {
         }
     }
 
+    fn finish_request_op(
+        &mut self,
+        op_id: u64,
+        op: &mut RequestOp,
+        result: Result<RuntimeResponse, RuntimeError>,
+    ) {
+        self.abandon_op(op_id);
+        reply_request(op, result);
+    }
+
+    fn complete_request_op(
+        &mut self,
+        ops: &mut BTreeMap<u64, Operation>,
+        op_id: u64,
+        result: Result<RuntimeResponse, RuntimeError>,
+    ) {
+        self.abandon_op(op_id);
+        if let Some(Operation::Request(mut op)) = ops.remove(&op_id) {
+            reply_request(&mut op, result);
+        }
+    }
+
     fn complete_timer_op(
         &mut self,
         ops: &mut BTreeMap<u64, Operation>,
@@ -1785,6 +1902,7 @@ impl JsEngine {
         op_id: u64,
         timer_index: usize,
     ) {
+        self.abandon_op(op_id);
         ops.remove(&op_id);
         if *active_timer == Some(op_id) {
             *active_timer = None;
@@ -1817,6 +1935,17 @@ impl JsEngine {
         Err(JsNativeError::error()
             .with_message("invalid js outcome value")
             .into())
+    }
+
+    fn abandon_op(&mut self, op_id: u64) {
+        self.active_ops.borrow_mut().remove(&op_id);
+        if let Err(err) = self.eval_raw(&format!("__tessera_abandon_op({op_id})")) {
+            tracing::error!(
+                site = %self.config.site_id,
+                error = %truncate_chars(&err.to_string(), 512),
+                "js operation cleanup failed"
+            );
+        }
     }
 
     fn report_timer_outcome_raw(&self, js_index: usize, raw: &str) {
@@ -1853,9 +1982,7 @@ impl JsEngine {
     }
 
     fn set_current_op(&self, op_id: Option<u64>) {
-        if let Some(state) = self.context.get_data::<HostState>() {
-            state.current_op.set(op_id);
-        }
+        set_host_current_op(&self.context, op_id);
     }
 
     fn parse_state(&self, value: JsValue, route: &str) -> Option<String> {
@@ -2090,16 +2217,6 @@ fn reply_request(op: &mut RequestOp, result: Result<RuntimeResponse, RuntimeErro
     }
 }
 
-fn complete_request_op(
-    ops: &mut BTreeMap<u64, Operation>,
-    op_id: u64,
-    result: Result<RuntimeResponse, RuntimeError>,
-) {
-    if let Some(Operation::Request(mut op)) = ops.remove(&op_id) {
-        reply_request(&mut op, result);
-    }
-}
-
 fn current_utc_year() -> i32 {
     OffsetDateTime::now_utc().year()
 }
@@ -2321,6 +2438,153 @@ mod tests {
         let err = run_request(engine, test_request(Method::GET, "/"))
             .expect_err("slow template render must not report success after deadline");
         assert!(matches!(err, RuntimeError::Timeout), "{err:?}");
+    }
+
+    #[test]
+    fn promise_continuation_keeps_originating_operation_affinity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            r#"
+          var release = null;
+          app.every(10, function () {
+            if (release) {
+              var fn = release;
+              release = null;
+              fn();
+            }
+          });
+          app.get("/start", async function () {
+            var origin = __test_current_op();
+            await new Promise(function (resolve) { release = resolve; });
+            return { origin: origin, seen: __test_current_op() };
+          });
+        "#,
+        )
+        .unwrap();
+        let mut engine = load_engine(dir.path(), 2000);
+        engine
+            .context
+            .register_global_builtin_callable(
+                js_string!("__test_current_op"),
+                0,
+                boa_engine::NativeFunction::from_copy_closure(|_, _, context| {
+                    let current = context
+                        .get_data::<HostState>()
+                        .and_then(|state| state.current_op.get());
+                    Ok(match current {
+                        Some(op_id) => JsValue::from(op_id as f64),
+                        None => JsValue::null(),
+                    })
+                }),
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(WorkerEvent::Request {
+            req: Box::new(test_request(Method::GET, "/start")),
+            reply: reply_tx,
+        })
+        .unwrap();
+        let producer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(reply_rx);
+            let _ = tx.send(WorkerEvent::Shutdown);
+            result
+        });
+        engine.run(rx);
+        let response = producer.join().unwrap().unwrap().unwrap();
+        assert_eq!(response.status, http::StatusCode::OK);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(
+            body["origin"].as_u64().is_some(),
+            "handler must run under an active op: {body}"
+        );
+        assert_eq!(
+            body["seen"], body["origin"],
+            "timer-resolved continuation must keep request op affinity: {body}"
+        );
+    }
+
+    #[test]
+    fn timed_out_promise_continuation_has_no_active_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            r#"
+          var release = null;
+          var seen = "unset";
+          app.get("/late", async function () {
+            await new Promise(function (resolve) { release = resolve; });
+            seen = __test_current_op();
+            return { seen: seen };
+          });
+          app.get("/release", function () {
+            if (release) {
+              var fn = release;
+              release = null;
+              fn();
+            }
+            return { released: true };
+          });
+          app.get("/probe", function () { return { seen: seen }; });
+        "#,
+        )
+        .unwrap();
+        let mut engine = load_engine(dir.path(), 50);
+        engine
+            .context
+            .register_global_builtin_callable(
+                js_string!("__test_current_op"),
+                0,
+                boa_engine::NativeFunction::from_copy_closure(|_, _, context| {
+                    let current = context
+                        .get_data::<HostState>()
+                        .and_then(|state| state.current_op.get());
+                    Ok(match current {
+                        Some(op_id) => JsValue::from(op_id as f64),
+                        None => JsValue::null(),
+                    })
+                }),
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
+        let producer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let send = |uri: &str| {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send(WorkerEvent::Request {
+                    req: Box::new(test_request(Method::GET, uri)),
+                    reply: reply_tx,
+                })
+                .unwrap();
+                runtime.block_on(reply_rx).unwrap()
+            };
+            let late = send("/late");
+            let released = send("/release");
+            let probe = send("/probe");
+            let _ = tx.send(WorkerEvent::Shutdown);
+            (late, released, probe)
+        });
+        engine.run(rx);
+        let (late, released, probe) = producer.join().unwrap();
+        assert!(matches!(&late, Err(RuntimeError::Timeout)), "{late:?}");
+        assert_eq!(released.unwrap().status, http::StatusCode::OK);
+        let probe = probe.unwrap();
+        assert_eq!(probe.status, http::StatusCode::OK);
+        let body: Value = serde_json::from_slice(&probe.body).unwrap();
+        assert!(
+            body["seen"].is_null(),
+            "timed-out continuation must not run as an active operation: {body}"
+        );
     }
 
     #[test]
