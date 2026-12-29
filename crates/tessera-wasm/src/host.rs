@@ -22,9 +22,10 @@ use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use crate::scheduler::{self, SchedulerExport};
+use crate::shared_kv::{SharedKvHost, SiteKv};
 use crate::wasi::{
     HostState, ResolvedMount, build_host_state, config_view, database_view, keyvalue_view,
-    resolve_mounts,
+    resolve_mounts, shared_kv_view,
 };
 use crate::{WasmConfig, WasmError};
 use tessera_db::DatabaseManager;
@@ -169,6 +170,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
     })?;
     crate::database::add_to_linker(&mut linker, database_view)
         .map_err(|err| WasmError::Load(format!("failed to add database imports: {err:#}")))?;
+    crate::shared_kv::add_to_linker(&mut linker, shared_kv_view)
+        .map_err(|err| WasmError::Load(format!("failed to add shared-kv imports: {err:#}")))?;
     Ok(linker)
 }
 
@@ -266,9 +269,15 @@ async fn instantiate(
     pre: &HostPre,
     config: &WasmConfig,
     mounts: &[ResolvedMount],
-    databases: &Arc<DatabaseManager>,
+    resources: &InstanceResources,
 ) -> Result<Loaded, String> {
-    let state = build_host_state(config, mounts, databases.clone()).map_err(|err| err.to_string())?;
+    let state = build_host_state(
+        config,
+        mounts,
+        resources.databases.clone(),
+        resources.shared_kv.clone(),
+    )
+    .map_err(|err| err.to_string())?;
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
     let deadline = Instant::now() + config.runtime_timeout;
@@ -297,11 +306,11 @@ async fn instantiate_with_timeout(
     pre: &HostPre,
     config: &WasmConfig,
     mounts: &[ResolvedMount],
-    databases: &Arc<DatabaseManager>,
+    resources: &InstanceResources,
 ) -> Result<Loaded, String> {
     match tokio::time::timeout(
         config.runtime_timeout,
-        instantiate(engine, pre, config, mounts, databases),
+        instantiate(engine, pre, config, mounts, resources),
     )
     .await
     {
@@ -584,6 +593,12 @@ struct SharedSite {
     component: Arc<Component>,
     mounts: Arc<Vec<ResolvedMount>>,
     databases: Arc<SharedDatabases>,
+    site_kv: Arc<SiteKv>,
+}
+
+struct InstanceResources {
+    databases: Arc<DatabaseManager>,
+    shared_kv: Arc<SiteKv>,
 }
 
 struct WorkerPool {
@@ -648,6 +663,12 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
         manager,
         _runtime: DbRuntimeGuard::new(db_runtime),
     });
+    let shared_kv_host = config
+        .shared_kv_host
+        .clone()
+        .unwrap_or_else(|| Arc::new(SharedKvHost::new()));
+    let site_kv_config = config.wasm.shared_kv.clone().unwrap_or_default();
+    let site_kv = shared_kv_host.site(&site_id, site_kv_config);
     let worker_count = config.wasm.workers.max(1);
     let allow_ticks = worker_count == 1;
     let shared = Arc::new(SharedSite {
@@ -655,6 +676,7 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
         component,
         mounts,
         databases,
+        site_kv,
     });
     let shutdown = Arc::new(AtomicBool::new(false));
     let ticks_enabled = Arc::new(AtomicBool::new(true));
@@ -844,14 +866,14 @@ fn process_request_guarded(
     engine: &Engine,
     pre: &HostPre,
     mounts: &[ResolvedMount],
-    databases: &Arc<DatabaseManager>,
+    resources: &InstanceResources,
 ) -> Result<RuntimeResponse, RuntimeError> {
     match catch_worker_panic(|| {
         #[cfg(debug_assertions)]
         if config.site_id == "wasm" && req.uri.path() == "/__test_host_panic" {
             panic!("injected host request panic");
         }
-        process_request(rt, loaded, req, config, engine, pre, mounts, databases)
+        process_request(rt, loaded, req, config, engine, pre, mounts, resources)
     }) {
         Ok(result) => result,
         Err(()) => {
@@ -869,9 +891,9 @@ fn process_tick_guarded(
     engine: &Engine,
     pre: &HostPre,
     mounts: &[ResolvedMount],
-    databases: &Arc<DatabaseManager>,
+    resources: &InstanceResources,
 ) {
-    if catch_worker_panic(|| process_tick(rt, loaded, config, engine, pre, mounts, databases))
+    if catch_worker_panic(|| process_tick(rt, loaded, config, engine, pre, mounts, resources))
         .is_err()
     {
         *loaded = None;
@@ -913,7 +935,10 @@ fn run_worker(
             return;
         }
     };
-    let databases = shared.databases.manager();
+    let resources = InstanceResources {
+        databases: shared.databases.manager(),
+        shared_kv: shared.site_kv.clone(),
+    };
     let config = &shared.config;
     if let Err(err) = apply_worker_test_hook(&shared, index) {
         let _ = init_tx.send(Err(err));
@@ -924,7 +949,7 @@ fn run_worker(
         &pre,
         config,
         &shared.mounts,
-        &databases,
+        &resources,
     )) {
         Ok(loaded) => Some(loaded),
         Err(err) => {
@@ -953,7 +978,7 @@ fn run_worker(
                         &engine,
                         &pre,
                         &shared.mounts,
-                        &databases,
+                        &resources,
                     );
                     next_tick = schedule_interval.map(|interval| Instant::now() + interval);
                 } else {
@@ -974,7 +999,7 @@ fn run_worker(
                         &engine,
                         &pre,
                         &shared.mounts,
-                        &databases,
+                        &resources,
                     );
                     let _ = reply.send(result);
                 }
@@ -998,7 +1023,7 @@ fn run_worker(
                     &engine,
                     &pre,
                     &shared.mounts,
-                    &databases,
+                    &resources,
                 );
                 let _ = reply.send(result);
             }
@@ -1008,7 +1033,7 @@ fn run_worker(
         }
     }
     drop(loaded);
-    drop(databases);
+    drop(resources);
 }
 
 fn run_scheduler_worker(
@@ -1049,14 +1074,17 @@ fn run_scheduler_worker(
             return;
         }
     };
-    let databases = shared.databases.manager();
+    let resources = InstanceResources {
+        databases: shared.databases.manager(),
+        shared_kv: shared.site_kv.clone(),
+    };
     let config = &shared.config;
     let mut loaded = match rt.block_on(instantiate_with_timeout(
         &engine,
         &pre,
         config,
         &shared.mounts,
-        &databases,
+        &resources,
     )) {
         Ok(loaded) => Some(loaded),
         Err(err) => {
@@ -1080,7 +1108,7 @@ fn run_scheduler_worker(
                         &engine,
                         &pre,
                         &shared.mounts,
-                        &databases,
+                        &resources,
                     );
                     next_due = Some(Instant::now() + schedule_interval);
                 } else {
@@ -1101,7 +1129,7 @@ fn run_scheduler_worker(
         }
     }
     drop(loaded);
-    drop(databases);
+    drop(resources);
 }
 
 fn now_unix_ms() -> u64 {
@@ -1143,11 +1171,11 @@ fn process_tick(
     engine: &Engine,
     pre: &HostPre,
     mounts: &[ResolvedMount],
-    databases: &Arc<DatabaseManager>,
+    resources: &InstanceResources,
 ) {
     if loaded.is_none() {
         match rt.block_on(instantiate_with_timeout(
-            engine, pre, config, mounts, databases,
+            engine, pre, config, mounts, resources,
         )) {
             Ok(instance) => *loaded = Some(instance),
             Err(_) => {
@@ -1197,7 +1225,7 @@ fn process_request(
     engine: &Engine,
     pre: &HostPre,
     mounts: &[ResolvedMount],
-    databases: &Arc<DatabaseManager>,
+    resources: &InstanceResources,
 ) -> Result<RuntimeResponse, RuntimeError> {
     if req.body.len() > config.max_request_body {
         return Err(RuntimeError::Failed(format!(
@@ -1206,7 +1234,9 @@ fn process_request(
         )));
     }
     if loaded.is_none() {
-        match rt.block_on(instantiate_with_timeout(engine, pre, config, mounts, databases)) {
+        match rt.block_on(instantiate_with_timeout(
+            engine, pre, config, mounts, resources,
+        )) {
             Ok(instance) => *loaded = Some(instance),
             Err(err) => {
                 return Err(RuntimeError::Unavailable(format!(
@@ -1292,6 +1322,7 @@ mod tests {
             },
             settings: Default::default(),
             databases: Default::default(),
+            shared_kv_host: None,
             runtime_timeout: Duration::from_millis(100),
             max_request_body: 1 << 20,
             max_response_body: 16 << 20,

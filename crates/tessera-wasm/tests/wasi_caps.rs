@@ -39,6 +39,7 @@ async fn caps_env_settings_fs_network_no_restrictions() {
         wasm: wasm_cfg,
         settings,
         databases: Default::default(),
+        shared_kv_host: None,
         runtime_timeout: std::time::Duration::from_secs(2),
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,

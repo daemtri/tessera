@@ -12,7 +12,7 @@ use tessera_config::{LoadedSite, SiteConfig, SiteEntryKind, load_site_config};
 use tessera_js::{JsConfig, JsDatabaseConfig, spawn_js_runtime};
 use tessera_proxy::ProxyTable;
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
-use tessera_wasm::{WasmConfig, spawn_wasm_runtime};
+use tessera_wasm::{SharedKvHost, WasmConfig, spawn_wasm_runtime};
 
 use crate::router::normalize_host;
 use crate::{HostConfig, HostError};
@@ -152,6 +152,7 @@ struct ApplyOutcome {
 
 pub(crate) struct SiteRegistry {
     config: Arc<HostConfig>,
+    shared_kv: Arc<SharedKvHost>,
     state: RwLock<RegistryState>,
     /// Serializes reload/rescan mutations without blocking request routing.
     reload_lock: Mutex<()>,
@@ -200,6 +201,7 @@ impl SiteRegistry {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let registry = Self {
             config: config.clone(),
+            shared_kv: Arc::new(SharedKvHost::new()),
             state: RwLock::new(RegistryState::default()),
             reload_lock: Mutex::new(()),
             failures: Mutex::new(HashMap::new()),
@@ -290,16 +292,17 @@ impl SiteRegistry {
                 continue;
             }
 
-            let (runtime, error) = match spawn_slot_runtime(config, &loaded, &id) {
-                Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
-                Err(failure) => {
-                    let message = truncate_chars(failure.message(), 300);
-                    if registry.record_failure(&id, &format!("runtime:{message}")) {
-                        failure.log_start_failure(&id);
+            let (runtime, error) =
+                match spawn_slot_runtime(config, &loaded, &id, &registry.shared_kv) {
+                    Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
+                    Err(failure) => {
+                        let message = truncate_chars(failure.message(), 300);
+                        if registry.record_failure(&id, &format!("runtime:{message}")) {
+                            failure.log_start_failure(&id);
+                        }
+                        (None, Some(message))
                     }
-                    (None, Some(message))
-                }
-            };
+                };
             let slot = Arc::new(SiteSlot {
                 config: loaded.config,
                 runtime,
@@ -417,6 +420,7 @@ impl SiteRegistry {
         for lease in retired {
             lease.shutdown();
         }
+        self.shared_kv.clear();
     }
 
     /// Rebuild the runtime for one site directory, or remove it when the
@@ -462,7 +466,8 @@ impl SiteRegistry {
             }
         }
 
-        let (runtime, error) = match spawn_slot_runtime(&self.config, &loaded, &id) {
+        let (runtime, error) = match spawn_slot_runtime(&self.config, &loaded, &id, &self.shared_kv)
+        {
             Ok(runtime) => {
                 if let Some(handle) = self.current_runtime_handle() {
                     runtime.start_background(&handle);
@@ -600,22 +605,23 @@ impl SiteRegistry {
                 return;
             }
             let id = loaded.config.id.clone();
-            let (runtime, error, success) = match spawn_slot_runtime(&self.config, loaded, &id) {
-                Ok(runtime) => {
-                    if let Some(handle) = self.current_runtime_handle() {
-                        runtime.start_background(&handle);
+            let (runtime, error, success) =
+                match spawn_slot_runtime(&self.config, loaded, &id, &self.shared_kv) {
+                    Ok(runtime) => {
+                        if let Some(handle) = self.current_runtime_handle() {
+                            runtime.start_background(&handle);
+                        }
+                        (Some(Arc::new(RuntimeLease::active(runtime))), None, true)
                     }
-                    (Some(Arc::new(RuntimeLease::active(runtime))), None, true)
-                }
-                Err(failure) => {
-                    let message = truncate_chars(failure.message(), 300);
-                    let fingerprint_input = format!("runtime:{message}");
-                    let summary =
-                        format!("runtime start failed: {}", sanitize_runtime_error(&message));
-                    self.log_reload_failure_once(name, &fingerprint_input, &summary);
-                    (None, Some(message), false)
-                }
-            };
+                    Err(failure) => {
+                        let message = truncate_chars(failure.message(), 300);
+                        let fingerprint_input = format!("runtime:{message}");
+                        let summary =
+                            format!("runtime start failed: {}", sanitize_runtime_error(&message));
+                        self.log_reload_failure_once(name, &fingerprint_input, &summary);
+                        (None, Some(message), false)
+                    }
+                };
             if success {
                 succeeded.push(name.clone());
             }
@@ -691,6 +697,7 @@ impl SiteRegistry {
             runtime.retire();
         }
         drop(removed);
+        self.shared_kv.remove_site(site_name);
         self.clear_failure(site_name);
     }
 
@@ -706,6 +713,12 @@ impl SiteRegistry {
             default_slot,
             ..
         } = assignment;
+        let removed_site_ids: Vec<String> = read_lock(&self.state)
+            .slots
+            .keys()
+            .filter(|key| !new_slots.contains_key(*key))
+            .cloned()
+            .collect();
         let old_slots = {
             let mut state = write_lock(&self.state);
             if self.is_shutdown() {
@@ -765,6 +778,9 @@ impl SiteRegistry {
                 runtime.retire();
             }
             retired.push(old_slot);
+        }
+        for site_id in removed_site_ids {
+            self.shared_kv.remove_site(&site_id);
         }
         ApplyOutcome {
             applied: true,
@@ -1053,6 +1069,7 @@ fn spawn_slot_runtime(
     host_config: &HostConfig,
     loaded: &LoadedSite,
     id: &str,
+    shared_kv: &Arc<SharedKvHost>,
 ) -> Result<Arc<dyn SiteRuntime>, SpawnFailure> {
     let databases = loaded
         .config
@@ -1100,6 +1117,7 @@ fn spawn_slot_runtime(
                 wasm: loaded.config.wasm.clone().unwrap_or_default(),
                 settings: loaded.config.settings.clone(),
                 databases,
+                shared_kv_host: Some(shared_kv.clone()),
                 runtime_timeout: loaded.config.runtime_timeout,
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
@@ -1274,6 +1292,7 @@ mod tests {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         SiteRegistry {
             config,
+            shared_kv: Arc::new(SharedKvHost::new()),
             state: RwLock::new(RegistryState {
                 slots,
                 hosts,
@@ -1583,6 +1602,7 @@ mod tests {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         SiteRegistry {
             config,
+            shared_kv: Arc::new(SharedKvHost::new()),
             state: RwLock::new(RegistryState {
                 slots,
                 hosts,
@@ -2080,6 +2100,82 @@ mod tests {
             .unwrap();
         assert_eq!(&query.body[..], b"value=text:host-config");
         registry.shutdown();
+    }
+
+    #[tokio::test]
+    async fn wasm_site_shared_kv_survives_reload_and_is_cleared_on_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let dir = sites.join("wasm-kv");
+        std::fs::create_dir_all(&dir).unwrap();
+        let site_toml = "base_url=\"https://kv.example.com\"\n[[domains]]\nhost=\"kv.example.com\"\n[wasm]\nworkers=2\n[wasm.shared_kv]\nmax_entries=16\neviction=\"lru\"\n";
+        std::fs::write(dir.join("site.toml"), site_toml).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tessera-wasm/tests/fixtures/wasi_http_guest.wasm");
+        std::fs::copy(&fixture, dir.join("index.wasm")).unwrap();
+
+        let config = test_config(root.path(), sites);
+        let registry = SiteRegistry::scan(&config).unwrap();
+        let get_req = |uri: &str| RuntimeRequest {
+            method: http::Method::GET,
+            uri: uri.parse().unwrap(),
+            host: "kv.example.com".into(),
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        };
+        let runtime = registry
+            .resolve("kv.example.com")
+            .unwrap()
+            .runtime
+            .clone()
+            .unwrap();
+        let set = runtime
+            .handle(get_req("/skv-set?key=persisted&value=value"))
+            .await
+            .unwrap();
+        assert_eq!(&set.body[..], b"true");
+        // With two workers the round-robin read may land on the other worker.
+        let read = runtime
+            .handle(get_req("/skv-get?key=persisted"))
+            .await
+            .unwrap();
+        assert_eq!(&read.body[..], b"text:value");
+        assert_eq!(registry.shared_kv.site_count(), 1);
+
+        // Hot reload reuses the host-level site namespace.
+        registry.reload_site("wasm-kv");
+        let reloaded = registry
+            .resolve("kv.example.com")
+            .unwrap()
+            .runtime
+            .clone()
+            .unwrap();
+        let read = reloaded
+            .handle(get_req("/skv-get?key=persisted"))
+            .await
+            .unwrap();
+        assert_eq!(&read.body[..], b"text:value");
+
+        // Removing the site drops its namespace; re-adding it starts empty.
+        std::fs::remove_file(dir.join("site.toml")).unwrap();
+        registry.reload_site("wasm-kv");
+        assert!(registry.resolve("kv.example.com").is_none());
+        assert_eq!(registry.shared_kv.site_count(), 0);
+        std::fs::write(dir.join("site.toml"), site_toml).unwrap();
+        registry.reload_site("wasm-kv");
+        let readded = registry
+            .resolve("kv.example.com")
+            .unwrap()
+            .runtime
+            .clone()
+            .unwrap();
+        let read = readded
+            .handle(get_req("/skv-get?key=persisted"))
+            .await
+            .unwrap();
+        assert!(read.body.is_empty());
+        registry.shutdown();
+        assert_eq!(registry.shared_kv.site_count(), 0);
     }
 
     #[derive(Clone)]

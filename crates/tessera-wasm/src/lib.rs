@@ -3,7 +3,12 @@
 mod database;
 mod host;
 mod scheduler;
+mod shared_kv;
 mod wasi;
+
+pub use shared_kv::{
+    SharedKvError, SharedKvHost, SharedScalar, SharedValue, SiteKv, TtlStatus, WriteOptions,
+};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,6 +26,9 @@ pub struct WasmConfig {
     pub wasm: tessera_config::WasmConfig,
     pub settings: serde_json::Map<String, serde_json::Value>,
     pub databases: BTreeMap<String, tessera_db::DatabaseConfig>,
+    /// Optional host-level shared KV owner. When absent, the runtime creates a
+    /// private host for itself so its workers still share one site namespace.
+    pub shared_kv_host: Option<Arc<SharedKvHost>>,
     pub runtime_timeout: Duration,
     pub max_request_body: usize,
     pub max_response_body: usize,

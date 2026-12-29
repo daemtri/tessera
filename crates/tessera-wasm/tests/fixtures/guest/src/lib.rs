@@ -33,6 +33,14 @@ mod database_imports {
     });
 }
 
+mod shared_kv_imports {
+    wit_bindgen::generate!({
+        path: "wit",
+        world: "fixture:host/shared-kv-imports",
+        generate_all,
+    });
+}
+
 struct DbState {
     connections: BTreeMap<String, database_imports::tessera::database::database::Connection>,
     transactions: BTreeMap<String, database_imports::tessera::database::database::Transaction>,
@@ -280,6 +288,21 @@ impl wasi::exports::http::incoming_handler::Guest for Guest {
             || path == "/kv-batch-delete"
         {
             handle_keyvalue(&path, &query, response_out);
+            return;
+        }
+
+        if path == "/skv-get"
+            || path == "/skv-set"
+            || path == "/skv-exists"
+            || path == "/skv-delete"
+            || path == "/skv-expire"
+            || path == "/skv-persist"
+            || path == "/skv-ttl"
+            || path == "/skv-inc"
+            || path == "/skv-cas"
+            || path == "/skv-keys"
+        {
+            handle_shared_kv(&path, &query, response_out);
             return;
         }
 
@@ -878,6 +901,323 @@ fn handle_keyvalue(path: &str, query: &str, response_out: ResponseOutparam) {
     }
 }
 
+fn query_bool(query: &str, name: &str) -> bool {
+    matches!(
+        query_param(query, name).as_deref(),
+        Some("true") | Some("1")
+    )
+}
+
+fn parse_skv_scalar(raw: &str) -> Option<shared_kv_imports::tessera::shared_kv::store::Scalar> {
+    use shared_kv_imports::tessera::shared_kv::store::Scalar;
+    if raw == "null" {
+        return Some(Scalar::Null);
+    }
+    let (kind, value) = raw.split_once(':')?;
+    match kind {
+        "null" => Some(Scalar::Null),
+        "bool" => match value {
+            "true" => Some(Scalar::Boolean(true)),
+            "false" => Some(Scalar::Boolean(false)),
+            _ => None,
+        },
+        "int" => value.parse::<i64>().ok().map(Scalar::Integer),
+        "float" => value.parse::<f64>().ok().map(Scalar::Float),
+        "text" => Some(Scalar::Text(value.to_string())),
+        "bytes" => decode_hex(value).map(Scalar::Bytes),
+        _ => None,
+    }
+}
+
+fn parse_skv_value(
+    kind: &str,
+    value: &str,
+) -> Option<shared_kv_imports::tessera::shared_kv::store::Value> {
+    use shared_kv_imports::tessera::shared_kv::store::Value;
+    match kind {
+        "null" => Some(Value::Null),
+        "bool" => match value {
+            "true" => Some(Value::Boolean(true)),
+            "false" => Some(Value::Boolean(false)),
+            _ => None,
+        },
+        "int" => value.parse::<i64>().ok().map(Value::Integer),
+        "float" => value.parse::<f64>().ok().map(Value::Float),
+        "text" => Some(Value::Text(value.to_string())),
+        "bytes" => Some(Value::Bytes(value.as_bytes().to_vec())),
+        "list" => {
+            let mut items = Vec::new();
+            for part in value.split(';').filter(|part| !part.is_empty()) {
+                items.push(parse_skv_scalar(part)?);
+            }
+            Some(Value::List(items))
+        }
+        "map" => {
+            let mut entries = Vec::new();
+            for part in value.split(';').filter(|part| !part.is_empty()) {
+                let (key, scalar) = part.split_once('=')?;
+                entries.push((key.to_string(), parse_skv_scalar(scalar)?));
+            }
+            Some(Value::Map(entries))
+        }
+        _ => None,
+    }
+}
+
+fn format_skv_scalar(value: &shared_kv_imports::tessera::shared_kv::store::Scalar) -> String {
+    use shared_kv_imports::tessera::shared_kv::store::Scalar;
+    match value {
+        Scalar::Null => "null".to_string(),
+        Scalar::Boolean(flag) => format!("bool:{flag}"),
+        Scalar::Integer(integer) => format!("int:{integer}"),
+        Scalar::Float(float) => format!("float:{float}"),
+        Scalar::Text(text) => format!("text:{text}"),
+        Scalar::Bytes(bytes) => format!("bytes:{}", hex_bytes(bytes)),
+    }
+}
+
+fn format_skv_value(value: &shared_kv_imports::tessera::shared_kv::store::Value) -> String {
+    use shared_kv_imports::tessera::shared_kv::store::Value;
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Boolean(flag) => format!("bool:{flag}"),
+        Value::Integer(integer) => format!("int:{integer}"),
+        Value::Float(float) => format!("float:{float}"),
+        Value::Text(text) => format!("text:{text}"),
+        Value::Bytes(bytes) => format!("bytes:{}", hex_bytes(bytes)),
+        Value::List(items) => format!(
+            "list:{}",
+            items
+                .iter()
+                .map(format_skv_scalar)
+                .collect::<Vec<_>>()
+                .join(";")
+        ),
+        Value::Map(entries) => format!(
+            "map:{}",
+            entries
+                .iter()
+                .map(|(key, value)| format!("{key}={}", format_skv_scalar(value)))
+                .collect::<Vec<_>>()
+                .join(";")
+        ),
+    }
+}
+
+fn parse_skv_options(
+    query: &str,
+) -> Result<shared_kv_imports::tessera::shared_kv::store::WriteOptions, ()> {
+    use shared_kv_imports::tessera::shared_kv::store::WriteOptions;
+    let ttl_ms = match query_param(query, "ttl").or_else(|| query_param(query, "ttl_ms")) {
+        None => None,
+        Some(raw) => Some(raw.parse::<u64>().map_err(|_| ())?),
+    };
+    Ok(WriteOptions {
+        ttl_ms,
+        nx: query_bool(query, "nx"),
+        xx: query_bool(query, "xx"),
+        keep_ttl: query_bool(query, "keep_ttl"),
+    })
+}
+
+fn skv_error_code(err: &shared_kv_imports::tessera::shared_kv::store::Error) -> &'static str {
+    use shared_kv_imports::tessera::shared_kv::store::Error;
+    match err {
+        Error::InvalidArgument => "invalid-argument",
+        Error::KeyTooLarge => "key-too-large",
+        Error::ValueTooLarge => "value-too-large",
+        Error::EntryTooLarge => "entry-too-large",
+        Error::WrongType => "wrong-type",
+        Error::Overflow => "overflow",
+    }
+}
+
+fn respond_skv_error(
+    response_out: ResponseOutparam,
+    err: shared_kv_imports::tessera::shared_kv::store::Error,
+) {
+    let text = format!("err:{}", skv_error_code(&err));
+    respond(response_out, 200, "text/plain", text.as_bytes());
+}
+
+fn handle_shared_kv(path: &str, query: &str, response_out: ResponseOutparam) {
+    use shared_kv_imports::tessera::shared_kv::store::{self as skv, TtlStatus};
+
+    match path {
+        "/skv-get" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            match skv::get(&key) {
+                Some(value) => {
+                    let text = format_skv_value(&value);
+                    respond(response_out, 200, "text/plain", text.as_bytes());
+                }
+                None => respond(response_out, 200, "text/plain", b""),
+            }
+        }
+        "/skv-set" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let kind = query_param(query, "type").unwrap_or_else(|| "text".to_string());
+            let raw_value = query_param(query, "value").unwrap_or_default();
+            let Some(value) = parse_skv_value(&kind, &raw_value) else {
+                respond(response_out, 400, "text/plain", b"invalid value");
+                return;
+            };
+            let Ok(options) = parse_skv_options(query) else {
+                respond(response_out, 400, "text/plain", b"invalid options");
+                return;
+            };
+            match skv::set(&key, &value, Some(options)) {
+                Ok(applied) => {
+                    let text = if applied { "true" } else { "false" };
+                    respond(response_out, 200, "text/plain", text.as_bytes());
+                }
+                Err(err) => respond_skv_error(response_out, err),
+            }
+        }
+        "/skv-exists" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let text = if skv::exists(&key) { "true" } else { "false" };
+            respond(response_out, 200, "text/plain", text.as_bytes());
+        }
+        "/skv-delete" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let text = if skv::delete(&key) { "true" } else { "false" };
+            respond(response_out, 200, "text/plain", text.as_bytes());
+        }
+        "/skv-expire" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let Some(ttl_ms) = query_param(query, "ttl").and_then(|raw| raw.parse::<u64>().ok())
+            else {
+                respond(response_out, 400, "text/plain", b"invalid ttl");
+                return;
+            };
+            match skv::expire(&key, ttl_ms) {
+                Ok(applied) => {
+                    let text = if applied { "true" } else { "false" };
+                    respond(response_out, 200, "text/plain", text.as_bytes());
+                }
+                Err(err) => respond_skv_error(response_out, err),
+            }
+        }
+        "/skv-persist" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let text = if skv::persist(&key) { "true" } else { "false" };
+            respond(response_out, 200, "text/plain", text.as_bytes());
+        }
+        "/skv-ttl" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let text = match skv::ttl(&key) {
+                TtlStatus::Missing => "missing".to_string(),
+                TtlStatus::Persistent => "persistent".to_string(),
+                TtlStatus::Expiring(ms) => format!("expiring:{ms}"),
+            };
+            respond(response_out, 200, "text/plain", text.as_bytes());
+        }
+        "/skv-inc" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let delta = match query_param(query, "delta") {
+                None => 1,
+                Some(raw) => match raw.parse::<i64>() {
+                    Ok(delta) => delta,
+                    Err(_) => {
+                        respond(response_out, 400, "text/plain", b"invalid delta");
+                        return;
+                    }
+                },
+            };
+            match skv::increment(&key, delta) {
+                Ok(value) => respond(
+                    response_out,
+                    200,
+                    "text/plain",
+                    value.to_string().as_bytes(),
+                ),
+                Err(err) => respond_skv_error(response_out, err),
+            }
+        }
+        "/skv-cas" => {
+            let Some(key) = query_param(query, "key") else {
+                respond(response_out, 400, "text/plain", b"missing arg");
+                return;
+            };
+            let kind = query_param(query, "type").unwrap_or_else(|| "text".to_string());
+            let raw_value = query_param(query, "value").unwrap_or_default();
+            let Some(value) = parse_skv_value(&kind, &raw_value) else {
+                respond(response_out, 400, "text/plain", b"invalid value");
+                return;
+            };
+            let expected = match query_param(query, "expected") {
+                None => None,
+                Some(raw) => {
+                    let expected_kind =
+                        query_param(query, "expected_type").unwrap_or_else(|| kind.clone());
+                    let Some(parsed) = parse_skv_value(&expected_kind, &raw) else {
+                        respond(response_out, 400, "text/plain", b"invalid expected value");
+                        return;
+                    };
+                    Some(parsed)
+                }
+            };
+            let Ok(options) = parse_skv_options(query) else {
+                respond(response_out, 400, "text/plain", b"invalid options");
+                return;
+            };
+            match skv::compare_and_swap(&key, expected.as_ref(), &value, Some(options)) {
+                Ok(applied) => {
+                    let text = if applied { "true" } else { "false" };
+                    respond(response_out, 200, "text/plain", text.as_bytes());
+                }
+                Err(err) => respond_skv_error(response_out, err),
+            }
+        }
+        "/skv-keys" => {
+            let mut keys = skv::keys();
+            keys.sort();
+            let text = keys.join(",");
+            respond(response_out, 200, "text/plain", text.as_bytes());
+        }
+        _ => respond(response_out, 404, "text/plain", b"not found"),
+    }
+}
+
+fn decode_hex(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 fn query_params(query: &str, key: &str) -> Vec<String> {
     let mut values = Vec::new();
     for pair in query.split('&') {
@@ -933,7 +1273,9 @@ fn parse_db_param(raw: &str) -> Option<database_imports::tessera::database::data
     }
 }
 
-fn parse_db_params(query: &str) -> Option<Vec<database_imports::tessera::database::database::Value>> {
+fn parse_db_params(
+    query: &str,
+) -> Option<Vec<database_imports::tessera::database::database::Value>> {
     query_params(query, "p")
         .iter()
         .map(|raw| parse_db_param(raw))

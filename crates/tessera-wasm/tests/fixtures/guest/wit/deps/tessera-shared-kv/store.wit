@@ -1,0 +1,61 @@
+package tessera:shared-kv@0.1.0;
+
+interface store {
+  variant scalar {
+    null,
+    boolean(bool),
+    integer(s64),
+    float(f64),
+    text(string),
+    bytes(list<u8>),
+  }
+
+  variant value {
+    null,
+    boolean(bool),
+    integer(s64),
+    float(f64),
+    text(string),
+    bytes(list<u8>),
+    %list(list<scalar>),
+    %map(list<tuple<string, scalar>>),
+  }
+
+  record write-options {
+    ttl-ms: option<u64>,
+    nx: bool,
+    xx: bool,
+    keep-ttl: bool,
+  }
+
+  variant ttl-status {
+    missing,
+    persistent,
+    expiring(u64),
+  }
+
+  variant error {
+    invalid-argument,
+    key-too-large,
+    value-too-large,
+    entry-too-large,
+    wrong-type,
+    overflow,
+  }
+
+  get: func(key: string) -> option<value>;
+  set: func(key: string, value: value, options: option<write-options>) -> result<bool, error>;
+  delete: func(key: string) -> bool;
+  exists: func(key: string) -> bool;
+  expire: func(key: string, ttl-ms: u64) -> result<bool, error>;
+  persist: func(key: string) -> bool;
+  ttl: func(key: string) -> ttl-status;
+  increment: func(key: string, delta: s64) -> result<s64, error>;
+  compare-and-swap: func(
+    key: string,
+    expected: option<value>,
+    new-value: value,
+    options: option<write-options>,
+  ) -> result<bool, error>;
+  keys: func() -> list<string>;
+}

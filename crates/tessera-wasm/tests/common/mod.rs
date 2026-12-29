@@ -39,6 +39,7 @@ pub fn cfg(dir: &std::path::Path, timeout_ms: u64) -> tessera_wasm::WasmConfig {
         wasm: Default::default(),
         settings: Default::default(),
         databases: Default::default(),
+        shared_kv_host: None,
         runtime_timeout: std::time::Duration::from_millis(timeout_ms),
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,

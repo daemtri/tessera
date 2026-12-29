@@ -22,6 +22,7 @@ use wasmtime_wasi_keyvalue::{WasiKeyValue, WasiKeyValueCtx, WasiKeyValueCtxBuild
 use tessera_db::DatabaseManager;
 use tokio_util::sync::CancellationToken;
 
+use crate::shared_kv::SiteKv;
 use crate::{WasmConfig, WasmError};
 
 /// Maximum number of bytes captured from guest stdout+stderr per request.
@@ -148,6 +149,7 @@ pub(crate) struct HostState {
     pub(crate) limits: StoreLimits,
     pub(crate) config_vars: WasiConfigVariables,
     pub(crate) databases: Arc<DatabaseManager>,
+    pub(crate) shared_kv: Arc<SiteKv>,
     pub(crate) request_cancel: CancellationToken,
     stdio: Arc<Mutex<StdioCapture>>,
 }
@@ -398,6 +400,7 @@ pub(crate) fn build_host_state(
     config: &WasmConfig,
     mounts: &[ResolvedMount],
     databases: Arc<DatabaseManager>,
+    shared_kv: Arc<SiteKv>,
 ) -> Result<HostState, WasmError> {
     let max_memory = usize::try_from(config.wasm.max_memory_bytes).unwrap_or(usize::MAX);
     let limits = StoreLimitsBuilder::new()
@@ -411,6 +414,7 @@ pub(crate) fn build_host_state(
         http: WasiHttpCtx::new(),
         keyvalue: WasiKeyValueCtxBuilder::new().build(),
         databases,
+        shared_kv,
         request_cancel: CancellationToken::new(),
         table: ResourceTable::new(),
         limits,
@@ -505,4 +509,9 @@ pub(crate) fn database_view(state: &mut HostState) -> crate::database::DatabaseV
         ..
     } = state;
     crate::database::DatabaseView::new(databases, request_cancel, table)
+}
+
+/// Build a tessera:shared-kv view bound to this site's namespace.
+pub(crate) fn shared_kv_view(state: &mut HostState) -> crate::shared_kv::SharedKvView<'_> {
+    crate::shared_kv::SharedKvView::new(&state.shared_kv)
 }

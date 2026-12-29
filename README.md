@@ -8,7 +8,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
-- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；可选导出 `tessera:scheduler/handler@0.1.0` 的 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
+- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；站点级共享 KV 通过 `tessera:shared-kv@0.1.0` 在同站点 HTTP worker 与调度 worker 间共享（纯内存、可按站点配置容量/TTL/淘汰）；可选导出 `tessera:scheduler/handler@0.1.0` 的 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
 - **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
@@ -144,7 +144,7 @@ default = true
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
 - `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），Wasm 站点通过 `tessera:database@0.1.0` 复用同一套 `tessera-db` 运行时；详见下方“数据库 app.db”和“Wasm 站点数据库”。
 - `[certificates.<name>]` 配置自动 SSL 证书分组，结构见下方“证书配置”。
-- `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
+- `[wasm]`、`[wasm.env]`、`[wasm.fs]`、`[wasm.shared_kv]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
 - 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
 
 ### 证书配置
@@ -652,12 +652,20 @@ mounts = [
   # 相对 <data_dir>/sites/<id>/；目录自动创建；默认只读，writable = true 时可写
   { guest = "/data", path = "data:cache", writable = true },
 ]
+
+[wasm.shared_kv]                # 可选；省略时无容量/TTL/大小限制
+max_entries = 10000             # 可选；条目数上限
+max_bytes = 16777216            # 可选；总权重上限（key 字节 + value 估算字节）
+eviction = "lru"                # 可选；lru | tiny-lfu（默认 tiny-lfu）
+default_ttl = "5m"              # 可选；未显式指定 TTL 的写入使用的默认 TTL
+max_key_bytes = 256             # 可选；单 key UTF-8 字节上限
+max_value_bytes = 1048576       # 可选；单 value 估算字节上限
 ```
 
 Worker 与并发（`[wasm] workers`）：
 
 - `workers = 1`（默认）：单个站点 worker 线程/实例串行处理 HTTP 请求与 `tick`，行为与之前一致；`stop_background` 停止 tick，`shutdown` 排空已排队请求后退出。
-- `workers > 1`：启动 N 个独立 HTTP worker 线程，每个持有独立 Wasm Store/Component 实例与线程本地状态，HTTP 请求按轮询（round-robin）分发并行处理；所有实例共享同一份已编译 `Component`、挂载配置与站点级 `DatabaseManager`（一个数据库执行运行时/连接池；站点级 64 个在途数据库操作上限不变，各 worker 的数据库资源表与内存状态仍独立）。
+- `workers > 1`：启动 N 个独立 HTTP worker 线程，每个持有独立 Wasm Store/Component 实例与线程本地状态，HTTP 请求按轮询（round-robin）分发并行处理；所有实例共享同一份已编译 `Component`、挂载配置、站点级 `DatabaseManager`（一个数据库执行运行时/连接池；站点级 64 个在途数据库操作上限不变，各 worker 的数据库资源表与内存状态仍独立）以及站点级共享 KV 命名空间（`tessera:shared-kv`）。
 - `workers > 1` 且配置 `schedule_interval` 时，额外启动 1 个独立调度 worker（独立线程/实例，线程名 `tessera-wasm-sched-<site>`）只执行 `tick`，HTTP worker 不再执行 tick；未配置 `schedule_interval` 时不创建调度 worker。
 - 每个实例的线性内存分别受 `max_memory_bytes` 限制，总内存上界约为 `(workers + 有独立调度 worker 时 1) × max_memory_bytes`；`fuel` 与 `runtime_timeout` 对每个请求/tick 单独生效。
 - 故障隔离：某个 HTTP worker 内 trap、超时、失败或宿主侧 panic 只销毁并重建该 worker 的实例（panic 被捕获，不终止 worker 线程），不影响其他 worker；调度实例 trap/超时/panic 只重建调度实例，不阻塞 HTTP 请求。
@@ -669,7 +677,7 @@ Worker 与并发（`[wasm] workers`）：
 - **`wasi:sockets`（默认开放、无限制）**：TCP 连接/监听/接受、UDP 收发与 DNS 解析均可用；不设目标、地址或端口白名单，不拦截回环/私有/链路本地地址；仅保留资源上限与超时保护，不提供原始 IP 包/ICMP。
 - **`wasi:filesystem`（默认不挂载）**：只允许通过 `[wasm.fs].mounts` 显式挂载。`site:<相对路径>` 只读（`writable = true` 报配置错误）；`data:<相对路径>` 映射到 `<data_dir>/sites/<id>/`（目录自动创建），默认只读，仅当显式 `writable = true` 时授予读写权限；`guest` 路径必须以 `/` 开头，禁止 `..`、绝对宿主路径和重复挂载，规范化后必须位于对应根目录内。
 - **`wasi:config/store`（只读）**：绑定 `wasi:config/store@0.2.0-rc.1`，将扁平 `[settings]` 暴露给组件，仅提供 `get` / `get-all` 读取接口。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
-- **`wasi:keyvalue`（`0.2.0-draft`）**：链接 `store` / `atomics` / `batch`，每个 Wasm 站点实例拥有独立的内存 keyvalue 上下文（仅 bucket 标识 `""` 有效，其他标识返回 `no-such-store`）；guest 需在实例存活期间只 `open("")` 一次并复用返回的 `bucket` 资源，后续请求即可跨请求读写同一份数据；实例因 trap、超时、热重载或进程重启重建后数据清空，不支持跨站点 bucket 共享或持久化；`wasi:keyvalue/watch` 未提供。
+- **`wasi:keyvalue`（`0.2.0-draft`）**：链接 `store` / `atomics` / `batch`，保持每个 Wasm 站点实例独立的内存 keyvalue 上下文（仅 bucket 标识 `""` 有效，其他标识返回 `no-such-store`）；guest 需在实例存活期间只 `open("")` 一次并复用返回的 `bucket` 资源，后续请求即可跨请求读写同一份数据；实例因 trap、超时、热重载或进程重启重建后数据清空，不支持跨站点 bucket 共享或持久化；`wasi:keyvalue/watch` 未提供。需要跨 worker/调度任务共享的站点级数据请使用下方 `tessera:shared-kv@0.1.0`。
 - **暂不支持的 WASI 接口**：`wasi:crypto`（WASI 0.2 WIT 仍不稳定，Wasmtime 52 没有组件级 host crate，仅存在旧 preview1 witx 适配）、`wasi:url`（上游尚无标准 WIT 接口定义）、`wasi:threads`（preview1 核心线程 ABI，`wasmtime-wasi-threads` 最新仅到 Wasmtime 46 且官方明确声明不适合多租户嵌入，组件模型线程能力尚未上游稳定）。
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
 - **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
@@ -707,6 +715,121 @@ impl exports::tessera::scheduler::handler::Guest for Component {
 
 export!(Component);
 ```
+
+### 站点共享 KV（`tessera:shared-kv@0.1.0`）
+
+`tessera:shared-kv` 为 Wasm 站点提供进程内、按站点隔离的共享 KV：同一站点的所有 HTTP worker 与调度 worker 共享同一份命名空间，不同站点之间完全隔离。宿主进程内由一个 `SharedKvHost` 管理各站点独立的 `SiteKv`（不是带 key 前缀的全局大 map）。数据只存在于当前 Tessera 进程内存，不持久化，也不跨 Tessera 进程共享。
+
+配置来自上方 `[wasm.shared_kv]`（整个表可选）：
+
+- `max_entries` / `max_bytes`：可选的条目数上限与总权重上限，底层基于 `moka` 淘汰；同时配置时以权重容量保守地同时满足两个上限。权重估算规则：`key` 为 UTF-8 字节数，`value` 为 `null` 0、`bool` 1、`integer`/`float` 8、`text`/`bytes` 原始字节数、`list` 各元素之和、`map` 各 key 字节数加元素之和；每个条目权重至少为 1。未配置时不限制容量。
+- `eviction`：`lru` 或 `tiny-lfu`（默认），仅在配置了 `max_entries` 或 `max_bytes` 时生效。
+- `default_ttl`：可选默认 TTL（大于 0 且不超过 10 年，支持 `ms`/`s`/`m`/`h` 单位）；未显式指定 TTL 的写入使用该默认值。未配置时没有默认过期。
+- `max_key_bytes` / `max_value_bytes`：可选的单 key（UTF-8 字节数）与单 value（估算字节数）上限；超限分别返回 `key-too-large`、`value-too-large`，单个条目超过 `max_bytes` 返回 `entry-too-large`。
+- 资源限制与 `default_ttl` 在站点命名空间首次创建时生效；热重载复用同一命名空间和数据，若配置变化会记录 WARN 并保留原限制，直到站点被移除后重新加入或进程重启。站点目录/配置移除时清理命名空间；进程重启后为空。
+
+WIT 接口（规范文件位于 `crates/tessera-wasm/wit/deps/tessera-shared-kv/store.wit`）：
+
+```wit
+package tessera:shared-kv@0.1.0;
+
+interface store {
+  variant scalar {
+    null,
+    boolean(bool),
+    integer(s64),
+    float(f64),
+    text(string),
+    bytes(list<u8>),
+  }
+
+  variant value {
+    null,
+    boolean(bool),
+    integer(s64),
+    float(f64),
+    text(string),
+    bytes(list<u8>),
+    %list(list<scalar>),
+    %map(list<tuple<string, scalar>>),
+  }
+
+  record write-options {
+    ttl-ms: option<u64>,
+    nx: bool,
+    xx: bool,
+    keep-ttl: bool,
+  }
+
+  variant ttl-status {
+    missing,
+    persistent,
+    expiring(u64),
+  }
+
+  variant error {
+    invalid-argument,
+    key-too-large,
+    value-too-large,
+    entry-too-large,
+    wrong-type,
+    overflow,
+  }
+
+  get: func(key: string) -> option<value>;
+  set: func(key: string, value: value, options: option<write-options>) -> result<bool, error>;
+  delete: func(key: string) -> bool;
+  exists: func(key: string) -> bool;
+  expire: func(key: string, ttl-ms: u64) -> result<bool, error>;
+  persist: func(key: string) -> bool;
+  ttl: func(key: string) -> ttl-status;
+  increment: func(key: string, delta: s64) -> result<s64, error>;
+  compare-and-swap: func(
+    key: string,
+    expected: option<value>,
+    new-value: value,
+    options: option<write-options>,
+  ) -> result<bool, error>;
+  keys: func() -> list<string>;
+}
+```
+
+语义与操作：
+
+- 值类型覆盖 `null`、`boolean`、`integer`（`s64`）、`float`（有限 `f64`；非有限值返回 `invalid-argument`）、`text`、`bytes`、`%list`、`%map`。由于 WIT 类型不支持递归定义，`%list`/`%map` 的元素统一为 `scalar`（支持上述标量类型，不支持嵌套容器）；`list` 保持顺序，`map` 用 `list<tuple<string, scalar>>` 表示并保持输入顺序与重复 key。
+- 所有修改与条件判断在 `moka` 的同 key 串行计算中完成，因此同站点多 worker 并发执行 `nx`/`xx`/`increment`/`compare-and-swap` 时按 key 原子生效。
+- `set(key, value, options)`：返回是否实际写入；`nx` 仅 key 不存在时写入，`xx` 仅 key 存在时写入；`nx` 与 `xx` 同时为真、同时指定 `ttl-ms` 与 `keep-ttl = true`、`ttl-ms = 0` 或超过 10 年返回 `invalid-argument`。未指定 `ttl-ms`/`keep-ttl` 时写入会清除旧 TTL（若配置了 `default_ttl` 则使用默认 TTL）；`keep-ttl` 保留已有 key 的过期时间（key 不存在时使用 `default_ttl`）。
+- `get` 读取未过期值，缺失或过期返回 `none`；`delete` 返回是否存在并删除；`exists` 返回当前是否存在未过期 key；`keys` 返回排序后的未过期 key 列表。
+- `expire(key, ttl-ms)` 设置或替换过期时间，key 不存在返回 `false`；`persist(key)` 移除过期时间，仅在 key 存在且原本有过期时间时返回 `true`；`ttl(key)` 返回 `missing`、`persistent` 或剩余毫秒数 `expiring(u64)`。
+- `increment(key, delta)` 原子执行有符号 64 位整数加法：key 不存在时从 0 开始（并应用 `default_ttl`），已有 key 必须是 `integer`（否则 `wrong-type`），溢出返回 `overflow` 且不修改原值；已有 key 的 TTL 保持不变。
+- `compare-and-swap(key, expected, new-value, options)`：`expected = none` 要求 key 不存在，`some(v)` 要求 key 存在且值深度相等；满足条件时按 `new-value` 与写选项写入（写选项语义同 `set`）并返回 `true`，否则返回 `false` 且不修改；`expected` 校验失败与 `new-value` 校验失败同样返回对应错误。
+- `error` 为固定枚举，不包含 key/value 内容；`invalid-argument`、`key-too-large`、`value-too-large`、`entry-too-large`、`wrong-type`、`overflow`。
+
+最小 guest 示例（`wit-bindgen`）：
+
+```wit
+world shared-kv-demo {
+  import tessera:shared-kv/store@0.1.0;
+}
+```
+
+```rust
+use shared_kv::tessera::shared_kv::store::{self, Value, WriteOptions};
+
+store::set(
+    "greeting",
+    &Value::Text("hello".into()),
+    Some(WriteOptions {
+        ttl_ms: Some(60_000),
+        nx: true,
+        xx: false,
+        keep_ttl: false,
+    }),
+)?;
+let value = store::get("greeting");
+```
+
+与 `wasi:keyvalue` 的区别：`wasi:keyvalue` 保持每实例独立上下文，实例重建即清空；`tessera:shared-kv` 是站点级命名空间，跨 HTTP worker、调度 worker、实例重建与热重载保留，但不同站点隔离且进程重启清空。
 
 ### Wasm 站点数据库（`tessera:database@0.1.0`）
 
@@ -803,4 +926,4 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config/-keyvalue、tessera-db（共用的 SQLite/Turso、MySQL/PostgreSQL sqlx 运行时）、MiniJinja、TOML/serde、clap、notify、tracing。
+技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config/-keyvalue、moka（站点共享 KV 容量/TTL 淘汰）、tessera-db（共用的 SQLite/Turso、MySQL/PostgreSQL sqlx 运行时）、MiniJinja、TOML/serde、clap、notify、tracing。

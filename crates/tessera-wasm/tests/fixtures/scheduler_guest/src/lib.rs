@@ -61,6 +61,13 @@ impl exports::wasi::http::incoming_handler::Guest for Component {
                     (500, "write-failed".to_string())
                 }
             }
+            "/skv-get" => (
+                200,
+                match tessera::shared_kv::store::get("ticks") {
+                    Some(tessera::shared_kv::store::Value::Integer(value)) => value.to_string(),
+                    _ => String::new(),
+                },
+            ),
             _ => (200, "ok".to_string()),
         };
         respond(response_out, status, "text/plain", body.as_bytes());
@@ -87,6 +94,7 @@ impl exports::tessera::scheduler::handler::Guest for Component {
         }
         let count = TICKS.fetch_add(1, Ordering::SeqCst) + 1;
         LAST_NOW.store(now_ms, Ordering::SeqCst);
+        let _ = tessera::shared_kv::store::increment("ticks", 1);
         let _ = write_data_file("ticks", format!("{count}:{now_ms}").as_bytes());
     }
 }

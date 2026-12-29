@@ -152,6 +152,7 @@ pub struct WasmConfig {
     pub mounts: Vec<WasmMount>,
     pub schedule_interval: Option<Duration>,
     pub workers: usize,
+    pub shared_kv: Option<SharedKvConfig>,
 }
 
 impl Default for WasmConfig {
@@ -163,8 +164,26 @@ impl Default for WasmConfig {
             mounts: Vec::new(),
             schedule_interval: None,
             workers: 1,
+            shared_kv: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SharedKvEvictionPolicy {
+    #[default]
+    TinyLfu,
+    Lru,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SharedKvConfig {
+    pub max_entries: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub eviction: SharedKvEvictionPolicy,
+    pub default_ttl: Option<Duration>,
+    pub max_key_bytes: Option<u64>,
+    pub max_value_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +277,18 @@ struct RawWasm {
     #[serde(default)]
     env: BTreeMap<String, String>,
     fs: Option<RawWasmFs>,
+    shared_kv: Option<RawSharedKv>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSharedKv {
+    max_entries: Option<i64>,
+    max_bytes: Option<i64>,
+    eviction: Option<String>,
+    default_ttl: Option<String>,
+    max_key_bytes: Option<i64>,
+    max_value_bytes: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -981,6 +1012,8 @@ fn parse_wasm(raw: RawWasm) -> Result<WasmConfig, ConfigError> {
         });
     }
 
+    let shared_kv = parse_shared_kv(raw.shared_kv)?;
+
     Ok(WasmConfig {
         max_memory_bytes,
         fuel,
@@ -988,7 +1021,88 @@ fn parse_wasm(raw: RawWasm) -> Result<WasmConfig, ConfigError> {
         mounts,
         schedule_interval,
         workers,
+        shared_kv,
     })
+}
+
+fn parse_shared_kv(raw: Option<RawSharedKv>) -> Result<Option<SharedKvConfig>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    const MAX_DEFAULT_TTL: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
+    let positive = |value: i64, field: &str| -> Result<u64, ConfigError> {
+        if value > 0 {
+            Ok(value as u64)
+        } else {
+            Err(ConfigError::invalid(field, format!("{field} 必须为正整数")))
+        }
+    };
+
+    let max_entries = raw
+        .max_entries
+        .map(|value| positive(value, "wasm.shared_kv.max_entries"))
+        .transpose()?;
+    let max_bytes = raw
+        .max_bytes
+        .map(|value| positive(value, "wasm.shared_kv.max_bytes"))
+        .transpose()?;
+    let max_key_bytes = raw
+        .max_key_bytes
+        .map(|value| positive(value, "wasm.shared_kv.max_key_bytes"))
+        .transpose()?;
+    let max_value_bytes = raw
+        .max_value_bytes
+        .map(|value| positive(value, "wasm.shared_kv.max_value_bytes"))
+        .transpose()?;
+
+    let eviction = match raw.eviction.as_deref() {
+        None => SharedKvEvictionPolicy::default(),
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "lru" => SharedKvEvictionPolicy::Lru,
+            "tiny-lfu" => SharedKvEvictionPolicy::TinyLfu,
+            _ => {
+                return Err(ConfigError::invalid(
+                    "wasm.shared_kv.eviction",
+                    "eviction 无效（支持 lru、tiny-lfu）",
+                ));
+            }
+        },
+    };
+
+    let default_ttl = match raw.default_ttl.as_deref() {
+        None => None,
+        Some(value) => {
+            let duration = parse_duration_unbounded(value).map_err(|err| {
+                ConfigError::invalid("wasm.shared_kv.default_ttl", err.to_string())
+            })?;
+            if duration.is_zero() || duration > MAX_DEFAULT_TTL {
+                return Err(ConfigError::invalid(
+                    "wasm.shared_kv.default_ttl",
+                    "default_ttl 必须大于 0 且不超过 10 年",
+                ));
+            }
+            Some(duration)
+        }
+    };
+
+    if let (Some(entries), Some(bytes)) = (max_entries, max_bytes)
+        && bytes.div_ceil(entries) > u32::MAX as u64
+    {
+        return Err(ConfigError::invalid(
+            "wasm.shared_kv.max_bytes",
+            "max_bytes 相对 max_entries 过大，无法同时作为权重上限生效",
+        ));
+    }
+
+    Ok(Some(SharedKvConfig {
+        max_entries,
+        max_bytes,
+        eviction,
+        default_ttl,
+        max_key_bytes,
+        max_value_bytes,
+    }))
 }
 
 fn parse_mount_path(raw: &str, field: &str) -> Result<(WasmMountSource, String), ConfigError> {

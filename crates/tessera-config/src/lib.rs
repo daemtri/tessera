@@ -13,6 +13,6 @@ pub use error::ConfigError;
 pub use settings::flatten_settings;
 pub use site::{
     CertificateConfig, DatabaseConfig, DeployConfig, DnsConfig, DomainConfig, LoadedSite,
-    SiteConfig, SiteEntryKind, WasmConfig, WasmMount, WasmMountSource, detect_site_entry,
-    load_site_config, parse_site_config,
+    SharedKvConfig, SharedKvEvictionPolicy, SiteConfig, SiteEntryKind, WasmConfig, WasmMount,
+    WasmMountSource, detect_site_entry, load_site_config, parse_site_config,
 };

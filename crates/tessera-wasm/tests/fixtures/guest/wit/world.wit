@@ -11,3 +11,7 @@ world keyvalue-imports {
 world database-imports {
   import tessera:database/database@0.1.0;
 }
+
+world shared-kv-imports {
+  import tessera:shared-kv/store@0.1.0;
+}

@@ -580,6 +580,61 @@ fn wasm_workers_validation() {
 }
 
 #[test]
+fn wasm_shared_kv_config_validation() {
+    let base =
+        "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+
+    let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
+    assert_eq!(cfg.wasm.unwrap().shared_kv, None);
+    assert_eq!(WasmConfig::default().shared_kv, None);
+
+    let src = format!(
+        "{base}[wasm.shared_kv]\nmax_entries = 100\nmax_bytes = 4096\n\
+eviction = \"lru\"\ndefault_ttl = \"5m\"\nmax_key_bytes = 128\nmax_value_bytes = 1024\n"
+    );
+    let wasm = parse_site_config("demo", &src, SiteEntryKind::Wasm)
+        .unwrap()
+        .wasm
+        .unwrap();
+    assert_eq!(
+        wasm.shared_kv,
+        Some(SharedKvConfig {
+            max_entries: Some(100),
+            max_bytes: Some(4096),
+            eviction: SharedKvEvictionPolicy::Lru,
+            default_ttl: Some(Duration::from_secs(300)),
+            max_key_bytes: Some(128),
+            max_value_bytes: Some(1024),
+        })
+    );
+
+    for (table, field) in [
+        ("max_entries = 0", "wasm.shared_kv.max_entries"),
+        ("max_entries = -1", "wasm.shared_kv.max_entries"),
+        ("max_bytes = 0", "wasm.shared_kv.max_bytes"),
+        ("max_key_bytes = 0", "wasm.shared_kv.max_key_bytes"),
+        ("max_value_bytes = 0", "wasm.shared_kv.max_value_bytes"),
+        ("eviction = \"random\"", "wasm.shared_kv.eviction"),
+        ("default_ttl = \"0\"", "wasm.shared_kv.default_ttl"),
+        ("default_ttl = \"abc\"", "wasm.shared_kv.default_ttl"),
+        ("default_ttl = \"4000d\"", "wasm.shared_kv.default_ttl"),
+    ] {
+        let src = format!("{base}[wasm.shared_kv]\n{table}\n");
+        let err = parse_site_config("demo", &src, SiteEntryKind::Wasm).unwrap_err();
+        assert!(
+            err.to_string().contains(field),
+            "{table}: expected field {field}, got {err}"
+        );
+    }
+
+    let unknown = format!("{base}[wasm.shared_kv]\nunknown = 1\n");
+    assert!(parse_site_config("demo", &unknown, SiteEntryKind::Wasm).is_err());
+
+    let js = format!("{base}[wasm.shared_kv]\nmax_entries = 10\n");
+    assert!(parse_site_config("demo", &js, SiteEntryKind::Js).is_err());
+}
+
+#[test]
 fn site_runtime_timeout_validation() {
     let ok = "base_url = \"http://x.example.com\"\nruntime_timeout = \"500ms\"\n[[domains]]\nhost = \"x.example.com\"\n";
     assert_eq!(
