@@ -3,6 +3,7 @@
 mod builtins;
 mod check;
 mod context;
+mod db;
 mod module;
 mod response;
 mod timer;
