@@ -296,9 +296,9 @@ pub(crate) async fn sqlite_run_insert_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::error::DbErrorKind;
-    use crate::db::pool::{PoolConfig, PoolFactory};
-    use crate::db::value::DbValue;
+    use crate::error::DbErrorKind;
+    use crate::pool::{PoolConfig, PoolFactory};
+    use crate::value::DbValue;
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;

@@ -170,7 +170,7 @@ impl<F: PoolFactory> Drop for PooledConn<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::error::DbErrorKind;
+    use crate::error::DbErrorKind;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

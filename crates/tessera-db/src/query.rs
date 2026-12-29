@@ -1,14 +1,14 @@
 //! Query building, placeholder validation, and row/value conversion.
 
 use super::error::{DbError, DbErrorKind};
-use super::value::{DbValue, insert_own_property};
+use super::value::DbValue;
 use serde::Deserialize;
 use serde_json::{Map, Value as JsonValue};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum DbMode {
+pub enum DbMode {
     Auto,
     Read,
     Write,
@@ -68,7 +68,7 @@ fn validate_identifier(value: &str) -> Result<Vec<&str>, DbError> {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct QuerySpec {
+pub struct QuerySpec {
     pub table: String,
     #[serde(default)]
     pub wheres: Vec<WhereSpec>,
@@ -84,7 +84,7 @@ pub(crate) struct QuerySpec {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum WhereSpec {
+pub enum WhereSpec {
     Clause {
         clause: String,
         #[serde(default)]
@@ -97,7 +97,7 @@ pub(crate) enum WhereSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum DbOperationSpec {
+pub enum DbOperationSpec {
     Find {
         query: QuerySpec,
     },
@@ -603,7 +603,7 @@ pub(crate) fn render_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::value::{bytes_to_json_string, float_to_json, int_to_json};
+    use crate::value::{bytes_to_json_string, float_to_json, insert_own_property, int_to_json};
     use serde_json::{Map, Value, json};
 
     fn map(entries: &[(&str, Value)]) -> Map<String, Value> {

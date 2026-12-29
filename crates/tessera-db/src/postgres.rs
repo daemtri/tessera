@@ -305,9 +305,9 @@ pub(crate) async fn postgres_run_insert_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::error::DbErrorKind;
-    use crate::db::pool::PoolConfig;
-    use crate::db::sqlx_common::{classify_sqlx_error, decimal_to_json};
+    use crate::error::DbErrorKind;
+    use crate::pool::PoolConfig;
+    use crate::sqlx_common::{classify_sqlx_error, decimal_to_json};
     use bigdecimal::BigDecimal;
     use serde_json::json;
     use sqlx::postgres::types::Oid;

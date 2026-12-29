@@ -29,7 +29,8 @@ use tokio::sync::oneshot;
 use crate::JsConfig;
 use crate::JsError as LoadError;
 use crate::builtins::http as builtins_http;
-use crate::db::{DatabaseManager, DbCompletion, bridge};
+use crate::db::{DbCompletion, bridge};
+use tessera_db::DatabaseManager;
 use crate::module::{self, HostState, Phase};
 use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
@@ -1834,9 +1835,13 @@ impl JsEngine {
         let db_manager = if config.databases.is_empty() {
             None
         } else {
-            Some(Rc::new(DatabaseManager::new(
+            let runtime = crate::runtime::shared().map_err(|_| {
+                LoadError::Runtime("failed to create async runtime".to_string())
+            })?;
+            Some(Arc::new(DatabaseManager::new(
                 config.site_id.clone(),
                 config.databases.clone(),
+                runtime.handle().clone(),
             )))
         };
         let executor = Rc::new(SimpleJobExecutor::new());

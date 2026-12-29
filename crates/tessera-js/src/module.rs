@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Instant;
+use tessera_db::DatabaseManager;
 use tessera_proxy::ProxyTableBuilder;
 use tokio_util::sync::CancellationToken;
-
-use crate::db::DatabaseManager;
 use crate::response::truncate_chars;
 use crate::worker::WorkerEvent;
 use crate::JsError;
@@ -31,7 +31,7 @@ pub(crate) struct HostState {
     pub(crate) site_dir: PathBuf,
     pub(crate) phase: Cell<Phase>,
     pub(crate) route: RefCell<String>,
-    pub(crate) db: Option<Rc<DatabaseManager>>,
+    pub(crate) db: Option<Arc<DatabaseManager>>,
     pub(crate) proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
     pub(crate) current_op: Cell<Option<u64>>,
     /// Cancellation token of `current_op`, synchronized by the single
@@ -62,7 +62,7 @@ impl HostState {
         site_id: String,
         site_dir: PathBuf,
         phase: Phase,
-        db: Option<Rc<DatabaseManager>>,
+        db: Option<Arc<DatabaseManager>>,
         proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
         event_tx: mpsc::Sender<WorkerEvent>,
     ) -> Self {

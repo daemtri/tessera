@@ -1,19 +1,20 @@
-//! Boa bridge for the async `app.db` runtime.
+//! Boa bridge for the async database runtime.
 //!
 //! The JS prelude allocates request ids, creates pending Promises, and sends a
 //! JSON description through `__tessera_db_start`. This module validates the
-//! request, reserves the per-site in-flight slot, and routes it to the
-//! `DatabaseManager`. Completions are delivered through `__tessera_complete_db`
-//! after the worker receives `WorkerEvent::DbComplete`.
+//! request, reserves the per-site in-flight slot, and spawns the matching
+//! `tessera_db::DatabaseManager` future. Completions are delivered through
+//! `__tessera_complete_db` after the worker receives `WorkerEvent::DbComplete`.
 
 use boa_engine::{Context, JsError, JsNativeError, JsResult, JsString, JsValue};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
+use std::future::Future;
+use tessera_db::{DbError, DbErrorKind, DbMode, DbOperationSpec};
 
-use super::error::{DbError, DbErrorKind};
-use super::query::{DbMode, DbOperationSpec};
-use super::{DatabaseManager, TxCommand};
+use super::DbCompletion;
 use crate::module::{HostState, Phase};
+use crate::worker::WorkerEvent;
 
 const MAX_BRIDGE_REQUEST_ID: f64 = 9_007_199_254_740_991.0;
 
@@ -52,12 +53,40 @@ fn bridge_error(kind: DbErrorKind) -> JsError {
     native.with_message(kind.message()).into()
 }
 
+fn spawn_db_future(
+    event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+    op_id: u64,
+    request_id: u64,
+    future: impl Future<Output = Result<JsonValue, DbError>> + Send + 'static,
+) {
+    match crate::runtime::shared() {
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                let result = future.await;
+                let _ = event_tx.send(WorkerEvent::DbComplete(DbCompletion {
+                    op_id,
+                    request_id,
+                    result,
+                }));
+            });
+        }
+        Err(()) => {
+            let _ = event_tx.send(WorkerEvent::DbComplete(DbCompletion {
+                op_id,
+                request_id,
+                result: Err(DbErrorKind::OperationFailed.into()),
+            }));
+        }
+    }
+}
+
 fn handle_terminal_tx(
     state: &HostState,
-    db: &DatabaseManager,
+    event_tx: std::sync::mpsc::Sender<WorkerEvent>,
     op_id: u64,
     request_id: u64,
     tx_id: u64,
+    cancel: tokio_util::sync::CancellationToken,
     commit: bool,
 ) -> Result<(), JsError> {
     if !state.transaction_owned_by(tx_id, op_id) {
@@ -65,19 +94,21 @@ fn handle_terminal_tx(
     }
     if !state.try_reserve_db(op_id, request_id) {
         state.untrack_transaction(tx_id);
-        db.cancel_transaction(tx_id);
+        if let Some(db) = state.db.clone() {
+            db.cancel_transaction(tx_id);
+        }
         return Err(bridge_error(DbErrorKind::TooManyRequests));
     }
     state.untrack_transaction(tx_id);
-    let command = if commit {
-        TxCommand::Commit { request_id, op_id }
-    } else {
-        TxCommand::Rollback { request_id, op_id }
-    };
-    if let Err(err) = db.send_tx_command(tx_id, command) {
-        state.release_db_request(op_id, request_id);
-        db.cancel_transaction(tx_id);
-        return Err(bridge_error(err.kind));
+    if let Some(db) = state.db.clone() {
+        spawn_db_future(event_tx, op_id, request_id, async move {
+            let result = if commit {
+                db.commit_transaction(tx_id, &cancel).await
+            } else {
+                db.rollback_transaction(tx_id, &cancel).await
+            };
+            result.map(|()| JsonValue::Null)
+        });
     }
     Ok(())
 }
@@ -135,15 +166,10 @@ pub(crate) fn native_db_start(
             if !state.try_reserve_db(op_id, request_id) {
                 return Err(bridge_error(DbErrorKind::TooManyRequests));
             }
-            db.start_operation(
-                event_tx,
-                op_id,
-                request_id,
-                connection,
-                mode,
-                spec,
-                cancel,
-            );
+            spawn_db_future(event_tx, op_id, request_id, async move {
+                db.execute_operation(&connection, mode, &spec, &cancel)
+                    .await
+            });
         }
         DbBridgeRequest::BeginTransaction { connection } => {
             if !db.has_connection(&connection) {
@@ -157,7 +183,11 @@ pub(crate) fn native_db_start(
             }
             let tx_id = request_id;
             state.track_transaction(op_id, tx_id);
-            db.start_transaction(event_tx, op_id, request_id, tx_id, &connection, cancel);
+            spawn_db_future(event_tx, op_id, request_id, async move {
+                db.begin_transaction(&connection, tx_id, op_id, &cancel)
+                    .await
+                    .map(|()| json!({ "txId": tx_id }))
+            });
         }
         DbBridgeRequest::TxOperation { tx_id, spec } => {
             if !state.transaction_owned_by(tx_id, op_id) {
@@ -166,24 +196,15 @@ pub(crate) fn native_db_start(
             if !state.try_reserve_db(op_id, request_id) {
                 return Err(bridge_error(DbErrorKind::TooManyRequests));
             }
-            if let Err(err) =
-                db.send_tx_command(tx_id, TxCommand::Operation {
-                    request_id,
-                    op_id,
-                    spec,
-                })
-            {
-                state.release_db_request(op_id, request_id);
-                state.untrack_transaction(tx_id);
-                db.cancel_transaction(tx_id);
-                return Err(bridge_error(err.kind));
-            }
+            spawn_db_future(event_tx, op_id, request_id, async move {
+                db.transaction_operation(tx_id, &spec, &cancel).await
+            });
         }
         DbBridgeRequest::CommitTransaction { tx_id } => {
-            handle_terminal_tx(&state, &db, op_id, request_id, tx_id, true)?;
+            handle_terminal_tx(&state, event_tx, op_id, request_id, tx_id, cancel, true)?;
         }
         DbBridgeRequest::RollbackTransaction { tx_id } => {
-            handle_terminal_tx(&state, &db, op_id, request_id, tx_id, false)?;
+            handle_terminal_tx(&state, event_tx, op_id, request_id, tx_id, cancel, false)?;
         }
     }
     Ok(JsValue::undefined())

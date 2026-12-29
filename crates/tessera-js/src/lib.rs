@@ -20,34 +20,7 @@ use tessera_runtime::SiteRuntime;
 pub use check::check_js_syntax;
 
 /// Database connection exposed to a JavaScript site as `app.db`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct JsDatabaseConfig {
-    pub name: String,
-    pub driver: String,
-    pub dsn: String,
-    pub read_dsns: Vec<String>,
-    pub default: bool,
-    pub max_open_conns: u32,
-    pub max_idle_conns: u32,
-    pub conn_max_lifetime: Duration,
-    pub conn_max_idle_time: Duration,
-}
-
-impl std::fmt::Debug for JsDatabaseConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JsDatabaseConfig")
-            .field("name", &self.name)
-            .field("driver", &self.driver)
-            .field("dsn", &"<redacted>")
-            .field("read_dsns", &"<redacted>")
-            .field("default", &self.default)
-            .field("max_open_conns", &self.max_open_conns)
-            .field("max_idle_conns", &self.max_idle_conns)
-            .field("conn_max_lifetime", &self.conn_max_lifetime)
-            .field("conn_max_idle_time", &self.conn_max_idle_time)
-            .finish()
-    }
-}
+pub use tessera_db::DatabaseConfig as JsDatabaseConfig;
 
 /// Configuration for a JavaScript site runtime.
 #[derive(Debug, Clone)]

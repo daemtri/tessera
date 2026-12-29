@@ -3,7 +3,7 @@
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DbErrorKind {
+pub enum DbErrorKind {
     InvalidType,
     InvalidArgument,
     NotFound,
@@ -27,7 +27,7 @@ pub(crate) enum DbErrorKind {
 }
 
 impl DbErrorKind {
-    pub(crate) const fn message(self) -> &'static str {
+    pub const fn message(self) -> &'static str {
         match self {
             Self::InvalidType => "unsupported database value",
             Self::InvalidArgument => "invalid database argument",
@@ -52,12 +52,12 @@ impl DbErrorKind {
         }
     }
 
-    pub(crate) const fn is_type_error(self) -> bool {
+    pub const fn is_type_error(self) -> bool {
         matches!(self, Self::InvalidType)
     }
 
     /// Stable, secret-free category for structured logs.
-    pub(crate) const fn category(self) -> &'static str {
+    pub const fn category(self) -> &'static str {
         match self {
             Self::InvalidType | Self::UnsupportedValue => "unsupported_value",
             Self::InvalidArgument => "invalid_argument",
@@ -81,24 +81,24 @@ impl DbErrorKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DbError {
+pub struct DbError {
     pub kind: DbErrorKind,
 }
 
 impl DbError {
-    pub(crate) const fn new(kind: DbErrorKind) -> Self {
+    pub const fn new(kind: DbErrorKind) -> Self {
         Self { kind }
     }
 
-    pub(crate) const fn message(&self) -> &'static str {
+    pub const fn message(&self) -> &'static str {
         self.kind.message()
     }
 
-    pub(crate) const fn is_type_error(&self) -> bool {
+    pub const fn is_type_error(&self) -> bool {
         self.kind.is_type_error()
     }
 
-    pub(crate) const fn category(&self) -> &'static str {
+    pub const fn category(&self) -> &'static str {
         self.kind.category()
     }
 }

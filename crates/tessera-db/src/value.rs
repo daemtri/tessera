@@ -6,12 +6,33 @@ use serde_json::{Map, Value as JsonValue};
 pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum DbValue {
+pub enum DbValue {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     Text(String),
+}
+
+/// Convert a typed database argument into the JSON scalar accepted by the
+/// existing query renderer, preserving full `i64` integers and rejecting
+/// non-finite floats.
+pub fn db_value_to_json_arg(value: &DbValue) -> Result<JsonValue, DbError> {
+    match value {
+        DbValue::Null => Ok(JsonValue::Null),
+        DbValue::Bool(flag) => Ok(JsonValue::Bool(*flag)),
+        DbValue::Int(integer) => Ok(JsonValue::from(*integer)),
+        DbValue::Float(float) => {
+            if float.is_finite() {
+                serde_json::Number::from_f64(*float)
+                    .map(JsonValue::Number)
+                    .ok_or_else(|| DbErrorKind::InvalidType.into())
+            } else {
+                Err(DbErrorKind::InvalidType.into())
+            }
+        }
+        DbValue::Text(text) => Ok(JsonValue::String(text.clone())),
+    }
 }
 
 impl DbValue {
@@ -47,19 +68,6 @@ impl DbValue {
         }
     }
 
-    pub(crate) fn to_json(&self) -> JsonValue {
-        match self {
-            Self::Null => JsonValue::Null,
-            Self::Bool(flag) => JsonValue::Bool(*flag),
-            Self::Int(value) => int_to_json(*value),
-            Self::Float(value) => float_to_json(*value),
-            Self::Text(value) => JsonValue::String(value.clone()),
-        }
-    }
-}
-
-pub(crate) fn from_json_scalar(value: &JsonValue) -> Result<DbValue, DbError> {
-    DbValue::from_json_scalar(value)
 }
 
 pub(crate) fn int_to_json(value: i64) -> JsonValue {
