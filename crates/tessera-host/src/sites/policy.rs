@@ -1,7 +1,7 @@
 use tessera_js::sites::SitesError;
 
 pub(crate) const MAX_PATH_SEGMENTS: usize = 8;
-const MAX_PATH_BYTES: usize = 256;
+pub(crate) const MAX_PATH_BYTES: usize = 256;
 const MAX_SITE_ID_BYTES: usize = 32;
 const MAX_SEGMENT_BYTES: usize = 128;
 

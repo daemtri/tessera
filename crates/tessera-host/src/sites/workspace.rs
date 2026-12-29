@@ -9,14 +9,14 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tessera_config::{DomainConfig, SiteEntryKind, load_site_config};
+use tessera_config::{DomainConfig, SiteConfig, SiteEntryKind, parse_site_config};
 use tessera_js::sites::SitesError;
 
 use super::policy::{
-    MAX_PATH_SEGMENTS, is_editable_file, is_valid_segment, validate_site_file_path,
+    MAX_PATH_BYTES, MAX_PATH_SEGMENTS, is_editable_file, is_valid_segment, validate_site_file_path,
     validate_site_id,
 };
-use super::{MAX_SITE_FILES, MAX_SITE_TOTAL_BYTES, MAX_TEXT_EDIT_BYTES};
+use super::{MAX_FILE_BYTES, MAX_SITE_FILES, MAX_SITE_TOTAL_BYTES, MAX_TEXT_EDIT_BYTES};
 
 pub(crate) struct UploadFile {
     pub(crate) size: u64,
@@ -61,7 +61,7 @@ impl SitesWorkspace {
     }
 
     pub(crate) fn list_sites(&self) -> Result<Value, SitesError> {
-        let (root_path, root) = self.open_root()?;
+        let root = self.open_root()?;
         let entries = root
             .entries()
             .map_err(|err| io_error("无法读取站点目录", err))?;
@@ -81,25 +81,26 @@ impl SitesWorkspace {
             if !file_type.is_dir() || file_type.is_symlink() {
                 continue;
             }
-            let site_path = root_path.join(name);
-            match load_site_config(&site_path) {
-                Ok(loaded) => {
-                    let entry_kind = entry_kind_str(loaded.entry);
-                    let config = loaded.config;
+            let loaded = root
+                .open_dir(name)
+                .map_err(|err| io_error("无法打开站点目录", err))
+                .and_then(|site| load_site_from_dir(name, &site));
+            match loaded {
+                Ok((config, entry, _)) => {
                     sites.push(json!({
                         "id": name,
                         "valid": true,
                         "base_url": config.base_url,
                         "default": config.default,
                         "domains": domains_json(&config.domains),
-                        "entry_kind": entry_kind,
+                        "entry_kind": entry_kind_str(entry),
                     }));
                 }
                 Err(err) => {
                     sites.push(json!({
                         "id": name,
                         "valid": false,
-                        "error": truncate_chars(&err.sanitized(), 200),
+                        "error": truncate_chars(&err.message, 200),
                     }));
                 }
             }
@@ -114,15 +115,9 @@ impl SitesWorkspace {
     }
 
     pub(crate) fn sites_get(&self, id: &str) -> Result<Value, SitesError> {
-        let (site_path, site) = self.open_site(id)?;
-        let bytes = read_regular_file(&site, &["site.toml"], None)?
-            .ok_or_else(|| SitesError::new("invalid_config", "缺少 site.toml"))?;
-        let revision = sha256_hex(&bytes);
-        let config_toml = String::from_utf8(bytes)
-            .map_err(|_| SitesError::new("invalid_config", "site.toml 不是有效 UTF-8"))?;
-        let loaded = load_site_config(&site_path).map_err(|err| {
-            SitesError::new("invalid_config", truncate_chars(&err.sanitized(), 200))
-        })?;
+        let site = self.open_site(id)?;
+        let (config, entry, config_toml) = load_site_from_dir(id, &site)?;
+        let revision = sha256_hex(config_toml.as_bytes());
         let raw_toml: toml::Value = toml::from_str(&config_toml)
             .map_err(|_| SitesError::new("invalid_config", "site.toml 解析失败"))?;
         let runtime_timeout = raw_toml
@@ -130,7 +125,6 @@ impl SitesWorkspace {
             .and_then(|value| value.as_str())
             .map(|value| Value::String(value.to_string()))
             .unwrap_or(Value::Null);
-        let config = loaded.config;
         let draft = json!({
             "base_url": config.base_url,
             "default": config.default,
@@ -142,13 +136,13 @@ impl SitesWorkspace {
             "id": id,
             "config_toml": config_toml,
             "revision": revision,
-            "entry_kind": entry_kind_str(loaded.entry),
+            "entry_kind": entry_kind_str(entry),
             "draft": draft,
         }))
     }
 
     pub(crate) fn files_list(&self, id: &str) -> Result<Value, SitesError> {
-        let (_, site) = self.open_site(id)?;
+        let site = self.open_site(id)?;
         let mut files = Vec::new();
         let mut total_bytes: usize = 0;
 
@@ -201,7 +195,7 @@ impl SitesWorkspace {
         if !is_editable_file(&normalized) {
             return Err(SitesError::new("invalid_argument", "文件不是可编辑文本"));
         }
-        let (_, site) = self.open_site(id)?;
+        let site = self.open_site(id)?;
         let segments: Vec<&str> = normalized.split('/').collect();
         let bytes = read_regular_file(&site, &segments, Some(MAX_TEXT_EDIT_BYTES))?
             .ok_or_else(|| SitesError::new("not_found", "文件不存在"))?;
@@ -215,7 +209,7 @@ impl SitesWorkspace {
         }))
     }
 
-    fn open_root(&self) -> Result<(PathBuf, Dir), SitesError> {
+    fn open_root(&self) -> Result<Dir, SitesError> {
         let root_path = std::fs::canonicalize(&self.sites_root).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
                 SitesError::new("not_found", "站点根目录不存在")
@@ -223,14 +217,13 @@ impl SitesWorkspace {
                 io_error("无法解析站点根目录", err)
             }
         })?;
-        let root = Dir::open_ambient_dir(&root_path, ambient_authority())
-            .map_err(|err| io_error("无法打开站点根目录", err))?;
-        Ok((root_path, root))
+        Dir::open_ambient_dir(&root_path, ambient_authority())
+            .map_err(|err| io_error("无法打开站点根目录", err))
     }
 
-    fn open_site(&self, id: &str) -> Result<(PathBuf, Dir), SitesError> {
+    fn open_site(&self, id: &str) -> Result<Dir, SitesError> {
         validate_site_id(id)?;
-        let (root_path, root) = self.open_root()?;
+        let root = self.open_root()?;
         let meta = match root.symlink_metadata(id) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -241,10 +234,58 @@ impl SitesWorkspace {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(invalid_path("站点目录必须是普通目录"));
         }
-        let site = root
-            .open_dir(id)
-            .map_err(|err| io_error("无法打开站点目录", err))?;
-        Ok((root_path.join(id), site))
+        root.open_dir(id)
+            .map_err(|err| io_error("无法打开站点目录", err))
+    }
+}
+
+fn load_site_from_dir(
+    id: &str,
+    site: &Dir,
+) -> Result<(SiteConfig, SiteEntryKind, String), SitesError> {
+    let bytes = read_regular_file(site, &["site.toml"], Some(MAX_FILE_BYTES))?
+        .ok_or_else(|| SitesError::new("invalid_config", "缺少 site.toml"))?;
+    let config_toml = String::from_utf8(bytes)
+        .map_err(|_| SitesError::new("invalid_config", "site.toml 不是有效 UTF-8"))?;
+    let entry = detect_entry_kind(site)?;
+    let config = parse_site_config(id, &config_toml, entry)
+        .map_err(|err| SitesError::new("invalid_config", truncate_chars(&err.sanitized(), 200)))?;
+    Ok((config, entry, config_toml))
+}
+
+fn detect_entry_kind(site: &Dir) -> Result<SiteEntryKind, SitesError> {
+    let mut has_js = false;
+    let mut has_wasm = false;
+    for (name, is_js) in [("index.js", true), ("index.wasm", false)] {
+        match site.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(invalid_path("路径中不允许符号链接"));
+                }
+                if !meta.is_file() {
+                    return Err(invalid_path("站点入口必须是普通文件"));
+                }
+                if is_js {
+                    has_js = true;
+                } else {
+                    has_wasm = true;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error("无法读取站点入口信息", err)),
+        }
+    }
+    match (has_js, has_wasm) {
+        (true, false) => Ok(SiteEntryKind::Js),
+        (false, true) => Ok(SiteEntryKind::Wasm),
+        (true, true) => Err(SitesError::new(
+            "invalid_config",
+            "index.js 与 index.wasm 不能同时存在，站点入口必须互斥",
+        )),
+        (false, false) => Err(SitesError::new(
+            "invalid_config",
+            "缺少站点入口文件：必须存在 index.js 或 index.wasm 之一",
+        )),
     }
 }
 
@@ -279,7 +320,7 @@ fn walk_site_dir(
                 let segments: Vec<&str> = rel.split('/').collect();
                 if segments.len() < MAX_PATH_SEGMENTS
                     && segments.iter().all(|segment| is_valid_segment(segment))
-                    && rel.len() < 256
+                    && rel.len() <= MAX_PATH_BYTES
                 {
                     let sub = entry
                         .open_dir()
@@ -599,6 +640,63 @@ mod tests {
         let error = broken["error"].as_str().unwrap();
         assert!(error.chars().count() <= 200);
         assert!(!error.contains("secret-dsn-value"));
+    }
+
+    #[test]
+    fn workspace_rejects_symlinked_config_and_entry_without_following() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let external = root.path().join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(
+            external.join("site.toml"),
+            "base_url = \"https://leaked.example.com\"\n[[domains]]\nhost = \"leaked.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(external.join("index.js"), INDEX_JS).unwrap();
+
+        let victim = sites_root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("index.js"), INDEX_JS).unwrap();
+        if !create_file_symlink(&external.join("site.toml"), &victim.join("site.toml")) {
+            return;
+        }
+
+        let workspace = SitesWorkspace::new(sites_root.clone(), root.path().join("data"));
+        let list = workspace.list_sites().unwrap();
+        let victim_entry = list["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|site| site["id"] == "victim")
+            .unwrap();
+        assert_eq!(victim_entry["valid"], false);
+        assert!(victim_entry.get("base_url").is_none());
+        assert!(!victim_entry["error"].as_str().unwrap().contains("leaked"));
+        let err = workspace.sites_get("victim").unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        assert!(!err.message.contains("leaked"));
+
+        let entrylink = sites_root.join("entrylink");
+        std::fs::create_dir_all(&entrylink).unwrap();
+        std::fs::write(
+            entrylink.join("site.toml"),
+            "base_url = \"https://entrylink.example.com\"\n[[domains]]\nhost = \"entrylink.example.com\"\n",
+        )
+        .unwrap();
+        if create_file_symlink(&external.join("index.js"), &entrylink.join("index.js")) {
+            let list = workspace.list_sites().unwrap();
+            let entry = list["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|site| site["id"] == "entrylink")
+                .unwrap();
+            assert_eq!(entry["valid"], false);
+            assert!(entry.get("base_url").is_none());
+            let err = workspace.sites_get("entrylink").unwrap_err();
+            assert_eq!(err.code, "invalid_path");
+        }
     }
 
     #[test]
