@@ -240,6 +240,23 @@ async fn tick_trap_and_timeout_rebuild_instance_and_continue() {
 }
 
 #[tokio::test]
+async fn stop_background_stops_ticks_while_http_requests_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = scheduler_runtime(dir.path(), 2000, Some(Duration::from_millis(100)));
+    wait_ticks(&runtime, 1, 3000).await;
+    runtime.stop_background();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let settled = ticks(&runtime).await.0;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let later = ticks(&runtime).await.0;
+    assert_eq!(
+        later, settled,
+        "ticks must stop after stop_background while HTTP requests still work"
+    );
+    runtime.shutdown();
+}
+
+#[tokio::test]
 async fn shutdown_stops_worker() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = scheduler_runtime(

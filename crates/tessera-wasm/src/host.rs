@@ -538,6 +538,7 @@ enum Command {
 struct Inner {
     site_id: String,
     shutdown: Arc<AtomicBool>,
+    ticks_enabled: Arc<AtomicBool>,
 }
 
 struct WasmHandle {
@@ -551,16 +552,22 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
     let (tx, rx) = mpsc::channel::<Command>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
     let shutdown = Arc::new(AtomicBool::new(false));
+    let ticks_enabled = Arc::new(AtomicBool::new(true));
+    let worker_ticks_enabled = ticks_enabled.clone();
     let thread_name = format!("tessera-wasm-{site_id}");
 
     std::thread::Builder::new()
         .name(thread_name)
-        .spawn(move || run_worker(config, mounts, rx, init_tx))
+        .spawn(move || run_worker(config, mounts, rx, init_tx, worker_ticks_enabled))
         .map_err(|err| WasmError::Runtime(format!("failed to spawn wasm worker: {err}")))?;
 
     match init_rx.recv() {
         Ok(Ok(())) => Ok(Arc::new(WasmHandle {
-            inner: Arc::new(Inner { site_id, shutdown }),
+            inner: Arc::new(Inner {
+                site_id,
+                shutdown,
+                ticks_enabled,
+            }),
             tx,
         })),
         Ok(Err(err)) => Err(err),
@@ -575,6 +582,7 @@ fn run_worker(
     mounts: Vec<ResolvedMount>,
     rx: mpsc::Receiver<Command>,
     init_tx: mpsc::SyncSender<Result<(), WasmError>>,
+    ticks_enabled: Arc<AtomicBool>,
 ) {
     let engine = match shared_engine() {
         Ok(engine) => engine,
@@ -665,17 +673,23 @@ fn run_worker(
     loop {
         if let Some(due) = next_tick {
             if Instant::now() >= due {
-                process_tick(
-                    &rt,
-                    &mut loaded,
-                    &config,
-                    &engine,
-                    &pre,
-                    &mounts,
-                    &databases,
-                );
-                next_tick =
-                    schedule_interval.map(|interval| Instant::now() + interval);
+                if ticks_enabled.load(Ordering::Acquire) {
+                    process_tick(
+                        &rt,
+                        &mut loaded,
+                        &config,
+                        &engine,
+                        &pre,
+                        &mounts,
+                        &databases,
+                    );
+                    next_tick =
+                        schedule_interval.map(|interval| Instant::now() + interval);
+                } else {
+                    // Background ticking was stopped (hot reload/retire): keep
+                    // serving draining requests but never tick again.
+                    next_tick = None;
+                }
                 continue;
             }
             let wait = due.saturating_duration_since(Instant::now());
@@ -894,6 +908,10 @@ impl SiteRuntime for WasmHandle {
     fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(Command::Shutdown);
+    }
+
+    fn stop_background(&self) {
+        self.inner.ticks_enabled.store(false, Ordering::Release);
     }
 }
 
