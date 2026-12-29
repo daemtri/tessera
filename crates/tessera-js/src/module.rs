@@ -146,6 +146,21 @@ impl HostState {
         }
         count
     }
+
+    /// Preemptive shutdown: cancel every operation token and release all
+    /// reserved HTTP slots without running any JS callbacks.
+    pub(crate) fn cancel_all_ops(&self) {
+        let tokens: Vec<CancellationToken> = std::mem::take(&mut *self.op_tokens.borrow_mut())
+            .into_values()
+            .collect();
+        self.op_deadlines.borrow_mut().clear();
+        self.http_requests.borrow_mut().clear();
+        self.http_inflight.set(0);
+        self.current_cancel.borrow_mut().take();
+        for token in tokens {
+            token.cancel();
+        }
+    }
 }
 
 /// Canonicalize the site directory, locate `index.js`, and read its source.

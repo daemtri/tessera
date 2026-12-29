@@ -957,6 +957,8 @@ pub(crate) struct JsEngine {
     timers: Vec<Timer>,
     proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
     active_ops: Rc<RefCell<BTreeSet<u64>>>,
+    shutdown: Arc<AtomicBool>,
+    timers_stopped: Arc<AtomicBool>,
 }
 
 enum JobRunOutcome {
@@ -1048,6 +1050,8 @@ impl JsEngine {
     pub(crate) fn load(
         config: JsConfig,
         event_tx: mpsc::Sender<WorkerEvent>,
+        shutdown: Arc<AtomicBool>,
+        timers_stopped: Arc<AtomicBool>,
     ) -> Result<Self, LoadError> {
         let (root, entry_path, source) = module::load_entry(&config.site_dir)?;
         let template_deadline = Instant::now() + config.runtime_timeout;
@@ -1077,6 +1081,8 @@ impl JsEngine {
             timers: Vec::new(),
             proxy_builder,
             active_ops,
+            shutdown,
+            timers_stopped,
         };
         engine.configure_limits();
 
@@ -1414,6 +1420,7 @@ impl JsEngine {
         ops: &BTreeMap<u64, Operation>,
         active_timer: Option<u64>,
         disconnected: bool,
+        timers_stopped: bool,
     ) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
         for op in ops.values() {
@@ -1427,6 +1434,7 @@ impl JsEngine {
             });
         }
         if !disconnected
+            && !timers_stopped
             && active_timer.is_none()
             && let Some(due) = self.timers.iter().map(|timer| timer.next_due).min()
         {
@@ -1442,6 +1450,17 @@ impl JsEngine {
         self.timers.iter().position(|timer| timer.next_due <= now)
     }
 
+    fn cleanup_on_shutdown(&mut self, ops: &mut BTreeMap<u64, Operation>) {
+        self.set_current_op(None);
+        if let Some(state) = self.context.get_data::<HostState>() {
+            state.cancel_all_ops();
+        }
+        self.active_ops.borrow_mut().clear();
+        // Dropping pending operations abandons JS state and drops reply senders
+        // so the host observes Unavailable instead of waiting for old JS.
+        ops.clear();
+    }
+
     pub(crate) fn run(mut self, rx: mpsc::Receiver<WorkerEvent>) {
         let mut next_op_id: u64 = 1;
         let mut ops: BTreeMap<u64, Operation> = BTreeMap::new();
@@ -1449,16 +1468,29 @@ impl JsEngine {
         let mut disconnected = false;
 
         loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                self.cleanup_on_shutdown(&mut ops);
+                break;
+            }
             self.advance_operations(&mut ops, &mut active_timer);
+            if self.shutdown.load(Ordering::Acquire) {
+                self.cleanup_on_shutdown(&mut ops);
+                break;
+            }
 
             if disconnected && ops.is_empty() {
                 break;
             }
 
             if !disconnected
+                && !self.timers_stopped.load(Ordering::Acquire)
                 && active_timer.is_none()
                 && let Some(timer_index) = self.next_due_timer_index(Instant::now())
             {
+                if self.shutdown.load(Ordering::Acquire) {
+                    self.cleanup_on_shutdown(&mut ops);
+                    break;
+                }
                 let op_id = next_op_id;
                 next_op_id += 1;
                 self.start_timer(op_id, timer_index, &mut ops, &mut active_timer);
@@ -1466,7 +1498,8 @@ impl JsEngine {
                 continue;
             }
 
-            let wake = self.next_wake(&ops, active_timer, disconnected);
+            let timers_stopped = self.timers_stopped.load(Ordering::Acquire);
+            let wake = self.next_wake(&ops, active_timer, disconnected, timers_stopped);
             if disconnected {
                 let Some(wake_at) = wake else {
                     break;
@@ -1503,6 +1536,10 @@ impl JsEngine {
             let Some(event) = event else {
                 continue;
             };
+            if self.shutdown.load(Ordering::Acquire) {
+                self.cleanup_on_shutdown(&mut ops);
+                break;
+            }
             match event {
                 WorkerEvent::Request { req, reply } => {
                     let op_id = next_op_id;
@@ -1514,14 +1551,9 @@ impl JsEngine {
                     self.handle_http_complete(&mut ops, &mut active_timer, completion);
                     self.set_current_op(None);
                 }
+                WorkerEvent::StopTimers => {}
                 WorkerEvent::Shutdown => {
-                    self.set_current_op(None);
-                    let op_ids: Vec<u64> = ops.keys().copied().collect();
-                    for op_id in op_ids {
-                        self.abandon_op(op_id);
-                    }
-                    ops.clear();
-                    self.active_ops.borrow_mut().clear();
+                    self.cleanup_on_shutdown(&mut ops);
                     break;
                 }
             }
@@ -2519,7 +2551,13 @@ mod tests {
 
     fn load_engine(dir: &Path, timeout_ms: u64) -> JsEngine {
         let (tx, _rx) = mpsc::channel::<WorkerEvent>();
-        JsEngine::load(test_config(dir, timeout_ms), tx).unwrap()
+        JsEngine::load(
+            test_config(dir, timeout_ms),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
     }
 
     fn run_request(engine: JsEngine, req: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError> {

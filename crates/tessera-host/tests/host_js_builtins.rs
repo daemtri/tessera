@@ -9,6 +9,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::any;
 use bytes::Bytes;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -202,4 +203,224 @@ app.get("/api/up", async function(ctx) {{
         "shutdown waited for slow upstream: {:?}",
         request_start.elapsed()
     );
+}
+
+#[tokio::test]
+async fn reload_stops_retired_runtime_timers_while_inflight_drains() {
+    let tick_hits = Arc::new(AtomicUsize::new(0));
+    let tick_hits_upstream = tick_hits.clone();
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let slow_hits_upstream = slow_hits.clone();
+    let slow_finished = Arc::new(AtomicUsize::new(0));
+    let slow_finished_upstream = slow_finished.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate_upstream = gate.clone();
+    let upstream = Router::new()
+        .route(
+            "/tick",
+            axum::routing::get(move || {
+                let hits = tick_hits_upstream.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "tick"
+                }
+            }),
+        )
+        .route(
+            "/slow",
+            axum::routing::get(move || {
+                let hits = slow_hits_upstream.clone();
+                let finished = slow_finished_upstream.clone();
+                let gate = gate_upstream.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _permit = gate.acquire_owned().await.unwrap();
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    "slow"
+                }
+            }),
+        );
+    let upstream_url = spawn_upstream(upstream).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let dir = sites.join("reload");
+    let toml = format!(
+        "id=\"reload\"\nbase_url=\"https://reload.example.com\"\nruntime_timeout=\"5s\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
+    );
+    let v1 = r#"
+var http = require("http");
+var base = app.settings.upstream;
+app.every(20, async function () {
+  try { await http.get(base + "/tick"); } catch (err) {}
+});
+app.get("/api/up", async function (ctx) {
+  var r = await http.get(base + "/slow");
+  return ctx.text(r.status, "v1:" + r.body);
+});
+"#;
+    let v2 = r#"
+app.get("/api/fast", function (ctx) { return ctx.text(200, "v2"); });
+"#;
+    write_site_with_toml(&dir, &toml, v1);
+    let host = tessera_host::build_host(host_config(root.path(), sites)).unwrap();
+    let app = host.router();
+
+    let slow_app = app.clone();
+    let inflight = tokio::spawn(async move {
+        get_text(&slow_app, "reload.example.com", "/api/up").await
+    });
+    wait_until(Duration::from_secs(3), || {
+        slow_hits.load(Ordering::SeqCst) >= 1 && tick_hits.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    std::fs::write(dir.join("index.js"), v2).unwrap();
+    wait_for_body(&app, "reload.example.com", "/api/fast", "v2").await;
+    // Allow any timer callback that was already in flight during the swap to
+    // finish, then verify no new ticks fire while the old request still drains.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let baseline = tick_hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        tick_hits.load(Ordering::SeqCst),
+        baseline,
+        "retired runtime timer must stop ticking after reload"
+    );
+    assert_eq!(
+        slow_finished.load(Ordering::SeqCst),
+        0,
+        "old slow request must still be draining during timer check"
+    );
+
+    gate.add_permits(1);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(2), inflight)
+        .await
+        .expect("old in-flight request timed out")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "v1:slow");
+    wait_until(Duration::from_secs(1), || {
+        slow_finished.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        tick_hits.load(Ordering::SeqCst),
+        baseline,
+        "retired runtime timer must remain stopped after drain"
+    );
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_retired_runtime_inflight_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = accepted.clone();
+    let closed_srv = closed.clone();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let accepted_srv = accepted_srv.clone();
+            let closed_srv = closed_srv.clone();
+            tokio::spawn(async move {
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let mut request = Vec::new();
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) => {
+                            closed_srv.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        Ok(n) => {
+                            request.extend_from_slice(&buf[..n]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            closed_srv.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                }
+                // Hold the response open and observe the client closing the
+                // connection when the retired runtime's op is cancelled.
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) => {
+                            closed_srv.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            closed_srv.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let upstream_url = format!("http://{addr}");
+
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    let dir = sites.join("reload");
+    let toml = format!(
+        "id=\"reload\"\nbase_url=\"https://reload.example.com\"\nruntime_timeout=\"5s\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
+    );
+    let v1 = r#"
+var http = require("http");
+app.get("/api/slow", async function (ctx) {
+  var r = await http.get(app.settings.upstream + "/slow");
+  return ctx.text(r.status, "v1:" + r.body);
+});
+"#;
+    let v2 = r#"
+app.get("/api/fast", function (ctx) { return ctx.text(200, "v2"); });
+"#;
+    write_site_with_toml(&dir, &toml, v1);
+    let host = tessera_host::build_host(host_config(root.path(), sites)).unwrap();
+    let app = host.router();
+
+    let slow_app = app.clone();
+    let inflight = tokio::spawn(async move {
+        get_text(&slow_app, "reload.example.com", "/api/slow").await
+    });
+    wait_until(Duration::from_secs(3), || {
+        accepted.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    std::fs::write(dir.join("index.js"), v2).unwrap();
+    wait_for_body(&app, "reload.example.com", "/api/fast", "v2").await;
+    assert!(
+        !inflight.is_finished(),
+        "old runtime request should still be draining after reload"
+    );
+
+    let shutdown_start = Instant::now();
+    host.shutdown();
+    let (status, _body) = tokio::time::timeout(Duration::from_secs(1), inflight)
+        .await
+        .expect("retired runtime request did not finish promptly on shutdown")
+        .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        shutdown_start.elapsed() < Duration::from_millis(500),
+        "shutdown waited for retired runtime request: {:?}",
+        shutdown_start.elapsed()
+    );
+    wait_until(Duration::from_secs(2), || {
+        closed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    upstream_task.abort();
 }

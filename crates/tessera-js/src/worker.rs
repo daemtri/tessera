@@ -25,12 +25,14 @@ pub(crate) enum WorkerEvent {
         reply: oneshot::Sender<Result<RuntimeResponse, RuntimeError>>,
     },
     HttpComplete(HttpCompletion),
+    StopTimers,
     Shutdown,
 }
 
 struct Inner {
     site_id: String,
     shutdown: Arc<AtomicBool>,
+    timers_stopped: Arc<AtomicBool>,
 }
 
 pub(crate) struct JsHandle {
@@ -42,6 +44,7 @@ pub(crate) struct JsHandle {
 impl JsHandle {
     fn request_shutdown(&self) {
         self.proxy_table.stop_health();
+        self.inner.timers_stopped.store(true, Ordering::Release);
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(WorkerEvent::Shutdown);
     }
@@ -61,12 +64,20 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<Arc<ProxyTable>, JsError>>(1);
     let thread_name = format!("tessera-js-{site_id}");
     let shutdown = Arc::new(AtomicBool::new(false));
+    let timers_stopped = Arc::new(AtomicBool::new(false));
     let engine_tx = tx.clone();
+    let engine_shutdown = shutdown.clone();
+    let engine_timers_stopped = timers_stopped.clone();
 
     std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            let engine = match JsEngine::load(config, engine_tx) {
+            let engine = match JsEngine::load(
+                config,
+                engine_tx,
+                engine_shutdown,
+                engine_timers_stopped,
+            ) {
                 Ok(mut engine) => {
                     let proxy_table = engine.take_proxy_table();
                     let _ = init_tx.send(Ok(proxy_table));
@@ -83,7 +94,11 @@ pub(crate) fn spawn(config: JsConfig) -> Result<Arc<dyn SiteRuntime>, JsError> {
 
     match init_rx.recv() {
         Ok(Ok(proxy_table)) => {
-            let inner = Arc::new(Inner { site_id, shutdown });
+            let inner = Arc::new(Inner {
+                site_id,
+                shutdown,
+                timers_stopped,
+            });
             Ok(Arc::new(JsHandle {
                 inner,
                 tx,
@@ -135,5 +150,7 @@ impl SiteRuntime for JsHandle {
 
     fn stop_background(&self) {
         self.proxy_table.stop_health();
+        self.inner.timers_stopped.store(true, Ordering::Release);
+        let _ = self.tx.send(WorkerEvent::StopTimers);
     }
 }

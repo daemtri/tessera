@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -89,6 +89,16 @@ struct RegistryState {
     slots: BTreeMap<String, Arc<SiteSlot>>,
     hosts: HashMap<String, Arc<SiteSlot>>,
     default_slot: Option<Arc<SiteSlot>>,
+    /// Retired runtimes still draining in-flight requests while their lease is
+    /// kept alive by router tasks; tracked so host shutdown can cancel them.
+    retired: Vec<Weak<RuntimeLease>>,
+}
+
+impl RegistryState {
+    fn track_retired(&mut self, lease: &Arc<RuntimeLease>) {
+        self.retired.retain(|weak| weak.strong_count() > 0);
+        self.retired.push(Arc::downgrade(lease));
+    }
 }
 
 struct Assignment {
@@ -266,6 +276,7 @@ impl SiteRegistry {
             slots,
             hosts,
             default_slot,
+            retired: Vec::new(),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             registry.attach_runtime_handle(handle);
@@ -325,14 +336,22 @@ impl SiteRegistry {
             return;
         }
         let _ = self.shutdown_tx.send(true);
-        let slots: Vec<Arc<SiteSlot>> = {
-            let state = read_lock(&self.state);
-            state.slots.values().cloned().collect()
+        let (slots, retired): (Vec<Arc<SiteSlot>>, Vec<Arc<RuntimeLease>>) = {
+            let mut state = write_lock(&self.state);
+            let slots = state.slots.values().cloned().collect();
+            let retired = std::mem::take(&mut state.retired)
+                .into_iter()
+                .filter_map(|weak| weak.upgrade())
+                .collect();
+            (slots, retired)
         };
         for slot in slots {
             if let Some(runtime) = &slot.runtime {
                 runtime.shutdown();
             }
+        }
+        for lease in retired {
+            lease.shutdown();
         }
     }
 
@@ -594,6 +613,9 @@ impl SiteRegistry {
                 self.clear_failure(site_name);
                 return;
             };
+            if let Some(runtime) = &removed.runtime {
+                state.track_retired(runtime);
+            }
             let (hosts, default_slot) = build_routing(&state.slots);
             state.hosts = hosts;
             state.default_slot = default_slot;
@@ -642,6 +664,17 @@ impl SiteRegistry {
             let old = std::mem::replace(&mut state.slots, new_slots.clone());
             state.hosts = hosts;
             state.default_slot = default_slot;
+            for (key, old_slot) in &old {
+                if new_slots
+                    .get(key)
+                    .is_some_and(|new_slot| Arc::ptr_eq(new_slot, old_slot))
+                {
+                    continue;
+                }
+                if let Some(runtime) = &old_slot.runtime {
+                    state.track_retired(runtime);
+                }
+            }
             old
         };
         let mut retired = Vec::new();
@@ -1119,6 +1152,7 @@ mod tests {
                 slots,
                 hosts,
                 default_slot,
+                retired: Vec::new(),
             }),
             reload_lock: Mutex::new(()),
             failures: Mutex::new(HashMap::new()),
