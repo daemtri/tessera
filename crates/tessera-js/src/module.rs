@@ -14,6 +14,7 @@ use tessera_db::DatabaseManager;
 use tessera_proxy::ProxyTableBuilder;
 use tokio_util::sync::CancellationToken;
 use crate::response::truncate_chars;
+use crate::sites::SitesCapability;
 use crate::worker::WorkerEvent;
 use crate::JsError;
 
@@ -32,6 +33,7 @@ pub(crate) struct HostState {
     pub(crate) phase: Cell<Phase>,
     pub(crate) route: RefCell<String>,
     pub(crate) db: Option<Arc<DatabaseManager>>,
+    pub(crate) sites: Option<Arc<dyn SitesCapability>>,
     pub(crate) proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
     pub(crate) current_op: Cell<Option<u64>>,
     /// Cancellation token of `current_op`, synchronized by the single
@@ -63,6 +65,7 @@ impl HostState {
         site_dir: PathBuf,
         phase: Phase,
         db: Option<Arc<DatabaseManager>>,
+        sites: Option<Arc<dyn SitesCapability>>,
         proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
         event_tx: mpsc::Sender<WorkerEvent>,
     ) -> Self {
@@ -72,6 +75,7 @@ impl HostState {
             phase: Cell::new(phase),
             route: RefCell::new(String::new()),
             db,
+            sites,
             proxy_builder,
             current_op: Cell::new(None),
             current_cancel: RefCell::new(None),

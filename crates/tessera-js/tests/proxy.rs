@@ -22,6 +22,7 @@ fn spawn_site(
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,
         databases: BTreeMap::new(),
+        sites: None,
     };
     (dir, spawn_js_runtime(config))
 }
@@ -75,6 +76,7 @@ fn accepts_frozen_settings_proxy_config() {
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,
         databases: BTreeMap::new(),
+        sites: None,
     })
     .expect("frozen settings proxy");
     let table = runtime.proxy_table().expect("proxy table");

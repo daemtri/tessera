@@ -1105,6 +1105,7 @@ fn spawn_slot_runtime(
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
                 databases,
+                sites: None,
             };
             spawn_js_runtime(js_config)
                 .map_err(|err| SpawnFailure::Js(truncate_chars(&err.to_string(), 300)))

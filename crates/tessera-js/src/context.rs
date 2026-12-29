@@ -1881,6 +1881,7 @@ impl JsEngine {
             root.clone(),
             Phase::Loading,
             db_manager,
+            engine.config.sites.clone(),
             engine.proxy_builder.clone(),
             event_tx,
         ));
@@ -3454,6 +3455,7 @@ mod tests {
             max_request_body: 1 << 20,
             max_response_body: 16 << 20,
             databases: Default::default(),
+            sites: None,
         }
     }
 

@@ -18,6 +18,7 @@ pub fn cfg(dir: &std::path::Path, timeout_ms: u64) -> JsConfig {
         max_request_body: 1 << 20,
         max_response_body: 16 << 20,
         databases: BTreeMap::new(),
+        sites: None,
     }
 }
 

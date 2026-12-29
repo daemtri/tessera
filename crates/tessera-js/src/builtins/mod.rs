@@ -6,6 +6,7 @@ pub(crate) mod hash;
 pub(crate) mod http;
 pub(crate) mod http_client;
 pub(crate) mod jwt;
+pub(crate) mod sites;
 pub(crate) mod url;
 
 use boa_engine::native_function::NativeFunctionPointer;
@@ -36,6 +37,15 @@ pub(crate) fn load(name: &str, context: &mut Context) -> JsResult<JsValue> {
         "http" => http::build(context),
         "jwt" => jwt::build(context),
         "url" => url::build(context),
+        "sites" => {
+            let capability = context
+                .get_data::<crate::module::HostState>()
+                .and_then(|state| state.sites.clone());
+            match capability {
+                Some(capability) => sites::build(context, capability),
+                None => Err(error("unknown builtin module")),
+            }
+        }
         _ => Err(error("unknown builtin module")),
     }
 }

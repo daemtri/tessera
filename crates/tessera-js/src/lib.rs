@@ -7,6 +7,7 @@ mod db;
 mod module;
 mod response;
 mod runtime;
+pub mod sites;
 mod timer;
 mod worker;
 
@@ -23,7 +24,7 @@ pub use check::check_js_syntax;
 pub use tessera_db::DatabaseConfig as JsDatabaseConfig;
 
 /// Configuration for a JavaScript site runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JsConfig {
     pub site_id: String,
     pub site_dir: PathBuf,
@@ -34,6 +35,24 @@ pub struct JsConfig {
     pub max_request_body: usize,
     pub max_response_body: usize,
     pub databases: BTreeMap<String, JsDatabaseConfig>,
+    pub sites: Option<Arc<dyn crate::sites::SitesCapability>>,
+}
+
+impl std::fmt::Debug for JsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsConfig")
+            .field("site_id", &self.site_id)
+            .field("site_dir", &self.site_dir)
+            .field("base_url", &self.base_url)
+            .field("asset_version", &self.asset_version)
+            .field("settings", &self.settings)
+            .field("runtime_timeout", &self.runtime_timeout)
+            .field("max_request_body", &self.max_request_body)
+            .field("max_response_body", &self.max_response_body)
+            .field("databases", &self.databases)
+            .field("sites", &self.sites.as_ref().map(|_| "<capability>"))
+            .finish()
+    }
 }
 
 /// Errors returned while creating a JavaScript site runtime.
