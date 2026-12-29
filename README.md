@@ -33,7 +33,6 @@ cargo build --release --locked
 `sites/hello/site.toml`：
 
 ```toml
-id = "hello"
 base_url = "http://hello.example.com"
 default = true
 
@@ -114,10 +113,10 @@ directory = ""         # 留空使用 Let's Encrypt 生产环境
 
 ### 站点配置 `site.toml`
 
-使用扁平格式，旧式 `[site]` 嵌套写法会直接报错：
+使用扁平格式，站点 ID 直接取自站点目录名（`sites/<id>/site.toml`），`site.toml` 中不再写 `id` 字段；旧式 `[site]` 嵌套写法或出现 `id` 字段会直接报错：
 
 ```toml
-id = "demo"                 # 必须与站点目录名一致
+# 站点 ID 自动取目录名（如 sites/demo/ → demo），无需在配置中声明
 base_url = "https://demo.example.com"
 default = false             # 未知 Host 的兜底站点；全局最多一个 true
 runtime_timeout = "2s"      # 处理器/定时任务/实例调用超时，10ms–10m
@@ -140,7 +139,7 @@ default = true
 # conn_max_idle_time = "5m" # 默认 5m
 ```
 
-- 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须被 `domains` 中的精确域或单层通配域覆盖。
+- 必填字段为 `base_url` 和至少一个 `[[domains]]`；站点 ID 自动取站点目录名（目录名需匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`），配置中出现顶层 `id` 字段会报错。`base_url` 的主机必须被 `domains` 中的精确域或单层通配域覆盖。
 - `[[domains]].host` 支持最左侧单层通配符 `*.<base>`（例如 `*.example.com`）。通配符只匹配一个 label：`a.example.com` 命中 `*.example.com`，`example.com` 与 `a.b.example.com` 不命中。匹配优先级为精确 Host > 单层通配符 > `default`；不同站点间精确域重复或通配域重复视为冲突（目录名排序先到先得），精确域可与其他站点的通配域共存且精确优先。泛域名绑定证书分组时作为 SAN 写入，需 DNS-01 验证。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
 - `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），Wasm 站点通过 `tessera:database@0.1.0` 复用同一套 `tessera-db` 运行时；详见下方“数据库 app.db”和“Wasm 站点数据库”。
@@ -219,7 +218,7 @@ tessera --version
 
 `check` 不启动监听、不访问网络、不执行站点脚本、不签发证书，只校验：
 
-- `config.toml` 与站点 `site.toml`（字段、范围、入口互斥、`id` 与目录名一致）；
+- `config.toml` 与站点 `site.toml`（字段、范围、入口互斥、目录名符合站点 ID 规则，且不再接受 `id` 字段）；
 - 模板文件可解析、JS 语法可编译、Wasm Component 可编译且导出符合 ABI；
 - 多站点扫描时额外校验全局证书规则：每个存在 `aliyun-alb` 目标的 ALB listener 必须恰好一个 `default = true`（`local` 不参与）；`--site` 单站点模式只校验站点自身配置，不判断跨站点 listener 规则。
 

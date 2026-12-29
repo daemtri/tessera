@@ -129,7 +129,7 @@ async fn js_http_reload_switches_new_requests_and_drains_inflight() {
     let sites = root.path().join("sites");
     let dir = sites.join("reload");
     let toml = format!(
-        "id=\"reload\"\nbase_url=\"https://reload.example.com\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
+        "base_url=\"https://reload.example.com\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
     );
     let source_for = |prefix: &str| {
         format!(
@@ -246,7 +246,7 @@ async fn reload_stops_retired_runtime_timers_while_inflight_drains() {
     let sites = root.path().join("sites");
     let dir = sites.join("reload");
     let toml = format!(
-        "id=\"reload\"\nbase_url=\"https://reload.example.com\"\nruntime_timeout=\"5s\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
+        "base_url=\"https://reload.example.com\"\nruntime_timeout=\"5s\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
     );
     let v1 = r#"
 var http = require("http");
@@ -374,7 +374,7 @@ async fn shutdown_cancels_retired_runtime_inflight_request() {
     let sites = root.path().join("sites");
     let dir = sites.join("reload");
     let toml = format!(
-        "id=\"reload\"\nbase_url=\"https://reload.example.com\"\nruntime_timeout=\"5s\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
+        "base_url=\"https://reload.example.com\"\nruntime_timeout=\"5s\"\n[settings]\nupstream=\"{upstream_url}\"\n[[domains]]\nhost=\"reload.example.com\"\n"
     );
     let v1 = r#"
 var http = require("http");

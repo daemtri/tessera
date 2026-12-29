@@ -45,7 +45,7 @@ fn write_site_with_toml(dir: &Path, toml: &str, source: &str) {
 
 fn write_site(dir: &Path, id: &str, source: &str) {
     let toml = format!(
-        "id=\"{id}\"\nbase_url=\"https://{id}.example.com\"\n[[domains]]\nhost=\"{id}.example.com\"\n"
+        "base_url=\"https://{id}.example.com\"\n[[domains]]\nhost=\"{id}.example.com\"\n"
     );
     write_site_with_toml(dir, &toml, source);
 }
@@ -219,7 +219,7 @@ async fn proxy_bypasses_js_timeout_and_blocking() {
     let source = format!(
         r#"app.proxy("/api", {{ upstreams: ["{upstream_url}"] }});"#
     );
-    let toml = "id=\"slow\"\nbase_url=\"https://slow.example.com\"\nruntime_timeout=\"50ms\"\n[[domains]]\nhost=\"slow.example.com\"\n";
+    let toml = "base_url=\"https://slow.example.com\"\nruntime_timeout=\"50ms\"\n[[domains]]\nhost=\"slow.example.com\"\n";
     write_site_with_toml(&dir, toml, &source);
     let host = tessera_host::build_host(host_config(root.path(), sites)).unwrap();
     let app = host.router();
@@ -239,7 +239,7 @@ app.get("/block", function () {{ while (true) {{}} }});
 app.proxy("/api", {{ upstreams: ["{upstream_url}"] }});
 "#
     );
-    let toml = "id=\"blocked\"\nbase_url=\"https://blocked.example.com\"\nruntime_timeout=\"250ms\"\n[[domains]]\nhost=\"blocked.example.com\"\n";
+    let toml = "base_url=\"https://blocked.example.com\"\nruntime_timeout=\"250ms\"\n[[domains]]\nhost=\"blocked.example.com\"\n";
     write_site_with_toml(&dir, toml, &source);
     let host = tessera_host::build_host(host_config(root.path(), sites)).unwrap();
     let app = host.router();

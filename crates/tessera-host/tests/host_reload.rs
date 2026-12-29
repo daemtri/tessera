@@ -85,7 +85,7 @@ async fn reloads_js_site_keeps_old_on_syntax_error_and_recovers() {
     let dir = sites.join("app");
     write_site(
         &dir,
-        "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+        "base_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
         br#"app.get("/api/ver", function(){ return "v1"; });"#,
     );
 
@@ -137,7 +137,7 @@ async fn reloads_lib_and_public_changes() {
     std::fs::write(dir.join("public/app.js"), b"aaa").unwrap();
     std::fs::write(
         dir.join("site.toml"),
-        "id=\"mods\"\nbase_url=\"https://mods.example.com\"\n[[domains]]\nhost=\"mods.example.com\"\n",
+        "base_url=\"https://mods.example.com\"\n[[domains]]\nhost=\"mods.example.com\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -183,7 +183,7 @@ async fn site_toml_domain_change_adds_host_and_keeps_old_host() {
     let dir = sites.join("cfg");
     write_site(
         &dir,
-        "id=\"cfg\"\nbase_url=\"https://old.example.com\"\n[[domains]]\nhost=\"old.example.com\"\n",
+        "base_url=\"https://old.example.com\"\n[[domains]]\nhost=\"old.example.com\"\n",
         br#"app.get("/", function(){ return "cfg"; });"#,
     );
 
@@ -196,7 +196,7 @@ async fn site_toml_domain_change_adds_host_and_keeps_old_host() {
 
     std::fs::write(
         dir.join("site.toml"),
-        "id=\"cfg\"\nbase_url=\"https://old.example.com\"\n[[domains]]\nhost=\"old.example.com\"\n[[domains]]\nhost=\"new.example.com\"\n",
+        "base_url=\"https://old.example.com\"\n[[domains]]\nhost=\"old.example.com\"\n[[domains]]\nhost=\"new.example.com\"\n",
     )
     .unwrap();
     assert!(
@@ -218,13 +218,13 @@ async fn deleting_site_dir_or_site_toml_stops_routes() {
     let dir = sites.join("del");
     write_site(
         &dir,
-        "id=\"del\"\nbase_url=\"https://del.example.com\"\n[[domains]]\nhost=\"del.example.com\"\n",
+        "base_url=\"https://del.example.com\"\n[[domains]]\nhost=\"del.example.com\"\n",
         br#"app.get("/", function(){ return "alive"; });"#,
     );
     let toml_dir = sites.join("tomlonly");
     write_site(
         &toml_dir,
-        "id=\"tomlonly\"\nbase_url=\"https://toml.example.com\"\n[[domains]]\nhost=\"toml.example.com\"\n",
+        "base_url=\"https://toml.example.com\"\n[[domains]]\nhost=\"toml.example.com\"\n",
         br#"app.get("/", function(){ return "toml"; });"#,
     );
 
@@ -277,7 +277,7 @@ async fn unknown_host_rescan_discovers_new_site_directory() {
     let late = sites.join("late");
     write_site(
         &late,
-        "id=\"late\"\nbase_url=\"https://late.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
+        "base_url=\"https://late.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
         br#"app.get("/", function(){ return "late"; });"#,
     );
     assert!(
@@ -289,7 +289,7 @@ async fn unknown_host_rescan_discovers_new_site_directory() {
     let zdup = sites.join("zdup");
     write_site(
         &zdup,
-        "id=\"zdup\"\nbase_url=\"https://zdup.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
+        "base_url=\"https://zdup.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
         br#"app.get("/", function(){ return "dup"; });"#,
     );
     tokio::time::sleep(Duration::from_millis(300)).await;

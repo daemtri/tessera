@@ -165,15 +165,23 @@ fn duration_parsing() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn site_requires_exactly_one_entry_and_matching_dir_id() {
+fn site_requires_exactly_one_entry_and_derives_id_from_dir_name() {
     let dir = tempfile::tempdir().unwrap();
     assert!(detect_site_entry(dir.path()).is_err());
     std::fs::write(dir.path().join("index.js"), "").unwrap();
     assert_eq!(detect_site_entry(dir.path()).unwrap(), SiteEntryKind::Js);
     std::fs::write(dir.path().join("index.wasm"), b"\0asm").unwrap();
     assert!(detect_site_entry(dir.path()).is_err());
-    let source = "id = \"other\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n";
-    assert!(parse_site_config("demo", source, SiteEntryKind::Js).is_err());
+
+    let source = "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n";
+    let cfg = parse_site_config("demo", source, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.id, "demo");
+    assert!(parse_site_config("Demo", source, SiteEntryKind::Js).is_err());
+    assert!(parse_site_config("", source, SiteEntryKind::Js).is_err());
+
+    let with_id = "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n";
+    let err = parse_site_config("demo", with_id, SiteEntryKind::Js).unwrap_err();
+    assert!(err.to_string().contains("id"), "{err}");
 }
 
 #[test]
@@ -199,7 +207,6 @@ fn flat_site_config_parses_wasm_settings_and_flattening() {
     std::fs::write(
         site_dir.join("site.toml"),
         r#"
-id = "demo"
 base_url = "https://demo.example.com"
 runtime_timeout = "1500ms"
 [settings]
@@ -251,7 +258,7 @@ dsn = "file:data/app.db"
 
 #[test]
 fn wasm_tables_rejected_on_js_site_and_duration_limits_enforced() {
-    let src = "id = \"demo\"\nbase_url = \"http://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n[wasm.env]\nA = \"b\"\n";
+    let src = "base_url = \"http://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n[wasm.env]\nA = \"b\"\n";
     assert!(parse_site_config("demo", src, SiteEntryKind::Js).is_err());
     assert!(parse_duration("2s").unwrap() == std::time::Duration::from_secs(2));
     assert!(parse_duration("1m30s").unwrap() == std::time::Duration::from_secs(90));
@@ -264,7 +271,7 @@ fn wasm_tables_rejected_on_js_site_and_duration_limits_enforced() {
 fn sanitized_errors_hide_toml_and_url_secrets_and_expose_safe_reasons() {
     // TOML/serde type-mismatch messages can echo offending values; sanitized
     // output and Display must only expose a safe category/position.
-    let mismatched = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T@db/app\"\n";
+    let mismatched = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T@db/app\"\n";
     let err = parse_site_config("demo", mismatched, SiteEntryKind::Js).unwrap_err();
     let sanitized = err.sanitized();
     assert!(sanitized.contains("TOML"), "{sanitized}");
@@ -310,7 +317,6 @@ fn sanitized_errors_hide_toml_and_url_secrets_and_expose_safe_reasons() {
 #[test]
 fn site_basic_fields_validation_and_normalization() {
     let source = r#"
-id = "demo"
 base_url = "https://Demo.Example.com/"
 default = true
 [[domains]]
@@ -329,11 +335,11 @@ host = "Demo.Example.com."
     assert!(cfg.databases.is_empty());
     assert!(cfg.wasm.is_none());
 
-    // Missing id / base_url / domains.
+    // Missing base_url / domains.
     assert!(
         parse_site_config(
             "demo",
-            "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n",
+            "[[domains]]\nhost = \"x.example.com\"\n",
             SiteEntryKind::Js
         )
         .is_err()
@@ -341,33 +347,20 @@ host = "Demo.Example.com."
     assert!(
         parse_site_config(
             "demo",
-            "id = \"demo\"\n[[domains]]\nhost = \"x.example.com\"\n",
-            SiteEntryKind::Js
-        )
-        .is_err()
-    );
-    assert!(
-        parse_site_config(
-            "demo",
-            "id = \"demo\"\nbase_url = \"http://x.example.com\"\n",
+            "base_url = \"http://x.example.com\"\n",
             SiteEntryKind::Js
         )
         .is_err()
     );
 
-    // id format and mismatch.
-    assert!(parse_site_config(
-        "demo",
-        "id = \"Demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n",
-        SiteEntryKind::Js
-    )
-    .is_err());
-    assert!(parse_site_config(
-        "demo",
-        "id = \"other\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n",
-        SiteEntryKind::Js
-    )
-    .is_err());
+    // Top-level id is no longer allowed; id always comes from the directory name.
+    for id in ["demo", "other", "Demo"] {
+        let src = format!(
+            "id = \"{id}\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n"
+        );
+        let err = parse_site_config("demo", &src, SiteEntryKind::Js).unwrap_err();
+        assert!(err.to_string().contains("id"), "id={id}: {err}");
+    }
 
     // Old nested [site] format is rejected with a useful hint.
     let err = parse_site_config(
@@ -381,7 +374,7 @@ host = "Demo.Example.com."
     // Legacy [database] is rejected.
     assert!(parse_site_config(
         "demo",
-        "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n[database]\ndriver = \"sqlite\"\ndsn = \"x\"\n",
+        "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n[database]\ndriver = \"sqlite\"\ndsn = \"x\"\n",
         SiteEntryKind::Js
     )
     .is_err());
@@ -393,10 +386,10 @@ host = "Demo.Example.com."
     ] {
         let src = if bad.starts_with("unknown") {
             format!(
-                "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n{bad}"
+                "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n{bad}"
             )
         } else {
-            format!("id = \"demo\"\nbase_url = \"http://x.example.com\"\n{bad}")
+            format!("base_url = \"http://x.example.com\"\n{bad}")
         };
         assert!(parse_site_config("demo", &src, SiteEntryKind::Js).is_err());
     }
@@ -404,7 +397,7 @@ host = "Demo.Example.com."
 
 #[test]
 fn site_base_url_and_domain_rules() {
-    let base = "id = \"demo\"\nbase_url = \"{}\"\n[[domains]]\nhost = \"{}\"\n";
+    let base = "base_url = \"{}\"\n[[domains]]\nhost = \"{}\"\n";
     for (url, host) in [
         ("ftp://x.example.com", "x.example.com"),
         ("http://x.example.com/path?q=1", "x.example.com"),
@@ -430,7 +423,7 @@ fn site_base_url_and_domain_rules() {
         "bad_host.example.com",
     ] {
         let src = format!(
-            "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n"
+            "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n"
         );
         assert!(
             parse_site_config("demo", &src, SiteEntryKind::Js).is_err(),
@@ -438,20 +431,19 @@ fn site_base_url_and_domain_rules() {
         );
     }
     // Duplicate host.
-    let dup = "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n[[domains]]\nhost = \"X.example.com.\"\n";
+    let dup = "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n[[domains]]\nhost = \"X.example.com.\"\n";
     assert!(parse_site_config("demo", dup, SiteEntryKind::Js).is_err());
     // Non-empty certificate reference must exist.
-    let missing_cert = "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\ncertificate = \"nope\"\n";
+    let missing_cert = "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\ncertificate = \"nope\"\n";
     assert!(parse_site_config("demo", missing_cert, SiteEntryKind::Js).is_err());
     // Empty certificate reference is rejected.
-    let empty_cert = "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\ncertificate = \"\"\n";
+    let empty_cert = "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\ncertificate = \"\"\n";
     assert!(parse_site_config("demo", empty_cert, SiteEntryKind::Js).is_err());
 }
 
 #[test]
 fn site_domains_allow_single_label_wildcards() {
     let valid = r#"
-id = "demo"
 base_url = "https://s.example.com"
 [[domains]]
 host = "s.example.com"
@@ -464,7 +456,6 @@ host = "*.example.com"
 
     // Wildcard alone covers a single-label base_url host.
     let wildcard_only = r#"
-id = "demo"
 base_url = "https://s.example.com"
 [[domains]]
 host = "*.example.com"
@@ -473,7 +464,6 @@ host = "*.example.com"
 
     // Wildcard does not cover the root domain.
     let root = r#"
-id = "demo"
 base_url = "https://example.com"
 [[domains]]
 host = "*.example.com"
@@ -482,7 +472,6 @@ host = "*.example.com"
 
     // Wildcard does not cover a multi-label host.
     let deep = r#"
-id = "demo"
 base_url = "https://a.b.example.com"
 [[domains]]
 host = "*.example.com"
@@ -491,7 +480,6 @@ host = "*.example.com"
 
     // Root + wildcard may coexist.
     let both = r#"
-id = "demo"
 base_url = "https://example.com"
 [[domains]]
 host = "example.com"
@@ -512,7 +500,7 @@ host = "*.example.com"
         "*.example.com/path",
     ] {
         let src = format!(
-            "id = \"demo\"\nbase_url = \"https://s.example.com\"\n[[domains]]\nhost = \"s.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n"
+            "base_url = \"https://s.example.com\"\n[[domains]]\nhost = \"s.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n"
         );
         assert!(
             parse_site_config("demo", &src, SiteEntryKind::Js).is_err(),
@@ -521,13 +509,13 @@ host = "*.example.com"
     }
 
     // Duplicate wildcard (case/trailing-dot normalized) is rejected.
-    let dup = "id = \"demo\"\nbase_url = \"https://s.example.com\"\n[[domains]]\nhost = \"*.example.com\"\n[[domains]]\nhost = \"*.EXAMPLE.com.\"\n";
+    let dup = "base_url = \"https://s.example.com\"\n[[domains]]\nhost = \"*.example.com\"\n[[domains]]\nhost = \"*.EXAMPLE.com.\"\n";
     assert!(parse_site_config("demo", dup, SiteEntryKind::Js).is_err());
 }
 
 #[test]
 fn wasm_schedule_interval_validation() {
-    let base = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
     assert_eq!(cfg.wasm.unwrap().schedule_interval, None);
@@ -562,7 +550,7 @@ fn wasm_schedule_interval_validation() {
 
 #[test]
 fn wasm_workers_validation() {
-    let base = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
     assert_eq!(cfg.wasm.unwrap().workers, 1);
@@ -593,7 +581,7 @@ fn wasm_workers_validation() {
 
 #[test]
 fn site_runtime_timeout_validation() {
-    let ok = "id = \"demo\"\nbase_url = \"http://x.example.com\"\nruntime_timeout = \"500ms\"\n[[domains]]\nhost = \"x.example.com\"\n";
+    let ok = "base_url = \"http://x.example.com\"\nruntime_timeout = \"500ms\"\n[[domains]]\nhost = \"x.example.com\"\n";
     assert_eq!(
         parse_site_config("demo", ok, SiteEntryKind::Js)
             .unwrap()
@@ -602,19 +590,18 @@ fn site_runtime_timeout_validation() {
     );
     for bad in ["5ms", "11m", "abc", "0", ""] {
         let src = format!(
-            "id = \"demo\"\nbase_url = \"http://x.example.com\"\nruntime_timeout = \"{bad}\"\n[[domains]]\nhost = \"x.example.com\"\n"
+            "base_url = \"http://x.example.com\"\nruntime_timeout = \"{bad}\"\n[[domains]]\nhost = \"x.example.com\"\n"
         );
         let err = parse_site_config("demo", &src, SiteEntryKind::Js).unwrap_err();
         assert!(err.to_string().contains("runtime_timeout"), "{err}");
     }
-    let wrong_type = "id = \"demo\"\nbase_url = \"http://x.example.com\"\nruntime_timeout = 2\n[[domains]]\nhost = \"x.example.com\"\n";
+    let wrong_type = "base_url = \"http://x.example.com\"\nruntime_timeout = 2\n[[domains]]\nhost = \"x.example.com\"\n";
     assert!(parse_site_config("demo", wrong_type, SiteEntryKind::Js).is_err());
 }
 
 #[test]
 fn site_certificates_parse_and_validate() {
     let valid = r#"
-id = "demo"
 base_url = "https://demo.example.com"
 [[domains]]
 host = "demo.example.com"
@@ -703,7 +690,6 @@ driver = "local"
 #[test]
 fn site_certificate_debug_redacts_credentials() {
     let src = r#"
-id = "demo"
 base_url = "https://demo.example.com"
 [[domains]]
 host = "demo.example.com"
@@ -779,7 +765,7 @@ driver = "local"
 
 #[test]
 fn site_certificate_validation_errors() {
-    let header = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
+    let header = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
     let valid_dns = "type = \"aliyun\"\naccess_key_id = \"id\"\naccess_key_secret = \"secret\"\n";
     let valid_deploy = "driver = \"local\"\n";
 
@@ -790,7 +776,7 @@ fn site_certificate_validation_errors() {
     }
 
     // Invalid cert name.
-    let src = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n[certificates.Web]\nzone = \"example.com\"\n[certificates.Web.dns]\ntype = \"aliyun\"\n[certificates.Web.deploy]\ndriver = \"local\"\n";
+    let src = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n[certificates.Web]\nzone = \"example.com\"\n[certificates.Web.dns]\ntype = \"aliyun\"\n[certificates.Web.deploy]\ndriver = \"local\"\n";
     assert!(parse_site_config("demo", src, SiteEntryKind::Js).is_err());
 
     // Wildcard zone and domain outside zone.
@@ -898,7 +884,6 @@ fn site_certificate_validation_errors() {
 
     // Duplicate domain across certificates.
     let src = r#"
-id = "demo"
 base_url = "https://demo.example.com"
 [[domains]]
 host = "demo.example.com"
@@ -934,7 +919,6 @@ driver = "local"
 
     // Two default ALB targets on the same listener in one site.
     let src = r#"
-id = "demo"
 base_url = "https://demo.example.com"
 [[domains]]
 host = "a.example.com"
@@ -964,7 +948,7 @@ default = true
 
 #[test]
 fn site_databases_defaults_names_and_validation() {
-    let base = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     let single =
         format!("{base}[databases.main]\ndriver = \"sqlite\"\ndsn = \" file:data/app.db \"\n");
@@ -1049,7 +1033,7 @@ max_open_conns = 4\nmax_idle_conns = 2\nconn_max_lifetime = \"1h\"\nconn_max_idl
 
 #[test]
 fn site_wasm_config_defaults_and_mounts() {
-    let base = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     // Wasm site without [wasm] gets defaults.
     let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
@@ -1130,7 +1114,6 @@ fn site_wasm_config_defaults_and_mounts() {
 #[test]
 fn settings_and_flattening_cover_all_json_types() {
     let src = r#"
-id = "demo"
 base_url = "http://x.example.com"
 [[domains]]
 host = "x.example.com"
@@ -1188,7 +1171,7 @@ fn load_site_config_errors_on_missing_or_ambiguous_files() {
     std::fs::create_dir(&site).unwrap();
     assert!(load_site_config(&site).is_err());
 
-    std::fs::write(site.join("site.toml"), "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n").unwrap();
+    std::fs::write(site.join("site.toml"), "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n").unwrap();
     assert!(load_site_config(&site).is_err());
 
     std::fs::write(site.join("index.js"), "").unwrap();

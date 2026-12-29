@@ -73,7 +73,7 @@ async fn routes_sites_default_healthz_redirect_and_errors() {
     std::fs::create_dir_all(&b).unwrap();
     std::fs::write(
         a.join("site.toml"),
-        "id=\"sitea\"\nbase_url=\"https://a.example.com\"\ndefault=true\n[[domains]]\nhost=\"a.example.com\"\n",
+        "base_url=\"https://a.example.com\"\ndefault=true\n[[domains]]\nhost=\"a.example.com\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -83,7 +83,7 @@ async fn routes_sites_default_healthz_redirect_and_errors() {
     .unwrap();
     std::fs::write(
         b.join("site.toml"),
-        "id=\"siteb\"\nbase_url=\"https://b.example.com\"\n[[domains]]\nhost=\"b.example.com\"\n",
+        "base_url=\"https://b.example.com\"\n[[domains]]\nhost=\"b.example.com\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -152,7 +152,7 @@ async fn wildcard_host_routes_through_router_with_https_redirect() {
     let sites = root.path().join("sites");
     write_site(
         &sites.join("wild"),
-        "id=\"wild\"\nbase_url=\"https://go.example.com\"\n[[domains]]\nhost=\"go.example.com\"\n[[domains]]\nhost=\"*.go.example.com\"\n",
+        "base_url=\"https://go.example.com\"\n[[domains]]\nhost=\"go.example.com\"\n[[domains]]\nhost=\"*.go.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(ctx){ return \"wild:\" + ctx.host; });",
     );
@@ -290,13 +290,13 @@ async fn redirect_rules_use_config_then_site_base_url_and_method_status() {
     let sites = root.path().join("sites");
     write_site(
         &sites.join("secure"),
-        "id=\"secure\"\nbase_url=\"https://secure.example.com\"\n[[domains]]\nhost=\"secure.example.com\"\n",
+        "base_url=\"https://secure.example.com\"\n[[domains]]\nhost=\"secure.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"secure\"; });",
     );
     write_site(
         &sites.join("plain"),
-        "id=\"plain\"\nbase_url=\"http://plain.example.com\"\n[[domains]]\nhost=\"plain.example.com\"\n",
+        "base_url=\"http://plain.example.com\"\n[[domains]]\nhost=\"plain.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"plain\"; });",
     );
@@ -376,40 +376,40 @@ async fn duplicate_ids_hosts_and_extra_default_rejected_deterministically() {
     let sites = root.path().join("sites");
     write_site(
         &sites.join("a"),
-        "id=\"a\"\nbase_url=\"https://shared.example.com\"\n[[domains]]\nhost=\"shared.example.com\"\n",
+        "base_url=\"https://shared.example.com\"\n[[domains]]\nhost=\"shared.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"a\"; });",
     );
     // Same host as a: rejected because sorted earlier directory wins.
     write_site(
         &sites.join("b"),
-        "id=\"b\"\nbase_url=\"https://shared.example.com\"\n[[domains]]\nhost=\"shared.example.com\"\n",
+        "base_url=\"https://shared.example.com\"\n[[domains]]\nhost=\"shared.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"b\"; });",
     );
     // Multiple domains where one conflicts: whole site is rejected.
     write_site(
         &sites.join("c"),
-        "id=\"c\"\nbase_url=\"https://c.example.com\"\n[[domains]]\nhost=\"c.example.com\"\n[[domains]]\nhost=\"shared.example.com\"\n",
+        "base_url=\"https://c.example.com\"\n[[domains]]\nhost=\"c.example.com\"\n[[domains]]\nhost=\"shared.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"c\"; });",
     );
     write_site(
         &sites.join("d"),
-        "id=\"d\"\nbase_url=\"https://d.example.com\"\ndefault=true\n[[domains]]\nhost=\"d.example.com\"\n",
+        "base_url=\"https://d.example.com\"\ndefault=true\n[[domains]]\nhost=\"d.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"d\"; });",
     );
     write_site(
         &sites.join("e"),
-        "id=\"e\"\nbase_url=\"https://e.example.com\"\ndefault=true\n[[domains]]\nhost=\"e.example.com\"\n",
+        "base_url=\"https://e.example.com\"\ndefault=true\n[[domains]]\nhost=\"e.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"e\"; });",
     );
     // Invalid config: skipped entirely.
     write_site(
         &sites.join("f"),
-        "id=\"f\"\nbase_url=\"https://f.example.com\"\nunknown_field=1\n[[domains]]\nhost=\"f.example.com\"\n",
+        "base_url=\"https://f.example.com\"\nunknown_field=1\n[[domains]]\nhost=\"f.example.com\"\n",
         "index.js",
         b"app.get(\"/\", function(){ return \"f\"; });",
     );
@@ -438,19 +438,19 @@ async fn runtime_failure_keeps_host_route_returning_503() {
     let sites = root.path().join("sites");
     write_site(
         &sites.join("badjs"),
-        "id=\"badjs\"\nbase_url=\"https://bad.example.com\"\n[[domains]]\nhost=\"bad.example.com\"\n",
+        "base_url=\"https://bad.example.com\"\n[[domains]]\nhost=\"bad.example.com\"\n",
         "index.js",
         b"app.get(",
     );
     write_site(
         &sites.join("badwasm"),
-        "id=\"badwasm\"\nbase_url=\"https://wasm.example.com\"\n[[domains]]\nhost=\"wasm.example.com\"\n",
+        "base_url=\"https://wasm.example.com\"\n[[domains]]\nhost=\"wasm.example.com\"\n",
         "index.wasm",
         b"not a wasm component",
     );
     write_site(
         &sites.join("good"),
-        "id=\"good\"\nbase_url=\"https://good.example.com\"\n[[domains]]\nhost=\"good.example.com\"\n",
+        "base_url=\"https://good.example.com\"\n[[domains]]\nhost=\"good.example.com\"\n",
         "index.js",
         b"app.get(\"/api/ok\", function(){ return { ok: true }; }); app.get(\"/\", function(){ return \"good\"; });",
     );
@@ -506,7 +506,7 @@ async fn wasm_site_routes_and_receives_settings_and_data_dir() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("site.toml"),
-        "id=\"wasmsite\"\nbase_url=\"https://wasm.example.com\"\n[settings]\napiBase=\"https://api.example.com\"\n[wasm.fs]\nmounts=[{ guest=\"/data\", path=\"data:cache\", writable=true }]\n[[domains]]\nhost=\"wasm.example.com\"\n",
+        "base_url=\"https://wasm.example.com\"\n[settings]\napiBase=\"https://api.example.com\"\n[wasm.fs]\nmounts=[{ guest=\"/data\", path=\"data:cache\", writable=true }]\n[[domains]]\nhost=\"wasm.example.com\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -542,7 +542,7 @@ async fn request_error_bodies_limits_and_security_headers() {
     let sites = root.path().join("sites");
     write_site(
         &sites.join("app"),
-        "id=\"app\"\nbase_url=\"https://app.example.com\"\nruntime_timeout=\"1s\"\n[[domains]]\nhost=\"app.example.com\"\n",
+        "base_url=\"https://app.example.com\"\nruntime_timeout=\"1s\"\n[[domains]]\nhost=\"app.example.com\"\n",
         "index.js",
         br#"
 app.post("/api/echo", function(ctx){ return { len: ctx.bodyText.length }; });
@@ -704,7 +704,7 @@ async fn gzip_compresses_text_responses_when_requested() {
     let sites = root.path().join("sites");
     write_site(
         &sites.join("gz"),
-        "id=\"gz\"\nbase_url=\"https://gz.example.com\"\n[[domains]]\nhost=\"gz.example.com\"\n",
+        "base_url=\"https://gz.example.com\"\n[[domains]]\nhost=\"gz.example.com\"\n",
         "index.js",
         br#"app.get("/text", function(ctx){ return ctx.text(200, "hello world ".repeat(20)); });"#,
     );
@@ -753,7 +753,7 @@ async fn js_site_gets_asset_version_and_settings() {
     std::fs::write(dir.join("public/static/a.css"), "xyz").unwrap();
     std::fs::write(
         dir.join("site.toml"),
-        "id=\"assets\"\nbase_url=\"https://assets.example.com\"\n[settings]\nname=\"demo\"\ncount=2\n[[domains]]\nhost=\"assets.example.com\"\n",
+        "base_url=\"https://assets.example.com\"\n[settings]\nname=\"demo\"\ncount=2\n[[domains]]\nhost=\"assets.example.com\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -764,7 +764,7 @@ async fn js_site_gets_asset_version_and_settings() {
     // Second site without a public directory.
     write_site(
         &sites.join("nopublic"),
-        "id=\"nopublic\"\nbase_url=\"https://nopublic.example.com\"\n[[domains]]\nhost=\"nopublic.example.com\"\n",
+        "base_url=\"https://nopublic.example.com\"\n[[domains]]\nhost=\"nopublic.example.com\"\n",
         "index.js",
         br#"app.get("/info", function(){ return { v: app.assetVersion }; });"#,
     );
@@ -853,7 +853,7 @@ fn malformed_site_toml_does_not_log_secret_values() {
     .unwrap();
     std::fs::write(
         dsn_dir.join("site.toml"),
-        "id = \"dsnleak\"\nbase_url = \"https://dsnleak.example.com\"\n[[domains]]\nhost = \"dsnleak.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
+        "base_url = \"https://dsnleak.example.com\"\n[[domains]]\nhost = \"dsnleak.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
     )
     .unwrap();
     let key_dir = sites.join("keyleak");
@@ -865,7 +865,7 @@ fn malformed_site_toml_does_not_log_secret_values() {
     .unwrap();
     std::fs::write(
         key_dir.join("site.toml"),
-        "id = \"keyleak\"\nbase_url = \"https://keyleak.example.com\"\n[[domains]]\nhost = \"keyleak.example.com\"\naccess_key_secret = \"S3CR3T-KEY\n",
+        "base_url = \"https://keyleak.example.com\"\n[[domains]]\nhost = \"keyleak.example.com\"\naccess_key_secret = \"S3CR3T-KEY\n",
     )
     .unwrap();
     let mismatch_dir = sites.join("typemismatch");
@@ -877,7 +877,7 @@ fn malformed_site_toml_does_not_log_secret_values() {
     .unwrap();
     std::fs::write(
         mismatch_dir.join("site.toml"),
-        "id = \"typemismatch\"\nbase_url = \"https://typemismatch.example.com\"\n[[domains]]\nhost = \"typemismatch.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T-TYPE@db/app\"\n",
+        "base_url = \"https://typemismatch.example.com\"\n[[domains]]\nhost = \"typemismatch.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T-TYPE@db/app\"\n",
     )
     .unwrap();
     let legacy_dir = sites.join("legacyfmt");

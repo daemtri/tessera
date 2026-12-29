@@ -183,7 +183,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("site.toml"),
-            "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+            "base_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -220,7 +220,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("site.toml"),
-            "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+            "base_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -277,7 +277,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("site.toml"),
-            "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+            "base_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
         )
         .unwrap();
         std::fs::write(

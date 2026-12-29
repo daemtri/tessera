@@ -32,7 +32,7 @@ fn write_site(root: &Path, dir: &str, name: &str, cert_toml: &str) {
     fs::create_dir_all(&site_dir).expect("create site dir");
     fs::write(site_dir.join("index.js"), "export default {};\n").expect("write index.js");
     let source =
-        format!("id = \"{name}\"\nbase_url = \"https://{name}.example.com\"\n\n{cert_toml}\n");
+        format!("base_url = \"https://{name}.example.com\"\n\n{cert_toml}\n");
     fs::write(site_dir.join("site.toml"), source).expect("write site.toml");
 }
 
@@ -273,7 +273,7 @@ fn skips_invalid_site_directories_and_missing_roots_fail() {
     fs::write(broken.join("index.js"), "export default {};\n").expect("write broken index.js");
     fs::write(
         broken.join("site.toml"),
-        "id = \"broken\"\nthis is not toml",
+        "this is not toml",
     )
     .expect("write broken site.toml");
 
@@ -282,7 +282,7 @@ fn skips_invalid_site_directories_and_missing_roots_fail() {
     fs::write(
         noentry.join("site.toml"),
         format!(
-            "id = \"noentry\"\nbase_url = \"https://noentry.example.com\"\n\n{}\n",
+            "base_url = \"https://noentry.example.com\"\n\n{}\n",
             local_site_body("noentry", "localcert")
         ),
     )

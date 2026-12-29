@@ -1253,7 +1253,7 @@ mod tests {
     fn site_slot_config() -> SiteConfig {
         tessera_config::parse_site_config(
             "app",
-            "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
+            "base_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n",
             SiteEntryKind::Js,
         )
         .unwrap()
@@ -1456,7 +1456,7 @@ mod tests {
         let sites = root.path().join("sites");
         let dir = sites.join("app");
         std::fs::create_dir_all(&dir).unwrap();
-        let valid_toml = "id=\"app\"\nbase_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n";
+        let valid_toml = "base_url=\"https://app.example.com\"\n[[domains]]\nhost=\"app.example.com\"\n";
         std::fs::write(dir.join("site.toml"), valid_toml).unwrap();
         std::fs::write(
             dir.join("index.js"),
@@ -1468,7 +1468,7 @@ mod tests {
 
         std::fs::write(
             dir.join("site.toml"),
-            "id = \"app\"\nbase_url = \"https://app.example.com\"\n[[domains]]\nhost = \"app.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
+            "base_url = \"https://app.example.com\"\n[[domains]]\nhost = \"app.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
         )
         .unwrap();
 
@@ -1514,7 +1514,7 @@ mod tests {
         std::fs::create_dir_all(&late).unwrap();
         std::fs::write(
             late.join("site.toml"),
-            "id=\"late\"\nbase_url=\"https://late.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
+            "base_url=\"https://late.example.com\"\n[[domains]]\nhost=\"late.example.com\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -1532,13 +1532,13 @@ mod tests {
         registry.shutdown();
     }
 
-    fn write_disk_site(dir: &Path, id: &str, host: &str, default: bool, js: &[u8]) {
+    fn write_disk_site(dir: &Path, _id: &str, host: &str, default: bool, js: &[u8]) {
         std::fs::create_dir_all(dir).unwrap();
         let default_line = if default { "default=true\n" } else { "" };
         std::fs::write(
             dir.join("site.toml"),
             format!(
-                "id=\"{id}\"\nbase_url=\"https://{host}\"\n{default_line}[[domains]]\nhost=\"{host}\"\n"
+                "base_url=\"https://{host}\"\n{default_line}[[domains]]\nhost=\"{host}\"\n"
             ),
         )
         .unwrap();
@@ -1606,28 +1606,28 @@ mod tests {
             "wild".to_string(),
             slot_with_toml(
                 "wild",
-                "id=\"wild\"\nbase_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+                "base_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
             ),
         );
         slots.insert(
             "exact".to_string(),
             slot_with_toml(
                 "exact",
-                "id=\"exact\"\nbase_url=\"https://api.example.com\"\n[[domains]]\nhost=\"api.example.com\"\n",
+                "base_url=\"https://api.example.com\"\n[[domains]]\nhost=\"api.example.com\"\n",
             ),
         );
         slots.insert(
             "other".to_string(),
             slot_with_toml(
                 "other",
-                "id=\"other\"\nbase_url=\"https://a.sub.example.com\"\n[[domains]]\nhost=\"*.sub.example.com\"\n",
+                "base_url=\"https://a.sub.example.com\"\n[[domains]]\nhost=\"*.sub.example.com\"\n",
             ),
         );
         slots.insert(
             "fallback".to_string(),
             slot_with_toml(
                 "fallback",
-                "id=\"fallback\"\nbase_url=\"https://fallback.test\"\ndefault=true\n[[domains]]\nhost=\"fallback.test\"\n",
+                "base_url=\"https://fallback.test\"\ndefault=true\n[[domains]]\nhost=\"fallback.test\"\n",
             ),
         );
         let registry = registry_from_slots(slots);
@@ -1675,14 +1675,14 @@ mod tests {
             "wild".to_string(),
             slot_with_toml(
                 "wild",
-                "id=\"wild\"\nbase_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+                "base_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
             ),
         );
         slots.insert(
             "fallback".to_string(),
             slot_with_toml(
                 "fallback",
-                "id=\"fallback\"\nbase_url=\"https://fallback.test\"\ndefault=true\n[[domains]]\nhost=\"fallback.test\"\n",
+                "base_url=\"https://fallback.test\"\ndefault=true\n[[domains]]\nhost=\"fallback.test\"\n",
             ),
         );
         let registry = registry_from_slots(slots);
@@ -1712,17 +1712,17 @@ mod tests {
         };
         write_site(
             "aaa",
-            "id=\"aaa\"\nbase_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+            "base_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
             "app.get(\"/\", function(){ return \"aaa\"; });",
         );
         write_site(
             "zzz",
-            "id=\"zzz\"\nbase_url=\"https://s2.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+            "base_url=\"https://s2.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
             "app.get(\"/\", function(){ return \"zzz\"; });",
         );
         write_site(
             "exact",
-            "id=\"exact\"\nbase_url=\"https://api.example.com\"\n[[domains]]\nhost=\"api.example.com\"\n",
+            "base_url=\"https://api.example.com\"\n[[domains]]\nhost=\"api.example.com\"\n",
             "app.get(\"/\", function(){ return \"exact\"; });",
         );
         let config = test_config(root.path(), sites);
@@ -1848,7 +1848,7 @@ mod tests {
         // Claim the live site's default=true.
         std::fs::write(
             sites.join("siteb/site.toml"),
-            "id=\"siteb\"\nbase_url=\"https://b.example.com\"\ndefault=true\n[[domains]]\nhost=\"b.example.com\"\n",
+            "base_url=\"https://b.example.com\"\ndefault=true\n[[domains]]\nhost=\"b.example.com\"\n",
         )
         .unwrap();
         let (_, logs) = capture_logs(|| registry.reload_site("siteb"));
@@ -1873,7 +1873,7 @@ mod tests {
         // Claim another live site's host.
         std::fs::write(
             sites.join("siteb/site.toml"),
-            "id=\"siteb\"\nbase_url=\"https://a.example.com\"\n[[domains]]\nhost=\"a.example.com\"\n",
+            "base_url=\"https://a.example.com\"\n[[domains]]\nhost=\"a.example.com\"\n",
         )
         .unwrap();
         let (_, logs) = capture_logs(|| registry.reload_site("siteb"));
@@ -1889,7 +1889,7 @@ mod tests {
             "sitea"
         );
 
-        // Claim another live site's id (config validation also rejects it).
+        // A config that still declares a top-level id is rejected on reload.
         std::fs::write(
             sites.join("siteb/site.toml"),
             "id=\"sitea\"\nbase_url=\"https://b.example.com\"\n[[domains]]\nhost=\"b.example.com\"\n",
@@ -1897,6 +1897,7 @@ mod tests {
         .unwrap();
         let (_, logs) = capture_logs(|| registry.reload_site("siteb"));
         assert!(logs.contains("site reload failed"), "logs: {logs}");
+        assert!(logs.contains("id"), "logs: {logs}");
         let slot = registry.resolve("b.example.com").unwrap();
         assert!(Arc::ptr_eq(&slot, &old_slot));
         registry.shutdown();
@@ -2031,7 +2032,7 @@ mod tests {
         std::fs::write(
             dir.join("site.toml"),
             format!(
-                "id=\"wasm-db\"\nbase_url=\"https://wasm.example.com\"\n[[domains]]\nhost=\"wasm.example.com\"\n[databases.main]\ndriver=\"sqlite\"\ndsn=\"file:{dsn_path}?_pragma=busy_timeout(5000)\"\ndefault=true\n"
+                "base_url=\"https://wasm.example.com\"\n[[domains]]\nhost=\"wasm.example.com\"\n[databases.main]\ndriver=\"sqlite\"\ndsn=\"file:{dsn_path}?_pragma=busy_timeout(5000)\"\ndefault=true\n"
             ),
         )
         .unwrap();

@@ -184,7 +184,6 @@ pub enum WasmMountSource {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSiteConfig {
-    id: Option<String>,
     base_url: Option<String>,
     default: Option<bool>,
     runtime_timeout: Option<String>,
@@ -321,7 +320,7 @@ pub fn parse_site_config(
         if root.contains_key("site") {
             return Err(ConfigError::invalid(
                 "site",
-                "[site] 旧嵌套格式已移除；请使用扁平格式：顶层 id/base_url/[[domains]]/[settings]/[databases]/[wasm]",
+                "[site] 旧嵌套格式已移除；请使用扁平格式：顶层 base_url/[[domains]]/[settings]/[databases]/[wasm]（站点 ID 自动取目录名）",
             ));
         }
         if root.contains_key("database") {
@@ -330,20 +329,21 @@ pub fn parse_site_config(
                 "[database] 已移除；请使用 [databases.<name>] 配置数据库连接",
             ));
         }
+        if root.contains_key("id") {
+            return Err(ConfigError::invalid(
+                "id",
+                "id 字段已移除；站点 ID 直接使用站点目录名，请删除 site.toml 中的 id 配置",
+            ));
+        }
     }
     let raw: RawSiteConfig = toml::from_str(source)?;
 
-    let id = raw
-        .id
-        .ok_or_else(|| ConfigError::invalid("id", "缺少必填字段 id"))?;
+    let id = dir_name.to_string();
     if !is_valid_site_id(&id) {
         return Err(ConfigError::invalid(
             "id",
-            "id 无效（需匹配 ^[a-z0-9][a-z0-9_-]{0,31}$）",
+            "站点目录名无效（需匹配 ^[a-z0-9][a-z0-9_-]{0,31}$）",
         ));
-    }
-    if id != dir_name {
-        return Err(ConfigError::invalid("id", "id 必须与站点目录名一致"));
     }
 
     let base_url_raw = raw

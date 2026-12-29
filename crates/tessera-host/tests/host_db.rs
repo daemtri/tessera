@@ -131,7 +131,6 @@ async fn site_toml_named_databases_pool_fields_and_read_replicas_reach_js_runtim
 
     let toml = format!(
         r#"
-id = "app"
 base_url = "https://app.example.com"
 runtime_timeout = "5s"
 [[domains]]
@@ -271,7 +270,6 @@ async fn reload_switches_database_config_while_old_transaction_drains_and_failed
     let site_toml = |dsn: &str| {
         format!(
             r#"
-id = "app"
 base_url = "https://app.example.com"
 runtime_timeout = "10s"
 [[domains]]
@@ -416,7 +414,6 @@ async fn shutdown_cancels_hanging_database_transaction_and_closes_pools() {
     .await;
     let toml = format!(
         r#"
-id = "app"
 base_url = "https://app.example.com"
 runtime_timeout = "10s"
 [[domains]]
@@ -514,7 +511,6 @@ async fn shutdown_cancels_hanging_retired_runtime_database_transaction() {
     let site_toml = |dsn: &str| {
         format!(
             r#"
-id = "app"
 base_url = "https://app.example.com"
 runtime_timeout = "10s"
 [[domains]]

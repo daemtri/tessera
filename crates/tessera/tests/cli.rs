@@ -14,7 +14,7 @@ fn write_site(sites_root: &Path, id: &str, index_js: &str) -> PathBuf {
     std::fs::write(
         site.join("site.toml"),
         format!(
-            "id = \"{id}\"\nbase_url = \"https://{id}.example.com\"\n[[domains]]\nhost = \"{id}.example.com\"\n"
+            "base_url = \"https://{id}.example.com\"\n[[domains]]\nhost = \"{id}.example.com\"\n"
         ),
     )
     .unwrap();
@@ -40,12 +40,11 @@ fn write_ssl_site(
     site
 }
 
-fn write_ssl_site_config(site: &Path, id: &str, host: &str, listener: &str, default: bool) {
+fn write_ssl_site_config(site: &Path, _id: &str, host: &str, listener: &str, default: bool) {
     std::fs::write(
         site.join("site.toml"),
         format!(
-            r#"id = "{id}"
-base_url = "https://{host}"
+            r#"base_url = "https://{host}"
 
 [[domains]]
 host = "{host}"
@@ -117,7 +116,7 @@ fn version_and_check_errors() {
     std::fs::write(site.join("index.wasm"), b"\0asm").unwrap();
     std::fs::write(
         site.join("site.toml"),
-        "id=\"bad\"\nbase_url=\"http://bad.example.com\"\n[[domains]]\nhost=\"bad.example.com\"\n",
+        "base_url=\"http://bad.example.com\"\n[[domains]]\nhost=\"bad.example.com\"\n",
     )
     .unwrap();
     let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
@@ -203,7 +202,7 @@ fn check_scan_collects_errors_from_all_sites() {
     .unwrap();
     std::fs::write(
         bad_cfg.join("site.toml"),
-        "id = \"badcfg\"\n[[domains]]\nhost = \"badcfg.example.com\"\n",
+        "[[domains]]\nhost = \"badcfg.example.com\"\n",
     )
     .unwrap();
 
@@ -257,7 +256,7 @@ fn check_site_invalid_config_does_not_leak_secret() {
     .unwrap();
     std::fs::write(
         site.join("site.toml"),
-        "id = \"leaky\"\nbase_url = \"https://leaky.example.com\"\n[[domains]]\nhost = \"leaky.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
+        "base_url = \"https://leaky.example.com\"\n[[domains]]\nhost = \"leaky.example.com\"\ndsn = \"postgres://user:S3CR3T-DSN@db.example.com/app\n",
     )
     .unwrap();
 
@@ -271,7 +270,7 @@ fn check_site_invalid_config_does_not_leak_secret() {
     // leak the secret DSN either.
     std::fs::write(
         site.join("site.toml"),
-        "id = \"leaky\"\nbase_url = \"https://leaky.example.com\"\n[[domains]]\nhost = \"leaky.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T-TYPE@db/app\"\n",
+        "base_url = \"https://leaky.example.com\"\n[[domains]]\nhost = \"leaky.example.com\"\n[databases.main]\ndriver = \"postgres\"\ndsn = \"postgres://u:OTHER@db/app\"\nread_dsns = \"postgres://user:S3CR3T-TYPE@db/app\"\n",
     )
     .unwrap();
     let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
@@ -303,7 +302,7 @@ fn check_site_rejects_invalid_wasm_and_accepts_valid_component() {
     std::fs::create_dir_all(&bad).unwrap();
     std::fs::write(
         bad.join("site.toml"),
-        "id = \"badwasm\"\nbase_url = \"https://badwasm.example.com\"\n[[domains]]\nhost = \"badwasm.example.com\"\n",
+        "base_url = \"https://badwasm.example.com\"\n[[domains]]\nhost = \"badwasm.example.com\"\n",
     )
     .unwrap();
     std::fs::write(bad.join("index.wasm"), b"\0asm").unwrap();
@@ -314,7 +313,7 @@ fn check_site_rejects_invalid_wasm_and_accepts_valid_component() {
     std::fs::create_dir_all(&good).unwrap();
     std::fs::write(
         good.join("site.toml"),
-        "id = \"wasmapp\"\nbase_url = \"https://wasmapp.example.com\"\n[[domains]]\nhost = \"wasmapp.example.com\"\n",
+        "base_url = \"https://wasmapp.example.com\"\n[[domains]]\nhost = \"wasmapp.example.com\"\n",
     )
     .unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -340,7 +339,7 @@ fn check_site_requires_scheduler_export_when_schedule_interval_configured() {
     let dir = sites.join("schedsite");
     std::fs::create_dir_all(&dir).unwrap();
     let base_toml =
-        "id = \"schedsite\"\nbase_url = \"https://sched.example.com\"\n[[domains]]\nhost = \"sched.example.com\"\n";
+        "base_url = \"https://sched.example.com\"\n[[domains]]\nhost = \"sched.example.com\"\n";
     std::fs::write(dir.join("index.wasm"), std::fs::read(&http_fixture).unwrap()).unwrap();
 
     // schedule_interval set but component has no scheduler export -> reject.
