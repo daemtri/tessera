@@ -661,7 +661,7 @@ Worker 与并发（`[wasm] workers`）：
 - `workers > 1`：启动 N 个独立 HTTP worker 线程，每个持有独立 Wasm Store/Component 实例与线程本地状态，HTTP 请求按轮询（round-robin）分发并行处理；所有实例共享同一份已编译 `Component`、挂载配置与站点级 `DatabaseManager`（一个数据库执行运行时/连接池；站点级 64 个在途数据库操作上限不变，各 worker 的数据库资源表与内存状态仍独立）。
 - `workers > 1` 且配置 `schedule_interval` 时，额外启动 1 个独立调度 worker（独立线程/实例，线程名 `tessera-wasm-sched-<site>`）只执行 `tick`，HTTP worker 不再执行 tick；未配置 `schedule_interval` 时不创建调度 worker。
 - 每个实例的线性内存分别受 `max_memory_bytes` 限制，总内存上界约为 `(workers + 有独立调度 worker 时 1) × max_memory_bytes`；`fuel` 与 `runtime_timeout` 对每个请求/tick 单独生效。
-- 故障隔离：某个 HTTP worker 内 trap、超时或失败只销毁并重建该 worker 的实例，不影响其他 worker；调度实例 trap/超时只重建调度实例，不阻塞 HTTP 请求。
+- 故障隔离：某个 HTTP worker 内 trap、超时、失败或宿主侧 panic 只销毁并重建该 worker 的实例（panic 被捕获，不终止 worker 线程），不影响其他 worker；调度实例 trap/超时/panic 只重建调度实例，不阻塞 HTTP 请求。
 - 生命周期：热重载/下线时 `stop_background` 停止旧调度 tick，`shutdown` 停止全部旧 worker 与调度 worker；初始化阶段任意 worker 失败会停止并回收已启动线程后返回错误。
 
 标准 WASI Preview 2 能力：

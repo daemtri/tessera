@@ -24,34 +24,46 @@ impl exports::wasi::http::incoming_handler::Guest for Component {
             .split('?')
             .next()
             .unwrap_or_default();
-        let body = match path {
-            "/ticks" => format!(
-                "{}:{}",
-                TICKS.load(Ordering::SeqCst),
-                LAST_NOW.load(Ordering::SeqCst)
+        let (status, body) = match path {
+            "/ticks" => (
+                200,
+                format!(
+                    "{}:{}",
+                    TICKS.load(Ordering::SeqCst),
+                    LAST_NOW.load(Ordering::SeqCst)
+                ),
             ),
             "/trap-tick" => {
                 TRAP_NEXT.store(true, Ordering::SeqCst);
-                "ok".to_string()
+                (200, "ok".to_string())
             }
             "/hang-tick" => {
                 HANG_NEXT.store(true, Ordering::SeqCst);
-                "ok".to_string()
+                (200, "ok".to_string())
             }
-            "/file-ticks" => read_data_file("ticks")
-                .map(|data| String::from_utf8_lossy(&data).into_owned())
-                .unwrap_or_default(),
+            "/file-ticks" => (
+                200,
+                read_data_file("ticks")
+                    .map(|data| String::from_utf8_lossy(&data).into_owned())
+                    .unwrap_or_default(),
+            ),
             "/file-trap" => {
-                write_data_file("trap", b"1");
-                "ok".to_string()
+                if write_data_file("trap", b"1") {
+                    (200, "ok".to_string())
+                } else {
+                    (500, "write-failed".to_string())
+                }
             }
             "/file-hang" => {
-                write_data_file("hang", b"1");
-                "ok".to_string()
+                if write_data_file("hang", b"1") {
+                    (200, "ok".to_string())
+                } else {
+                    (500, "write-failed".to_string())
+                }
             }
-            _ => "ok".to_string(),
+            _ => (200, "ok".to_string()),
         };
-        respond(response_out, 200, "text/plain", body.as_bytes());
+        respond(response_out, status, "text/plain", body.as_bytes());
     }
 }
 
@@ -75,7 +87,7 @@ impl exports::tessera::scheduler::handler::Guest for Component {
         }
         let count = TICKS.fetch_add(1, Ordering::SeqCst) + 1;
         LAST_NOW.store(now_ms, Ordering::SeqCst);
-        write_data_file("ticks", format!("{count}:{now_ms}").as_bytes());
+        let _ = write_data_file("ticks", format!("{count}:{now_ms}").as_bytes());
     }
 }
 
@@ -109,9 +121,9 @@ fn read_data_file(name: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
-fn write_data_file(name: &str, data: &[u8]) {
+fn write_data_file(name: &str, data: &[u8]) -> bool {
     let Some(root) = find_data_preopen() else {
-        return;
+        return false;
     };
     let Ok(descriptor) = root.open_at(
         PathFlags::empty(),
@@ -119,15 +131,16 @@ fn write_data_file(name: &str, data: &[u8]) {
         OpenFlags::CREATE | OpenFlags::TRUNCATE,
         DescriptorFlags::WRITE,
     ) else {
-        return;
+        return false;
     };
     let mut offset = 0u64;
     while (offset as usize) < data.len() {
         match descriptor.write(&data[offset as usize..], offset) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return false,
             Ok(written) => offset += written,
         }
     }
+    true
 }
 
 fn remove_data_file(name: &str) -> bool {

@@ -121,6 +121,24 @@ async fn trap_isolated_to_one_worker() {
 }
 
 #[tokio::test]
+async fn host_panic_isolated_to_one_worker_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = dir.path().join("site");
+    write_fixture(&site);
+    let runtime = tessera_wasm::spawn_wasm_runtime(workers_cfg(&site, 2000, 2)).unwrap();
+
+    assert_eq!(body(&runtime, "/counter").await, "1");
+    assert_eq!(body(&runtime, "/counter").await, "1");
+    assert!(matches!(
+        runtime.handle(get("/__test_host_panic")).await,
+        Err(RuntimeError::Failed(_))
+    ));
+    assert_eq!(body(&runtime, "/counter").await, "2");
+    assert_eq!(body(&runtime, "/counter").await, "1");
+    runtime.shutdown();
+}
+
+#[tokio::test]
 async fn workers_share_database_manager() {
     let dir = tempfile::tempdir().unwrap();
     let site = dir.path().join("site");

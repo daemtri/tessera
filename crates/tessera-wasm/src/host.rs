@@ -660,31 +660,6 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
     let ticks_enabled = Arc::new(AtomicBool::new(true));
 
     let dedicated_scheduler = worker_count > 1 && shared.config.wasm.schedule_interval.is_some();
-    let mut scheduler_sender: Option<mpsc::Sender<SchedulerCommand>> = None;
-    let mut scheduler_handle: Option<std::thread::JoinHandle<()>> = None;
-    let mut scheduler_init_rx: Option<mpsc::Receiver<Result<(), WasmError>>> = None;
-    if dedicated_scheduler {
-        let (tx, rx) = mpsc::channel::<SchedulerCommand>();
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
-        let shared_for_scheduler = Arc::clone(&shared);
-        let ticks_for_scheduler = Arc::clone(&ticks_enabled);
-        let handle = std::thread::Builder::new()
-            .name(format!("tessera-wasm-sched-{site_id}"))
-            .spawn(move || {
-                run_scheduler_worker(
-                    shared_for_scheduler,
-                    rx,
-                    init_tx,
-                    ticks_for_scheduler,
-                )
-            })
-            .map_err(|err| {
-                WasmError::Runtime(format!("failed to spawn wasm scheduler worker: {err}"))
-            })?;
-        scheduler_sender = Some(tx);
-        scheduler_handle = Some(handle);
-        scheduler_init_rx = Some(init_rx);
-    }
 
     let mut senders = Vec::with_capacity(worker_count);
     let mut handles = Vec::with_capacity(worker_count);
@@ -704,6 +679,7 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
             .spawn(move || {
                 run_worker(
                     shared_for_worker,
+                    index,
                     rx,
                     init_tx,
                     ticks_for_worker,
@@ -716,14 +692,8 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
                 init_rxs.push(init_rx);
             }
             Err(err) => {
-                if let Some(sender) = &scheduler_sender {
-                    let _ = sender.send(SchedulerCommand::Shutdown);
-                }
                 for sender in &senders {
                     let _ = sender.send(Command::Shutdown);
-                }
-                if let Some(handle) = scheduler_handle.take() {
-                    let _ = handle.join();
                 }
                 for handle in handles {
                     let _ = handle.join();
@@ -753,37 +723,79 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
             }
         }
     }
-    if let Some(init_rx) = scheduler_init_rx.take() {
-        match init_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            Err(_) => {
-                if first_error.is_none() {
-                    first_error = Some(WasmError::Runtime(
-                        "wasm scheduler worker exited during initialization".to_string(),
-                    ));
-                }
-            }
-        }
-    }
     if let Some(err) = first_error {
-        if let Some(sender) = &scheduler_sender {
-            let _ = sender.send(SchedulerCommand::Shutdown);
-        }
         for sender in &senders {
             let _ = sender.send(Command::Shutdown);
-        }
-        if let Some(handle) = scheduler_handle.take() {
-            let _ = handle.join();
         }
         for handle in handles {
             let _ = handle.join();
         }
         return Err(err);
+    }
+
+    // Start the scheduler only after every HTTP worker has initialized so a
+    // failed spawn can never leave background tick side effects behind.
+    let mut scheduler_sender: Option<mpsc::Sender<SchedulerCommand>> = None;
+    if dedicated_scheduler {
+        let (tx, rx) = mpsc::channel::<SchedulerCommand>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WasmError>>(1);
+        let shared_for_scheduler = Arc::clone(&shared);
+        let ticks_for_scheduler = Arc::clone(&ticks_enabled);
+        let handle = match std::thread::Builder::new()
+            .name(format!("tessera-wasm-sched-{site_id}"))
+            .spawn(move || {
+                run_scheduler_worker(
+                    shared_for_scheduler,
+                    rx,
+                    init_tx,
+                    ticks_for_scheduler,
+                )
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                for sender in &senders {
+                    let _ = sender.send(Command::Shutdown);
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                return Err(WasmError::Runtime(format!(
+                    "failed to spawn wasm scheduler worker: {err}"
+                )));
+            }
+        };
+        let init_result = init_rx.recv();
+        match init_result {
+            Ok(Ok(())) => {
+                scheduler_sender = Some(tx);
+            }
+            Ok(Err(err)) => {
+                for sender in &senders {
+                    let _ = sender.send(Command::Shutdown);
+                }
+                if let Some(handle) = handle {
+                    let _ = handle.join();
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                for sender in &senders {
+                    let _ = sender.send(Command::Shutdown);
+                }
+                if let Some(handle) = handle {
+                    let _ = handle.join();
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                return Err(WasmError::Runtime(
+                    "wasm scheduler worker exited during initialization".to_string(),
+                ));
+            }
+        }
     }
 
     Ok(Arc::new(WasmHandle {
@@ -796,16 +808,80 @@ pub(crate) fn spawn(config: WasmConfig) -> Result<Arc<dyn SiteRuntime>, WasmErro
             senders,
             next: AtomicUsize::new(0),
         },
-        scheduler: if dedicated_scheduler {
-            scheduler_sender
-        } else {
-            None
-        },
+        scheduler: scheduler_sender,
     }))
+}
+
+#[cfg(debug_assertions)]
+fn apply_worker_test_hook(shared: &SharedSite, index: usize) -> Result<(), WasmError> {
+    let site_dir = &shared.config.site_dir;
+    if let Ok(raw) =
+        std::fs::read_to_string(site_dir.join(format!("__test_delay_worker_{index}.ms")))
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    if site_dir.join(format!("__test_fail_worker_{index}")).exists() {
+        return Err(WasmError::Load("injected worker init failure".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn apply_worker_test_hook(_shared: &SharedSite, _index: usize) -> Result<(), WasmError> {
+    Ok(())
+}
+
+fn catch_worker_panic<T>(operation: impl FnOnce() -> T) -> Result<T, ()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).map_err(|_| ())
+}
+
+fn process_request_guarded(
+    rt: &tokio::runtime::Runtime,
+    loaded: &mut Option<Loaded>,
+    req: RuntimeRequest,
+    config: &WasmConfig,
+    engine: &Engine,
+    pre: &HostPre,
+    mounts: &[ResolvedMount],
+    databases: &Arc<DatabaseManager>,
+) -> Result<RuntimeResponse, RuntimeError> {
+    match catch_worker_panic(|| {
+        #[cfg(debug_assertions)]
+        if config.site_id == "wasm" && req.uri.path() == "/__test_host_panic" {
+            panic!("injected host request panic");
+        }
+        process_request(rt, loaded, req, config, engine, pre, mounts, databases)
+    }) {
+        Ok(result) => result,
+        Err(()) => {
+            *loaded = None;
+            tracing::error!(site = %config.site_id, kind = "panic", "wasm request failed");
+            Err(RuntimeError::Failed("wasm worker panicked".to_string()))
+        }
+    }
+}
+
+fn process_tick_guarded(
+    rt: &tokio::runtime::Runtime,
+    loaded: &mut Option<Loaded>,
+    config: &WasmConfig,
+    engine: &Engine,
+    pre: &HostPre,
+    mounts: &[ResolvedMount],
+    databases: &Arc<DatabaseManager>,
+) {
+    if catch_worker_panic(|| process_tick(rt, loaded, config, engine, pre, mounts, databases))
+        .is_err()
+    {
+        *loaded = None;
+        tracing::error!(site = %config.site_id, kind = "panic", "wasm scheduled tick failed");
+    }
 }
 
 fn run_worker(
     shared: Arc<SharedSite>,
+    index: usize,
     rx: mpsc::Receiver<Command>,
     init_tx: mpsc::SyncSender<Result<(), WasmError>>,
     ticks_enabled: Arc<AtomicBool>,
@@ -839,6 +915,10 @@ fn run_worker(
     };
     let databases = shared.databases.manager();
     let config = &shared.config;
+    if let Err(err) = apply_worker_test_hook(&shared, index) {
+        let _ = init_tx.send(Err(err));
+        return;
+    }
     let mut loaded = match rt.block_on(instantiate_with_timeout(
         &engine,
         &pre,
@@ -866,7 +946,7 @@ fn run_worker(
         if let Some(due) = next_tick {
             if Instant::now() >= due {
                 if ticks_enabled.load(Ordering::Acquire) {
-                    process_tick(
+                    process_tick_guarded(
                         &rt,
                         &mut loaded,
                         config,
@@ -886,7 +966,7 @@ fn run_worker(
             let wait = due.saturating_duration_since(Instant::now());
             match rx.recv_timeout(wait) {
                 Ok(Command::Request { req, reply }) => {
-                    let result = process_request(
+                    let result = process_request_guarded(
                         &rt,
                         &mut loaded,
                         *req,
@@ -910,7 +990,7 @@ fn run_worker(
         };
         match command {
             Command::Request { req, reply } => {
-                let result = process_request(
+                let result = process_request_guarded(
                     &rt,
                     &mut loaded,
                     *req,
@@ -993,7 +1073,7 @@ fn run_scheduler_worker(
         if let Some(due) = next_due {
             if Instant::now() >= due {
                 if ticks_enabled.load(Ordering::Acquire) {
-                    process_tick(
+                    process_tick_guarded(
                         &rt,
                         &mut loaded,
                         config,
@@ -1222,5 +1302,11 @@ mod tests {
     fn unset_fuel_imposes_no_default_cap() {
         assert_eq!(initial_fuel(&config_with_fuel(None)), u64::MAX);
         assert_eq!(initial_fuel(&config_with_fuel(Some(42))), 42);
+    }
+
+    #[test]
+    fn worker_panic_is_caught_and_can_continue() {
+        assert!(catch_worker_panic(|| -> u64 { panic!("injected host panic") }).is_err());
+        assert_eq!(catch_worker_panic(|| 7), Ok(7));
     }
 }

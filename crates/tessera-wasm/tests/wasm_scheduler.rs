@@ -368,10 +368,17 @@ async fn scheduler_hang_does_not_block_http_and_recovers() {
         400,
         Some(Duration::from_millis(100)),
     );
-    wait_file_ticks(&runtime, |text| parse_tick_record(text).is_some(), 3000).await;
+    let before = wait_file_ticks(
+        &runtime,
+        |text| parse_tick_record(text).is_some_and(|(count, _)| count >= 2),
+        3000,
+    )
+    .await;
+    let before_count = parse_tick_record(&before).unwrap().0;
 
     let resp = runtime.handle(get("/file-hang")).await.unwrap();
     assert_eq!(resp.status, 200);
+    assert_eq!(String::from_utf8_lossy(&resp.body), "ok");
     let hang_at = unix_ms();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -386,18 +393,138 @@ async fn scheduler_hang_does_not_block_http_and_recovers() {
         );
     }
 
+    // A rebuilt scheduler instance restarts its in-memory tick counter at 1.
     let recovered = wait_file_ticks(
         &runtime,
         |text| {
             parse_tick_record(text)
-                .is_some_and(|(_, now_ms)| now_ms > hang_at + 300)
+                .is_some_and(|(count, now_ms)| count == 1 && now_ms > hang_at)
         },
         3000,
     )
     .await;
-    assert!(parse_tick_record(&recovered).is_some());
+    let (count, _) = parse_tick_record(&recovered).unwrap();
+    assert_eq!(count, 1);
+    assert!(count < before_count);
     let resp = runtime.handle(get("/")).await.unwrap();
     assert_eq!(resp.status, 200);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn scheduler_trap_does_not_block_http_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = workers_scheduler_runtime(
+        dir.path(),
+        2,
+        400,
+        Some(Duration::from_millis(100)),
+    );
+    let before = wait_file_ticks(
+        &runtime,
+        |text| parse_tick_record(text).is_some_and(|(count, _)| count >= 2),
+        3000,
+    )
+    .await;
+    let before_count = parse_tick_record(&before).unwrap().0;
+
+    let resp = runtime.handle(get("/file-trap")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(String::from_utf8_lossy(&resp.body), "ok");
+
+    let start = Instant::now();
+    let resp = runtime.handle(get("/")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "scheduler trap blocked HTTP requests: {:?}",
+        start.elapsed()
+    );
+
+    let recovered = wait_file_ticks(
+        &runtime,
+        |text| parse_tick_record(text).is_some_and(|(count, _)| count == 1),
+        3000,
+    )
+    .await;
+    let (count, _) = parse_tick_record(&recovered).unwrap();
+    assert_eq!(count, 1);
+    assert!(count < before_count);
+    let resp = runtime.handle(get("/")).await.unwrap();
+    assert_eq!(resp.status, 200);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn failed_spawn_has_no_scheduler_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::copy(
+        fixture("wasi_scheduler_guest.wasm"),
+        dir.path().join("index.wasm"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("__test_delay_worker_1.ms"), "350").unwrap();
+    std::fs::write(dir.path().join("__test_fail_worker_1"), "1").unwrap();
+    let mut config = cfg(dir.path(), 2000);
+    config.wasm.workers = 2;
+    config.wasm.schedule_interval = Some(Duration::from_millis(100));
+    config.wasm.mounts = vec![WasmMount {
+        guest: "/data".into(),
+        source: WasmMountSource::Data,
+        path: "shared".into(),
+        writable: true,
+    }];
+    match tessera_wasm::spawn_wasm_runtime(config) {
+        Err(WasmError::Load(message)) => {
+            assert!(
+                message.contains("injected worker init failure"),
+                "unexpected error: {message}"
+            );
+        }
+        Err(other) => panic!("expected Load error, got {other:?}"),
+        Ok(runtime) => {
+            runtime.shutdown();
+            panic!("expected startup failure, got a running runtime");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ticks = dir.path().join("data").join("shared").join("ticks");
+    assert!(
+        !ticks.exists(),
+        "scheduler must not tick before all HTTP workers initialize"
+    );
+}
+
+#[tokio::test]
+async fn file_control_reports_write_failure_without_writable_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::copy(
+        fixture("wasi_scheduler_guest.wasm"),
+        dir.path().join("index.wasm"),
+    )
+    .unwrap();
+    let mut config = cfg(dir.path(), 400);
+    config.wasm.workers = 2;
+    config.wasm.schedule_interval = Some(Duration::from_millis(100));
+    config.wasm.mounts = vec![WasmMount {
+        guest: "/data".into(),
+        source: WasmMountSource::Data,
+        path: "shared".into(),
+        writable: false,
+    }];
+    let runtime = tessera_wasm::spawn_wasm_runtime(config).unwrap();
+
+    for path in ["/file-hang", "/file-trap"] {
+        let resp = runtime.handle(get(path)).await.unwrap();
+        assert_eq!(resp.status, 500, "{path}");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.body),
+            "write-failed",
+            "{path}"
+        );
+    }
     runtime.shutdown();
 }
 
