@@ -84,10 +84,46 @@ pub(crate) struct SiteSlot {
     pub(crate) error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DomainEntry {
+    Exact(String),
+    Wildcard(String),
+}
+
+impl DomainEntry {
+    fn display(&self) -> String {
+        match self {
+            Self::Exact(host) => host.clone(),
+            Self::Wildcard(base) => format!("*.{base}"),
+        }
+    }
+}
+
+fn parse_domain_entry(raw: &str) -> Option<DomainEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        let base = normalize_host(rest);
+        if base.is_empty() || base.contains('*') {
+            return None;
+        }
+        Some(DomainEntry::Wildcard(base))
+    } else {
+        let host = normalize_host(trimmed);
+        if host.is_empty() || host.contains('*') {
+            return None;
+        }
+        Some(DomainEntry::Exact(host))
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     slots: BTreeMap<String, Arc<SiteSlot>>,
     hosts: HashMap<String, Arc<SiteSlot>>,
+    wildcards: HashMap<String, Arc<SiteSlot>>,
     default_slot: Option<Arc<SiteSlot>>,
     /// Retired runtimes still draining in-flight requests while their lease is
     /// kept alive by router tasks; tracked so host shutdown can cancel them.
@@ -104,6 +140,7 @@ impl RegistryState {
 struct Assignment {
     slots: BTreeMap<String, Arc<SiteSlot>>,
     hosts: HashMap<String, Arc<SiteSlot>>,
+    wildcards: HashMap<String, Arc<SiteSlot>>,
     default_slot: Option<Arc<SiteSlot>>,
     rejected: HashMap<String, String>,
 }
@@ -174,6 +211,7 @@ impl SiteRegistry {
 
         let mut slots = BTreeMap::new();
         let mut hosts: HashMap<String, Arc<SiteSlot>> = HashMap::new();
+        let mut wildcards: HashMap<String, Arc<SiteSlot>> = HashMap::new();
         let mut default_slot: Option<Arc<SiteSlot>> = None;
         let mut seen_ids = HashSet::new();
 
@@ -206,15 +244,22 @@ impl SiteRegistry {
                 continue;
             }
 
-            let mut domain_hosts = Vec::with_capacity(loaded.config.domains.len());
+            let mut domain_entries = Vec::with_capacity(loaded.config.domains.len());
             let mut conflicting_host = None;
             for domain in &loaded.config.domains {
-                let host = normalize_host(&domain.host);
-                if host.is_empty() || hosts.contains_key(&host) {
-                    conflicting_host = Some(host);
+                let Some(entry) = parse_domain_entry(&domain.host) else {
+                    conflicting_host = Some(String::new());
+                    break;
+                };
+                let conflict = match &entry {
+                    DomainEntry::Exact(host) => hosts.contains_key(host),
+                    DomainEntry::Wildcard(base) => wildcards.contains_key(base),
+                };
+                if conflict {
+                    conflicting_host = Some(entry.display());
                     break;
                 }
-                domain_hosts.push(host);
+                domain_entries.push(entry);
             }
             if let Some(host) = conflicting_host {
                 let summary = if host.is_empty() {
@@ -263,8 +308,15 @@ impl SiteRegistry {
             let default_site = slot.config.default;
 
             seen_ids.insert(id);
-            for host in domain_hosts {
-                hosts.insert(host, slot.clone());
+            for entry in domain_entries {
+                match entry {
+                    DomainEntry::Exact(host) => {
+                        hosts.insert(host, slot.clone());
+                    }
+                    DomainEntry::Wildcard(base) => {
+                        wildcards.insert(base, slot.clone());
+                    }
+                }
             }
             if default_site {
                 default_slot = Some(slot.clone());
@@ -275,6 +327,7 @@ impl SiteRegistry {
         *write_lock(&registry.state) = RegistryState {
             slots,
             hosts,
+            wildcards,
             default_slot,
             retired: Vec::new(),
         };
@@ -308,10 +361,16 @@ impl SiteRegistry {
 
     pub(crate) fn resolve(&self, host: &str) -> Option<Arc<SiteSlot>> {
         let state = read_lock(&self.state);
-        if !host.is_empty()
-            && let Some(slot) = state.hosts.get(host)
-        {
-            return Some(slot.clone());
+        if !host.is_empty() {
+            if let Some(slot) = state.hosts.get(host) {
+                return Some(slot.clone());
+            }
+            if let Some((label, base)) = host.split_once('.')
+                && !label.is_empty()
+                && let Some(slot) = state.wildcards.get(base)
+            {
+                return Some(slot.clone());
+            }
         }
         state.default_slot.clone()
     }
@@ -320,7 +379,12 @@ impl SiteRegistry {
         if host.is_empty() {
             return false;
         }
-        read_lock(&self.state).hosts.contains_key(host)
+        let state = read_lock(&self.state);
+        if state.hosts.contains_key(host) {
+            return true;
+        }
+        host.split_once('.')
+            .is_some_and(|(label, base)| !label.is_empty() && state.wildcards.contains_key(base))
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
@@ -434,10 +498,11 @@ impl SiteRegistry {
         let assignment = {
             let mut entries = read_lock(&self.state).slots.clone();
             entries.insert(site_name.to_string(), new_slot);
-            let (hosts, default_slot) = build_routing(&entries);
+            let (hosts, wildcards, default_slot) = build_routing(&entries);
             Assignment {
                 slots: entries,
                 hosts,
+                wildcards,
                 default_slot,
                 rejected: HashMap::new(),
             }
@@ -616,8 +681,9 @@ impl SiteRegistry {
             if let Some(runtime) = &removed.runtime {
                 state.track_retired(runtime);
             }
-            let (hosts, default_slot) = build_routing(&state.slots);
+            let (hosts, wildcards, default_slot) = build_routing(&state.slots);
             state.hosts = hosts;
+            state.wildcards = wildcards;
             state.default_slot = default_slot;
             removed
         };
@@ -636,6 +702,7 @@ impl SiteRegistry {
         let Assignment {
             slots: new_slots,
             hosts,
+            wildcards,
             default_slot,
             ..
         } = assignment;
@@ -663,6 +730,7 @@ impl SiteRegistry {
             }
             let old = std::mem::replace(&mut state.slots, new_slots.clone());
             state.hosts = hosts;
+            state.wildcards = wildcards;
             state.default_slot = default_slot;
             for (key, old_slot) in &old {
                 if new_slots
@@ -745,6 +813,7 @@ fn apply_slot(
     slot: Arc<SiteSlot>,
     slots: &mut BTreeMap<String, Arc<SiteSlot>>,
     hosts: &mut HashMap<String, Arc<SiteSlot>>,
+    wildcards: &mut HashMap<String, Arc<SiteSlot>>,
     default_slot: &mut Option<Arc<SiteSlot>>,
     seen_ids: &mut HashSet<String>,
 ) -> Result<(), String> {
@@ -752,23 +821,38 @@ fn apply_slot(
     if seen_ids.contains(&id) {
         return Err("duplicate id".to_string());
     }
-    let mut domain_hosts = Vec::with_capacity(slot.config.domains.len());
+    let mut domain_entries = Vec::with_capacity(slot.config.domains.len());
     for domain in &slot.config.domains {
-        let host = normalize_host(&domain.host);
-        if host.is_empty() {
+        let Some(entry) = parse_domain_entry(&domain.host) else {
             return Err("invalid host".to_string());
+        };
+        match &entry {
+            DomainEntry::Exact(host) => {
+                if hosts.contains_key(host) {
+                    return Err(format!("duplicate host {host}"));
+                }
+            }
+            DomainEntry::Wildcard(base) => {
+                if wildcards.contains_key(base) {
+                    return Err(format!("duplicate host *.{base}"));
+                }
+            }
         }
-        if hosts.contains_key(&host) {
-            return Err(format!("duplicate host {host}"));
-        }
-        domain_hosts.push(host);
+        domain_entries.push(entry);
     }
     if slot.config.default && default_slot.is_some() {
         return Err("extra default=true".to_string());
     }
     seen_ids.insert(id);
-    for host in domain_hosts {
-        hosts.insert(host, slot.clone());
+    for entry in domain_entries {
+        match entry {
+            DomainEntry::Exact(host) => {
+                hosts.insert(host, slot.clone());
+            }
+            DomainEntry::Wildcard(base) => {
+                wildcards.insert(base, slot.clone());
+            }
+        }
     }
     if slot.config.default {
         *default_slot = Some(slot.clone());
@@ -785,6 +869,7 @@ fn assign_with_precedence(
 ) -> Assignment {
     let mut slots = BTreeMap::new();
     let mut hosts: HashMap<String, Arc<SiteSlot>> = HashMap::new();
+    let mut wildcards: HashMap<String, Arc<SiteSlot>> = HashMap::new();
     let mut default_slot: Option<Arc<SiteSlot>> = None;
     let mut rejected = HashMap::new();
     let mut seen_ids = HashSet::new();
@@ -795,6 +880,7 @@ fn assign_with_precedence(
             slot,
             &mut slots,
             &mut hosts,
+            &mut wildcards,
             &mut default_slot,
             &mut seen_ids,
         ) {
@@ -807,6 +893,7 @@ fn assign_with_precedence(
             slot,
             &mut slots,
             &mut hosts,
+            &mut wildcards,
             &mut default_slot,
             &mut seen_ids,
         ) {
@@ -817,6 +904,7 @@ fn assign_with_precedence(
     Assignment {
         slots,
         hosts,
+        wildcards,
         default_slot,
         rejected,
     }
@@ -833,14 +921,21 @@ fn conflict_reason(
     config: &SiteConfig,
 ) -> Option<String> {
     let mut hosts: HashSet<String> = HashSet::new();
+    let mut wildcard_bases: HashSet<String> = HashSet::new();
     let mut ids: HashSet<String> = HashSet::new();
     let mut default_taken = false;
     for slot in existing.values() {
         ids.insert(slot.config.id.clone());
         for domain in &slot.config.domains {
-            let host = normalize_host(&domain.host);
-            if !host.is_empty() {
-                hosts.insert(host);
+            if let Some(entry) = parse_domain_entry(&domain.host) {
+                match entry {
+                    DomainEntry::Exact(host) => {
+                        hosts.insert(host);
+                    }
+                    DomainEntry::Wildcard(base) => {
+                        wildcard_bases.insert(base);
+                    }
+                }
             }
         }
         if slot.config.default {
@@ -851,12 +946,20 @@ fn conflict_reason(
         return Some("duplicate id".to_string());
     }
     for domain in &config.domains {
-        let host = normalize_host(&domain.host);
-        if host.is_empty() {
+        let Some(entry) = parse_domain_entry(&domain.host) else {
             return Some("invalid host".to_string());
-        }
-        if hosts.contains(&host) {
-            return Some(format!("duplicate host {host}"));
+        };
+        match entry {
+            DomainEntry::Exact(host) => {
+                if hosts.contains(&host) {
+                    return Some(format!("duplicate host {host}"));
+                }
+            }
+            DomainEntry::Wildcard(base) => {
+                if wildcard_bases.contains(&base) {
+                    return Some(format!("duplicate host *.{base}"));
+                }
+            }
         }
     }
     if config.default && default_taken {
@@ -885,21 +988,31 @@ fn sanitize_runtime_error(message: &str) -> String {
 
 fn build_routing(
     slots: &BTreeMap<String, Arc<SiteSlot>>,
-) -> (HashMap<String, Arc<SiteSlot>>, Option<Arc<SiteSlot>>) {
+) -> (
+    HashMap<String, Arc<SiteSlot>>,
+    HashMap<String, Arc<SiteSlot>>,
+    Option<Arc<SiteSlot>>,
+) {
     let mut hosts = HashMap::new();
+    let mut wildcards = HashMap::new();
     let mut default_slot = None;
     for slot in slots.values() {
         for domain in &slot.config.domains {
-            let host = normalize_host(&domain.host);
-            if !host.is_empty() {
-                hosts.insert(host, slot.clone());
+            match parse_domain_entry(&domain.host) {
+                Some(DomainEntry::Exact(host)) => {
+                    hosts.insert(host, slot.clone());
+                }
+                Some(DomainEntry::Wildcard(base)) => {
+                    wildcards.insert(base, slot.clone());
+                }
+                None => {}
             }
         }
         if slot.config.default {
             default_slot = Some(slot.clone());
         }
     }
-    (hosts, default_slot)
+    (hosts, wildcards, default_slot)
 }
 
 fn list_site_dirs(sites_root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
@@ -1157,13 +1270,14 @@ mod tests {
         });
         let mut slots = BTreeMap::new();
         slots.insert("app".to_string(), slot);
-        let (hosts, default_slot) = build_routing(&slots);
+        let (hosts, wildcards, default_slot) = build_routing(&slots);
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         SiteRegistry {
             config,
             state: RwLock::new(RegistryState {
                 slots,
                 hosts,
+                wildcards,
                 default_slot,
                 retired: Vec::new(),
             }),
@@ -1451,6 +1565,180 @@ mod tests {
         let result = tracing::subscriber::with_default(subscriber, f);
         let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
         (result, logs)
+    }
+
+    fn slot_with_toml(id: &str, toml_body: &str) -> Arc<SiteSlot> {
+        let config = tessera_config::parse_site_config(id, toml_body, SiteEntryKind::Js).unwrap();
+        Arc::new(SiteSlot {
+            config,
+            runtime: None,
+            error: None,
+        })
+    }
+
+    fn registry_from_slots(slots: BTreeMap<String, Arc<SiteSlot>>) -> SiteRegistry {
+        let base = std::env::temp_dir();
+        let config = test_config(&base, base.join("sites"));
+        let (hosts, wildcards, default_slot) = build_routing(&slots);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        SiteRegistry {
+            config,
+            state: RwLock::new(RegistryState {
+                slots,
+                hosts,
+                wildcards,
+                default_slot,
+                retired: Vec::new(),
+            }),
+            reload_lock: Mutex::new(()),
+            failures: Mutex::new(HashMap::new()),
+            last_rescan: Mutex::new(None),
+            runtime_handle: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            shutdown_tx,
+        }
+    }
+
+    #[test]
+    fn wildcard_routes_exact_then_single_label_then_default() {
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "wild".to_string(),
+            slot_with_toml(
+                "wild",
+                "id=\"wild\"\nbase_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+            ),
+        );
+        slots.insert(
+            "exact".to_string(),
+            slot_with_toml(
+                "exact",
+                "id=\"exact\"\nbase_url=\"https://api.example.com\"\n[[domains]]\nhost=\"api.example.com\"\n",
+            ),
+        );
+        slots.insert(
+            "other".to_string(),
+            slot_with_toml(
+                "other",
+                "id=\"other\"\nbase_url=\"https://a.sub.example.com\"\n[[domains]]\nhost=\"*.sub.example.com\"\n",
+            ),
+        );
+        slots.insert(
+            "fallback".to_string(),
+            slot_with_toml(
+                "fallback",
+                "id=\"fallback\"\nbase_url=\"https://fallback.test\"\ndefault=true\n[[domains]]\nhost=\"fallback.test\"\n",
+            ),
+        );
+        let registry = registry_from_slots(slots);
+
+        // Exact beats wildcard.
+        assert_eq!(
+            registry.resolve("api.example.com").unwrap().config.id,
+            "exact"
+        );
+        // Single-label wildcard matches.
+        assert_eq!(
+            registry.resolve("x.example.com").unwrap().config.id,
+            "wild"
+        );
+        // Multi-label and root do not match *.example.com, so they fall to default.
+        assert_eq!(
+            registry.resolve("a.b.example.com").unwrap().config.id,
+            "fallback"
+        );
+        assert_eq!(
+            registry.resolve("example.com").unwrap().config.id,
+            "fallback"
+        );
+        assert_eq!(
+            registry.resolve("unknown.test").unwrap().config.id,
+            "fallback"
+        );
+        // Nested wildcard is matched by its own base.
+        assert_eq!(
+            registry.resolve("x.sub.example.com").unwrap().config.id,
+            "other"
+        );
+        assert!(registry.has_host("x.example.com"));
+        assert!(registry.has_host("api.example.com"));
+        assert!(registry.has_host("x.sub.example.com"));
+        assert!(!registry.has_host("a.b.example.com"));
+        assert!(!registry.has_host("example.com"));
+        assert!(!registry.has_host("unknown.test"));
+    }
+
+    #[test]
+    fn removing_wildcard_site_releases_route_and_restores_default() {
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "wild".to_string(),
+            slot_with_toml(
+                "wild",
+                "id=\"wild\"\nbase_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+            ),
+        );
+        slots.insert(
+            "fallback".to_string(),
+            slot_with_toml(
+                "fallback",
+                "id=\"fallback\"\nbase_url=\"https://fallback.test\"\ndefault=true\n[[domains]]\nhost=\"fallback.test\"\n",
+            ),
+        );
+        let registry = registry_from_slots(slots);
+        assert_eq!(
+            registry.resolve("x.example.com").unwrap().config.id,
+            "wild"
+        );
+        assert!(registry.has_host("x.example.com"));
+
+        registry.remove_site_locked("wild");
+        assert_eq!(
+            registry.resolve("x.example.com").unwrap().config.id,
+            "fallback"
+        );
+        assert!(!registry.has_host("x.example.com"));
+    }
+
+    #[test]
+    fn wildcard_scan_duplicate_conflict_and_exact_coexist() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let write_site = |id: &str, toml: &str, body: &'static str| {
+            let dir = sites.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("site.toml"), toml).unwrap();
+            std::fs::write(dir.join("index.js"), body).unwrap();
+        };
+        write_site(
+            "aaa",
+            "id=\"aaa\"\nbase_url=\"https://s.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+            "app.get(\"/\", function(){ return \"aaa\"; });",
+        );
+        write_site(
+            "zzz",
+            "id=\"zzz\"\nbase_url=\"https://s2.example.com\"\n[[domains]]\nhost=\"*.example.com\"\n",
+            "app.get(\"/\", function(){ return \"zzz\"; });",
+        );
+        write_site(
+            "exact",
+            "id=\"exact\"\nbase_url=\"https://api.example.com\"\n[[domains]]\nhost=\"api.example.com\"\n",
+            "app.get(\"/\", function(){ return \"exact\"; });",
+        );
+        let config = test_config(root.path(), sites);
+        let (registry, logs) = capture_logs(|| SiteRegistry::scan(&config).unwrap());
+        assert_eq!(
+            registry.resolve("x.example.com").unwrap().config.id,
+            "aaa"
+        );
+        assert_eq!(
+            registry.resolve("api.example.com").unwrap().config.id,
+            "exact"
+        );
+        assert!(!read_lock(&registry.state).slots.contains_key("zzz"));
+        assert!(logs.contains("duplicate host *.example.com") || logs.contains("duplicate or invalid host"));
+        assert!(logs.contains("site_dir=zzz"));
+        registry.shutdown();
     }
 
     #[test]

@@ -147,6 +147,56 @@ async fn routes_sites_default_healthz_redirect_and_errors() {
 }
 
 #[tokio::test]
+async fn wildcard_host_routes_through_router_with_https_redirect() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    write_site(
+        &sites.join("wild"),
+        "id=\"wild\"\nbase_url=\"https://go.example.com\"\n[[domains]]\nhost=\"go.example.com\"\n[[domains]]\nhost=\"*.go.example.com\"\n",
+        "index.js",
+        b"app.get(\"/\", function(ctx){ return \"wild:\" + ctx.host; });",
+    );
+    let host = tessera_host::build_host(host_config(root.path(), sites, None)).unwrap();
+    let app = host.router();
+
+    let resp = app
+        .clone()
+        .oneshot(request("abc.go.example.com", "/"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        &body_bytes(resp).await[..],
+        br#""wild:abc.go.example.com""#
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(request("a.b.go.example.com", "/"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    let resp = app
+        .clone()
+        .oneshot(request_with(
+            "abc.go.example.com",
+            "GET",
+            "/",
+            Body::empty(),
+            &[("x-forwarded-proto", "http")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 301);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "https://go.example.com/"
+    );
+    host.shutdown();
+}
+
+#[tokio::test]
 async fn healthz_methods_and_redirect_bypass() {
     let root = tempfile::tempdir().unwrap();
     let sites = root.path().join("sites");
