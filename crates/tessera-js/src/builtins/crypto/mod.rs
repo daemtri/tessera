@@ -1,12 +1,15 @@
-//! `crypto` built-in module: encoding, randomness, timing-safe comparison and AES.
+//! `crypto` built-in module: encoding, randomness, timing-safe comparison, AES,
+//! RSA and ECDSA.
 
 mod aes;
+pub(crate) mod ecdsa;
+pub(crate) mod rsa;
 
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue};
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 
-use crate::builtins::encoding::{Encoding, check_sync_size};
+use crate::builtins::encoding::{Encoding, MAX_SYNC_BYTES, check_sync_size};
 use crate::builtins::{
     arg_string, error, module_object, native_function, option_encoding, option_string,
     option_value, options_object, type_error,
@@ -20,6 +23,70 @@ pub(crate) fn fill_random(bytes: &mut [u8]) -> JsResult<()> {
     let mut rng = OsRng;
     rng.try_fill_bytes(bytes)
         .map_err(|_| error("random generation failed"))
+}
+
+/// Bounds a synchronous Rust-side input or output in bytes.
+pub(crate) fn check_rust_size(len: usize, field: &str) -> Result<(), String> {
+    if len > MAX_SYNC_BYTES {
+        Err(format!("{field} exceeds 16 MiB limit"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Validate a single PEM block and return its label without exposing its body.
+pub(crate) fn pem_label(pem: &str) -> Result<&str, String> {
+    let invalid = || "invalid PEM encoding".to_string();
+    let trimmed = pem.trim();
+    let rest = trimmed.strip_prefix("-----BEGIN ").ok_or_else(invalid)?;
+    let (label, rest) = rest.split_once("-----").ok_or_else(invalid)?;
+    if label.is_empty()
+        || label.len() > 64
+        || label
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return Err(invalid());
+    }
+    let end_marker = format!("-----END {label}-----");
+    let (body, after) = rest.split_once(&end_marker).ok_or_else(invalid)?;
+    if !after.trim().is_empty() || body.contains("-----") {
+        return Err(invalid());
+    }
+    let mut has_content = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        has_content = true;
+        if !line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            return Err(invalid());
+        }
+    }
+    if !has_content {
+        return Err(invalid());
+    }
+    Ok(label)
+}
+
+/// Extract the SubjectPublicKeyInfo DER from a PEM-encoded X.509 certificate.
+pub(crate) fn certificate_spki_der(pem: &str) -> Result<Vec<u8>, String> {
+    let invalid = || "invalid certificate".to_string();
+    let (remainder, block) =
+        x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|_| invalid())?;
+    if block.label != "CERTIFICATE" || !remainder.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err(invalid());
+    }
+    let (remainder, certificate) =
+        x509_parser::parse_x509_certificate(&block.contents).map_err(|_| invalid())?;
+    if !remainder.is_empty() {
+        return Err(invalid());
+    }
+    Ok(certificate.public_key().raw.to_vec())
 }
 
 /// Read a required string option field.
@@ -164,6 +231,8 @@ pub(crate) fn build(context: &mut Context) -> JsResult<JsValue> {
     let timing_safe_equal =
         native_function(context, "timingSafeEqual", 3, native_timing_safe_equal);
     let aes = aes::build(context)?;
+    let rsa = rsa::build(context)?;
+    let ecdsa = ecdsa::build(context)?;
     Ok(module_object(
         context,
         vec![
@@ -173,6 +242,8 @@ pub(crate) fn build(context: &mut Context) -> JsResult<JsValue> {
             ("randomUUID", random_uuid),
             ("timingSafeEqual", timing_safe_equal),
             ("aes", aes),
+            ("rsa", rsa),
+            ("ecdsa", ecdsa),
         ],
     ))
 }
