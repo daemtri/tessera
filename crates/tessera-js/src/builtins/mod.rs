@@ -3,6 +3,7 @@
 pub(crate) mod crypto;
 pub(crate) mod encoding;
 pub(crate) mod hash;
+pub(crate) mod http_client;
 pub(crate) mod jwt;
 pub(crate) mod url;
 
