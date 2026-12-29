@@ -1,0 +1,4 @@
+base_url = "https://inkos.guizhouxinfu.com"
+
+[[domains]]
+  host = "inkos.guizhouxinfu.com"
