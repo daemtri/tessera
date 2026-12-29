@@ -3,6 +3,7 @@
 pub(crate) mod crypto;
 pub(crate) mod encoding;
 pub(crate) mod hash;
+pub(crate) mod jwt;
 pub(crate) mod url;
 
 use boa_engine::native_function::NativeFunctionPointer;
@@ -30,6 +31,7 @@ pub(crate) fn load(name: &str, context: &mut Context) -> JsResult<JsValue> {
     match name {
         "crypto" => crypto::build(context),
         "hash" => hash::build(context),
+        "jwt" => jwt::build(context),
         "url" => url::build(context),
         _ => Err(error("unknown builtin module")),
     }
