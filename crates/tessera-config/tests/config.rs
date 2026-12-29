@@ -420,7 +420,6 @@ fn site_base_url_and_domain_rules() {
         );
     }
     for bad_host in [
-        "*.example.com",
         "192.168.1.1",
         "x.example.com:8080",
         "https://x.example.com",
@@ -447,6 +446,118 @@ fn site_base_url_and_domain_rules() {
     // Empty certificate reference is rejected.
     let empty_cert = "id = \"demo\"\nbase_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\ncertificate = \"\"\n";
     assert!(parse_site_config("demo", empty_cert, SiteEntryKind::Js).is_err());
+}
+
+#[test]
+fn site_domains_allow_single_label_wildcards() {
+    let valid = r#"
+id = "demo"
+base_url = "https://s.example.com"
+[[domains]]
+host = "s.example.com"
+[[domains]]
+host = "*.example.com"
+"#;
+    let cfg = parse_site_config("demo", valid, SiteEntryKind::Js).unwrap();
+    let hosts: Vec<&str> = cfg.domains.iter().map(|d| d.host.as_str()).collect();
+    assert_eq!(hosts, vec!["s.example.com", "*.example.com"]);
+
+    // Wildcard alone covers a single-label base_url host.
+    let wildcard_only = r#"
+id = "demo"
+base_url = "https://s.example.com"
+[[domains]]
+host = "*.example.com"
+"#;
+    assert!(parse_site_config("demo", wildcard_only, SiteEntryKind::Js).is_ok());
+
+    // Wildcard does not cover the root domain.
+    let root = r#"
+id = "demo"
+base_url = "https://example.com"
+[[domains]]
+host = "*.example.com"
+"#;
+    assert!(parse_site_config("demo", root, SiteEntryKind::Js).is_err());
+
+    // Wildcard does not cover a multi-label host.
+    let deep = r#"
+id = "demo"
+base_url = "https://a.b.example.com"
+[[domains]]
+host = "*.example.com"
+"#;
+    assert!(parse_site_config("demo", deep, SiteEntryKind::Js).is_err());
+
+    // Root + wildcard may coexist.
+    let both = r#"
+id = "demo"
+base_url = "https://example.com"
+[[domains]]
+host = "example.com"
+[[domains]]
+host = "*.example.com"
+"#;
+    let cfg = parse_site_config("demo", both, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.domains.len(), 2);
+
+    // Malformed wildcard hosts are rejected.
+    for bad_host in [
+        "*foo.com",
+        "a.*.com",
+        "*.*.example.com",
+        "*.",
+        "*.127.0.0.1",
+        "*.example.com:80",
+        "*.example.com/path",
+    ] {
+        let src = format!(
+            "id = \"demo\"\nbase_url = \"https://s.example.com\"\n[[domains]]\nhost = \"s.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n"
+        );
+        assert!(
+            parse_site_config("demo", &src, SiteEntryKind::Js).is_err(),
+            "host {bad_host} should be rejected"
+        );
+    }
+
+    // Duplicate wildcard (case/trailing-dot normalized) is rejected.
+    let dup = "id = \"demo\"\nbase_url = \"https://s.example.com\"\n[[domains]]\nhost = \"*.example.com\"\n[[domains]]\nhost = \"*.EXAMPLE.com.\"\n";
+    assert!(parse_site_config("demo", dup, SiteEntryKind::Js).is_err());
+}
+
+#[test]
+fn wasm_schedule_interval_validation() {
+    let base = "id = \"demo\"\nbase_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+
+    let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
+    assert_eq!(cfg.wasm.unwrap().schedule_interval, None);
+    assert_eq!(WasmConfig::default().schedule_interval, None);
+
+    for (value, expected) in [
+        ("60s", Duration::from_secs(60)),
+        ("100ms", Duration::from_millis(100)),
+        ("1h", Duration::from_secs(3600)),
+    ] {
+        let src = format!("{base}[wasm]\nschedule_interval = \"{value}\"\n");
+        let wasm = parse_site_config("demo", &src, SiteEntryKind::Wasm)
+            .unwrap()
+            .wasm
+            .unwrap();
+        assert_eq!(wasm.schedule_interval, Some(expected), "value {value}");
+    }
+
+    for bad in ["0", "50ms", "3601s", "2h", "abc", "60", ""] {
+        let src = format!("{base}[wasm]\nschedule_interval = \"{bad}\"\n");
+        let err = parse_site_config("demo", &src, SiteEntryKind::Wasm).unwrap_err();
+        assert!(
+            err.to_string().contains("wasm.schedule_interval"),
+            "value {bad:?}: {err}"
+        );
+    }
+
+    // [wasm] remains wasm-only.
+    let js = format!("{base}[wasm]\nschedule_interval = \"60s\"\n");
+    assert!(parse_site_config("demo", &js, SiteEntryKind::Js).is_err());
 }
 
 #[test]

@@ -150,6 +150,7 @@ pub struct WasmConfig {
     pub fuel: Option<u64>,
     pub env: BTreeMap<String, String>,
     pub mounts: Vec<WasmMount>,
+    pub schedule_interval: Option<Duration>,
 }
 
 impl Default for WasmConfig {
@@ -159,6 +160,7 @@ impl Default for WasmConfig {
             fuel: None,
             env: BTreeMap::new(),
             mounts: Vec::new(),
+            schedule_interval: None,
         }
     }
 }
@@ -250,6 +252,7 @@ struct RawDatabase {
 struct RawWasm {
     max_memory_bytes: Option<i64>,
     fuel: Option<i64>,
+    schedule_interval: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     fs: Option<RawWasmFs>,
@@ -380,7 +383,7 @@ pub fn parse_site_config(
             .host
             .as_deref()
             .ok_or_else(|| ConfigError::invalid(&host_field, "缺少必填字段 host"))?;
-        let host = normalize_domain(host_raw, &host_field, false)?;
+        let host = normalize_domain(host_raw, &host_field, true)?;
         if !seen_hosts.insert(host.clone()) {
             return Err(ConfigError::invalid(
                 host_field,
@@ -402,7 +405,10 @@ pub fn parse_site_config(
         };
         domains.push(DomainConfig { host, certificate });
     }
-    if !seen_hosts.contains(&base_host) {
+    if !domains
+        .iter()
+        .any(|domain| domain_covers_host(&domain.host, &base_host))
+    {
         return Err(ConfigError::invalid(
             "base_url",
             format!("base_url 的主机 {base_host:?} 不在 domains 中"),
@@ -896,6 +902,20 @@ fn parse_wasm(raw: RawWasm) -> Result<WasmConfig, ConfigError> {
             ));
         }
     };
+    let schedule_interval = match raw.schedule_interval {
+        None => None,
+        Some(value) => {
+            let duration = parse_duration_unbounded(&value)
+                .map_err(|err| ConfigError::invalid("wasm.schedule_interval", err.to_string()))?;
+            if duration < Duration::from_millis(100) || duration > Duration::from_secs(3600) {
+                return Err(ConfigError::invalid(
+                    "wasm.schedule_interval",
+                    "时长必须在 100ms–1h 之间",
+                ));
+            }
+            Some(duration)
+        }
+    };
 
     let mut env = BTreeMap::new();
     for (key, value) in raw.env {
@@ -952,6 +972,7 @@ fn parse_wasm(raw: RawWasm) -> Result<WasmConfig, ConfigError> {
         fuel,
         env,
         mounts,
+        schedule_interval,
     })
 }
 
@@ -1091,6 +1112,16 @@ fn normalize_domain(raw: &str, field: &str, allow_wildcard: bool) -> Result<Stri
         }
     }
     Ok(if wildcard { format!("*.{base}") } else { base })
+}
+
+fn domain_covers_host(domain: &str, host: &str) -> bool {
+    if let Some(base) = domain.strip_prefix("*.") {
+        return host
+            .strip_suffix(base)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty() && !label.contains('.'));
+    }
+    domain == host
 }
 
 fn domain_in_zone(domain: &str, zone: &str) -> bool {
