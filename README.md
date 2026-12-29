@@ -8,7 +8,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
-- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供。
+- **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义 WIT `tessera:database@0.1.0` 与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
 - **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
@@ -142,7 +142,7 @@ default = true
 
 - 必填字段为 `id`、`base_url` 和至少一个 `[[domains]]`；`base_url` 的主机必须在 `domains` 中。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
-- `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），详见下方“数据库 app.db”。
+- `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），Wasm 站点通过 `tessera:database@0.1.0` 复用同一套 `tessera-db` 运行时；详见下方“数据库 app.db”和“Wasm 站点数据库”。
 - `[certificates.<name>]` 配置自动 SSL 证书分组，结构见下方“证书配置”。
 - `[wasm]`、`[wasm.env]`、`[wasm.fs]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
 - 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
@@ -523,7 +523,7 @@ app.every(60000, async function () {
 
 ### 数据库 app.db
 
-JS 站点配置任意 `[databases.<name>]` 后获得 `app.db` 对象（`app.db` 本身冻结）；未配置任何数据库时 `app.db === undefined`。Wasm 站点没有 `app.db`。连接池按命名连接和池惰性初始化，站点加载阶段不连接数据库、不创建数据库文件；加载完成前调用终端或事务方法返回 rejected Promise `database is only available after load`。DSN 只来自 `site.toml`，不会出现在 `app.settings`、JS、错误或日志中。
+JS 站点配置任意 `[databases.<name>]` 后获得 `app.db` 对象（`app.db` 本身冻结）；未配置任何数据库时 `app.db === undefined`。Wasm 站点没有 JS `app.db` 对象，而是通过 `tessera:database@0.1.0` WIT 接口共享同一套 `tessera-db` 数据库运行时（见“Wasm 站点数据库”）。连接池按命名连接和池惰性初始化，站点加载阶段不连接数据库、不创建数据库文件；加载完成前调用终端或事务方法返回 rejected Promise `database is only available after load`。DSN 只来自 `site.toml`，不会出现在 `app.settings`、JS、错误或日志中。
 
 #### 配置 `[databases.<name>]`
 
@@ -664,6 +664,44 @@ mounts = [
 - **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
 - **资源限制**：线性内存受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
 
+### Wasm 站点数据库（`tessera:database@0.1.0`）
+
+Wasm 站点复用站点现有的 `[databases.<name>]` 配置（`sqlite` / `mysql` / `postgres`），与 JS 站点共享公共 `tessera-db` 运行时的驱动、连接池、读写分离、事务和限制；DSN 只存在于宿主配置中，不进入 Wasm 内存、`wasi:config/store`、错误或日志。Wasm 侧不提供 JS 的链式 `table` 查询构建器，接口为 SQL + 事务级：
+
+- `open(name: option<string>, mode: mode) -> result<connection, error>`：`name = none` 打开默认连接，`some("x")` 打开命名连接；`mode` 为 `auto` / `read` / `write`。未配置默认连接返回 `no-default-connection`，名称不存在返回 `not-found`。
+- `connection.query(sql, params)`：读路径；`auto` 模式优先轮询 `read_dsns` 读副本，失败回退主库；`write` 强制主库。`connection.exec(sql, params)`：写/DDL 路径，返回受影响行数；`read` 模式返回 `read-only-connection`。
+- `connection.begin-transaction() -> result<transaction, error>`：每个连接资源同时最多一个活动事务，重复开启返回 `nested-transaction`，`read` 模式返回 `read-only-transaction`。`transaction` 提供 `query` / `exec` / `commit` / `rollback`，事务内固定走主库；`commit`/`rollback` 后继续操作返回 `transaction-closed`；事务资源被 drop 或实例销毁时自动回滚。
+- 强类型值：参数支持 `null`、`boolean`、`integer`（s64）、`float`（有限值）、`text`；`json` 或非有限浮点参数返回 `unsupported-value`。结果沿用 JS 转换规则：安全整数为 `integer`，超出安全范围的整数、decimal、日期时间、BLOB（UTF-8 lossy）为 `text`，JSON/JSONB 数组或对象为 `json`（紧凑 JSON 文本）。
+- 限制：每站点最多 64 个在途数据库操作（`too-many-requests`，不排队），单次查询结果不超过 16 MiB（`result-too-large`）；错误只返回固定 `error` variant，不含 DSN、SQL、参数、行内容或驱动原始文本。
+- 生命周期与取消：每个 Wasm 站点 worker 持有一个 `DatabaseManager`，连接池在组件实例因 trap/超时/失败重建后复用；请求受 `runtime_timeout` 约束，超时/失败/实例销毁会取消进行中的操作并回滚未提交事务。连接资源可跨请求复用，但实例重建后资源表清空，guest 需重新 `open`。
+- 测试边界：SQLite 使用真实文件集成测试；MySQL/PostgreSQL 由共享 `tessera-db` 驱动编译与单元测试覆盖，真实外部数据库联调不在本轮范围。
+
+最小 guest 示例（`wit-bindgen`）：
+
+```wit
+world app-db {
+  import tessera:database/database@0.1.0;
+}
+```
+
+```rust
+use database_imports::tessera::database::database::{self, Mode, Value};
+
+let conn = database::open(None, Mode::Auto)?;
+conn.exec(
+    "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT)",
+    &[],
+)?;
+conn.exec(
+    "INSERT INTO items (id, name) VALUES (?, ?)",
+    &[Value::Text("a".into()), Value::Text("alpha".into())],
+)?;
+let rows = conn.query(
+    "SELECT id, name FROM items WHERE id = ?",
+    &[Value::Text("a".into())],
+)?;
+```
+
 ## 安全与限制
 
 - 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担，自动 SSL 只负责签发/续期并将证书部署到 ALB 或本地文件。
@@ -721,4 +759,4 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config/-keyvalue、Turso（SQLite）、MiniJinja、TOML/serde、clap、notify、tracing。
+技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config/-keyvalue、tessera-db（共用的 SQLite/Turso、MySQL/PostgreSQL sqlx 运行时）、MiniJinja、TOML/serde、clap、notify、tracing。
