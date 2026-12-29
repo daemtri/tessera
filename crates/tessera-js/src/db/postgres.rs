@@ -138,8 +138,8 @@ fn pg_row_to_json(row: &PgRow) -> Result<Map<String, JsonValue>, DbError> {
     Ok(map)
 }
 
-pub(crate) async fn postgres_query(
-    conn: &mut PgConn,
+pub(crate) async fn postgres_query_on(
+    conn: &mut PgConnection,
     sql: &str,
     params: &[DbValue],
 ) -> Result<Vec<Map<String, JsonValue>>, DbError> {
@@ -154,14 +154,14 @@ pub(crate) async fn postgres_query(
         };
     }
     let rows = query
-        .fetch_all(&mut conn.connection)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
     rows.iter().map(pg_row_to_json).collect()
 }
 
-pub(crate) async fn postgres_execute(
-    conn: &mut PgConn,
+pub(crate) async fn postgres_execute_on(
+    conn: &mut PgConnection,
     sql: &str,
     params: &[DbValue],
 ) -> Result<u64, DbError> {
@@ -176,10 +176,57 @@ pub(crate) async fn postgres_execute(
         };
     }
     let result = query
-        .execute(&mut conn.connection)
+        .execute(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
     Ok(result.rows_affected())
+}
+
+pub(crate) async fn postgres_query(
+    conn: &mut PgConn,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<Map<String, JsonValue>>, DbError> {
+    postgres_query_on(&mut conn.connection, sql, params).await
+}
+
+pub(crate) async fn postgres_execute(
+    conn: &mut PgConn,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<u64, DbError> {
+    postgres_execute_on(&mut conn.connection, sql, params).await
+}
+
+pub(crate) async fn postgres_run_insert_batch(
+    conn: &mut PgConn,
+    statements: &[super::query::SqlStatement],
+) -> Result<u64, DbError> {
+    let mut transaction = SqlxConnection::begin(&mut conn.connection)
+        .await
+        .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
+    let result: Result<u64, DbError> = async {
+        let mut total = 0u64;
+        for statement in statements {
+            total +=
+                postgres_execute_on(&mut *transaction, &statement.sql, &statement.params).await?;
+        }
+        Ok(total)
+    }
+    .await;
+    match result {
+        Ok(total) => {
+            transaction
+                .commit()
+                .await
+                .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
+            Ok(total)
+        }
+        Err(err) => {
+            let _ = transaction.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

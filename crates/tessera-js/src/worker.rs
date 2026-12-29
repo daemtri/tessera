@@ -12,6 +12,7 @@ use crate::JsConfig;
 use crate::JsError;
 use crate::builtins::http_client::{HttpResponseData, HttpTaskError};
 use crate::context::JsEngine;
+use crate::db::DbCompletion;
 
 pub(crate) struct HttpCompletion {
     pub(crate) op_id: u64,
@@ -25,6 +26,7 @@ pub(crate) enum WorkerEvent {
         reply: oneshot::Sender<Result<RuntimeResponse, RuntimeError>>,
     },
     HttpComplete(HttpCompletion),
+    DbComplete(DbCompletion),
     StopTimers,
     Shutdown,
 }

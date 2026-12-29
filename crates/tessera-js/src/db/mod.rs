@@ -10,17 +10,31 @@ pub(crate) mod sqlx_common;
 pub(crate) mod value;
 
 use crate::JsDatabaseConfig;
+use crate::worker::WorkerEvent;
 use error::{DbError, DbErrorKind};
-use mysql::{MySqlFactory, create_mysql_pool, mysql_execute, mysql_query};
+use mysql::{
+    MySqlFactory, create_mysql_pool, mysql_execute, mysql_execute_on, mysql_query,
+    mysql_query_on, mysql_run_insert_batch,
+};
 use pool::{Pool, PoolConfig, PooledConn};
-use postgres::{PgFactory, create_postgres_pool, postgres_execute, postgres_query};
-use query::{DbMode, DbOperationSpec, DriverKind, SqlStatement, render_operation};
+use postgres::{
+    PgFactory, create_postgres_pool, postgres_execute, postgres_execute_on, postgres_query,
+    postgres_query_on, postgres_run_insert_batch,
+};
+use query::{DbMode, DbOperationSpec, DriverKind, SqlStatement, render_create_rows, render_operation};
 use serde_json::{Map, Value as JsonValue, json};
-use sqlite::{SqliteFactory, create_sqlite_pool, sqlite_execute, sqlite_query};
+use sqlite::{
+    SqliteFactory, create_sqlite_pool, map_turso_error, sqlite_execute, sqlite_execute_on,
+    sqlite_query, sqlite_query_on, sqlite_run_insert_batch,
+};
+use sqlx::Connection as SqlxConnection;
+use sqlx_common::classify_sqlx_error;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
+use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
 use value::DbValue;
 
@@ -33,24 +47,25 @@ pub(crate) struct DbCompletion {
     pub result: Result<JsonValue, DbError>,
 }
 
+#[derive(Clone)]
 enum PoolSlot {
     Sqlite {
         dsn: String,
         read_only: bool,
         config: PoolConfig,
-        cell: OnceCell<Arc<Pool<SqliteFactory>>>,
+        cell: Arc<OnceCell<Arc<Pool<SqliteFactory>>>>,
     },
     MySql {
         dsn: String,
         read_only: bool,
         config: PoolConfig,
-        cell: OnceCell<Arc<Pool<MySqlFactory>>>,
+        cell: Arc<OnceCell<Arc<Pool<MySqlFactory>>>>,
     },
     Postgres {
         dsn: String,
         read_only: bool,
         config: PoolConfig,
-        cell: OnceCell<Arc<Pool<PgFactory>>>,
+        cell: Arc<OnceCell<Arc<Pool<PgFactory>>>>,
     },
 }
 
@@ -61,19 +76,19 @@ impl PoolSlot {
                 dsn,
                 read_only,
                 config,
-                cell: OnceCell::new(),
+                cell: Arc::new(OnceCell::new()),
             },
             DriverKind::MySql => Self::MySql {
                 dsn,
                 read_only,
                 config,
-                cell: OnceCell::new(),
+                cell: Arc::new(OnceCell::new()),
             },
             DriverKind::Postgres => Self::Postgres {
                 dsn,
                 read_only,
                 config,
-                cell: OnceCell::new(),
+                cell: Arc::new(OnceCell::new()),
             },
         }
     }
@@ -220,10 +235,53 @@ struct ConnectionRuntime {
     round_robin: AtomicUsize,
 }
 
+pub(crate) enum TxCommand {
+    Operation {
+        request_id: u64,
+        op_id: u64,
+        spec: DbOperationSpec,
+    },
+    Commit {
+        request_id: u64,
+        op_id: u64,
+    },
+    Rollback {
+        request_id: u64,
+        op_id: u64,
+    },
+}
+
+struct TxHandle {
+    sender: tokio_mpsc::UnboundedSender<TxCommand>,
+    op_id: u64,
+    cancel: CancellationToken,
+}
+
 pub(crate) struct DatabaseManager {
     site_id: String,
     connections: BTreeMap<String, ConnectionRuntime>,
     default_name: Option<String>,
+    transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
+}
+
+fn remove_tx(transactions: &Arc<Mutex<BTreeMap<u64, TxHandle>>>, tx_id: u64) {
+    transactions
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&tx_id);
+}
+
+fn send_completion(
+    event_tx: &std::sync::mpsc::Sender<WorkerEvent>,
+    op_id: u64,
+    request_id: u64,
+    result: Result<JsonValue, DbError>,
+) {
+    let _ = event_tx.send(WorkerEvent::DbComplete(DbCompletion {
+        op_id,
+        request_id,
+        result,
+    }));
 }
 
 fn parse_driver(driver: &str) -> Option<DriverKind> {
@@ -348,6 +406,7 @@ impl DatabaseManager {
             site_id,
             connections,
             default_name,
+            transactions: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -384,8 +443,15 @@ impl DatabaseManager {
         let driver = runtime
             .driver
             .ok_or(DbError::from(DbErrorKind::InvalidConfig))?;
-        if matches!(spec, DbOperationSpec::Create { rows, .. } if rows.len() > 1) {
-            return Err(DbErrorKind::InvalidArgument.into());
+        if let DbOperationSpec::Create { table, rows } = spec
+            && rows.len() > 1
+        {
+            if mode == DbMode::Read {
+                return Err(DbErrorKind::ReadOnlyWrite.into());
+            }
+            return self
+                .execute_create_batch(runtime, driver, table, rows, cancel)
+                .await;
         }
         let statement = render_operation(driver, mode, spec)?;
         let is_query = matches!(
@@ -459,6 +525,727 @@ impl DatabaseManager {
             return Err(DbErrorKind::ResultTooLarge.into());
         }
         Ok(output)
+    }
+
+    async fn execute_create_batch(
+        &self,
+        runtime: &ConnectionRuntime,
+        driver: DriverKind,
+        table: &str,
+        rows: &[JsonValue],
+        cancel: &CancellationToken,
+    ) -> Result<JsonValue, DbError> {
+        let statements = render_create_rows(driver, table, rows)?;
+        let primary = runtime
+            .write_pool
+            .as_ref()
+            .ok_or(DbError::from(DbErrorKind::InvalidConfig))?;
+        if cancel.is_cancelled() {
+            return Err(DbErrorKind::Canceled.into());
+        }
+        let mut conn = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DbErrorKind::Canceled.into()),
+            result = primary.acquire(cancel) => result?,
+        };
+        let result = match (&mut conn, driver) {
+            (AcquiredConn::Sqlite(pooled), DriverKind::Sqlite) => {
+                cancellable(cancel, sqlite_run_insert_batch(pooled.conn_mut(), &statements)).await
+            }
+            (AcquiredConn::MySql(pooled), DriverKind::MySql) => {
+                cancellable(cancel, mysql_run_insert_batch(pooled.conn_mut(), &statements)).await
+            }
+            (AcquiredConn::Postgres(pooled), DriverKind::Postgres) => {
+                cancellable(
+                    cancel,
+                    postgres_run_insert_batch(pooled.conn_mut(), &statements),
+                )
+                .await
+            }
+            _ => Err(DbError::from(DbErrorKind::OperationFailed)),
+        };
+        match result {
+            Ok(total) => {
+                conn.release();
+                Ok(json!({ "rowsAffected": total }))
+            }
+            Err(err) => {
+                drop(conn);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn start_transaction(
+        &self,
+        event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+        op_id: u64,
+        request_id: u64,
+        tx_id: u64,
+        connection: &str,
+        cancel: CancellationToken,
+    ) {
+        if cancel.is_cancelled() {
+            send_completion(&event_tx, op_id, request_id, Err(DbErrorKind::Canceled.into()));
+            return;
+        }
+        let Some(runtime) = self.connections.get(connection) else {
+            send_completion(&event_tx, op_id, request_id, Err(DbErrorKind::NotFound.into()));
+            return;
+        };
+        let Some(driver) = runtime.driver else {
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::InvalidConfig.into()),
+            );
+            return;
+        };
+        let Some(slot) = runtime.write_pool.clone() else {
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::InvalidConfig.into()),
+            );
+            return;
+        };
+        let tx_cancel = cancel.child_token();
+        let (sender, receiver) = tokio_mpsc::unbounded_channel();
+        {
+            let mut transactions = self
+                .transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if transactions.contains_key(&tx_id) {
+                drop(transactions);
+                send_completion(
+                    &event_tx,
+                    op_id,
+                    request_id,
+                    Err(DbErrorKind::InvalidArgument.into()),
+                );
+                return;
+            }
+            transactions.insert(
+                tx_id,
+                TxHandle {
+                    sender,
+                    op_id,
+                    cancel: tx_cancel.clone(),
+                },
+            );
+        }
+        let Ok(tokio_runtime) = crate::runtime::shared() else {
+            remove_tx(&self.transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::OperationFailed.into()),
+            );
+            return;
+        };
+        let transactions = self.transactions.clone();
+        tokio_runtime.spawn(run_transaction_actor(
+            slot,
+            driver,
+            receiver,
+            event_tx,
+            op_id,
+            request_id,
+            tx_id,
+            tx_cancel,
+            transactions,
+        ));
+    }
+
+    pub(crate) fn send_tx_command(
+        &self,
+        tx_id: u64,
+        command: TxCommand,
+    ) -> Result<(), DbError> {
+        let terminal = matches!(
+            command,
+            TxCommand::Commit { .. } | TxCommand::Rollback { .. }
+        );
+        let sender = {
+            let mut transactions = self
+                .transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let Some(handle) = transactions.get(&tx_id) else {
+                return Err(DbErrorKind::TransactionClosed.into());
+            };
+            let sender = handle.sender.clone();
+            if terminal {
+                transactions.remove(&tx_id);
+            }
+            sender
+        };
+        if sender.send(command).is_err() {
+            remove_tx(&self.transactions, tx_id);
+            return Err(DbErrorKind::TransactionClosed.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_transaction(&self, tx_id: u64) {
+        let handle = self
+            .transactions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&tx_id);
+        if let Some(handle) = handle {
+            handle.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_operation_transactions(&self, op_id: u64) {
+        let mut cancels = Vec::new();
+        {
+            let mut transactions = self
+                .transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let ids: Vec<u64> = transactions
+                .iter()
+                .filter(|(_, handle)| handle.op_id == op_id)
+                .map(|(tx_id, _)| *tx_id)
+                .collect();
+            for tx_id in ids {
+                if let Some(handle) = transactions.remove(&tx_id) {
+                    cancels.push(handle.cancel);
+                }
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+}
+
+async fn cancellable<F, T>(cancel: &CancellationToken, future: F) -> Result<T, DbError>
+where
+    F: Future<Output = Result<T, DbError>>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(DbErrorKind::Canceled.into()),
+        result = &mut future => result,
+    }
+}
+
+enum TxPlan {
+    Single {
+        kind: StatementKind,
+        statement: SqlStatement,
+    },
+    CreateBatch(Vec<SqlStatement>),
+}
+
+fn prepare_tx_plan(driver: DriverKind, spec: &DbOperationSpec) -> Result<TxPlan, DbError> {
+    if let DbOperationSpec::Create { table, rows } = spec
+        && rows.len() > 1
+    {
+        return Ok(TxPlan::CreateBatch(render_create_rows(driver, table, rows)?));
+    }
+    let kind = if matches!(
+        spec,
+        DbOperationSpec::Find { .. }
+            | DbOperationSpec::First { .. }
+            | DbOperationSpec::Count { .. }
+            | DbOperationSpec::Pluck { .. }
+            | DbOperationSpec::Raw { .. }
+    ) {
+        StatementKind::Query
+    } else {
+        StatementKind::Execute
+    };
+    Ok(TxPlan::Single {
+        kind,
+        statement: render_operation(driver, DbMode::Auto, spec)?,
+    })
+}
+
+async fn sqlite_tx_spec(
+    transaction: &turso::Connection,
+    spec: &DbOperationSpec,
+) -> Result<JsonValue, DbError> {
+    match prepare_tx_plan(DriverKind::Sqlite, spec)? {
+        TxPlan::Single { kind, statement } => {
+            let result = match kind {
+                StatementKind::Query => StatementResult::Rows(
+                    sqlite_query_on(transaction, &statement.sql, &statement.params).await?,
+                ),
+                StatementKind::Execute => StatementResult::Affected(
+                    sqlite_execute_on(transaction, &statement.sql, &statement.params).await?,
+                ),
+            };
+            convert_result(spec, result)
+        }
+        TxPlan::CreateBatch(statements) => {
+            let mut total = 0u64;
+            for statement in &statements {
+                total += sqlite_execute_on(transaction, &statement.sql, &statement.params).await?;
+            }
+            Ok(json!({ "rowsAffected": total }))
+        }
+    }
+}
+
+async fn mysql_tx_spec(
+    transaction: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    spec: &DbOperationSpec,
+) -> Result<JsonValue, DbError> {
+    match prepare_tx_plan(DriverKind::MySql, spec)? {
+        TxPlan::Single { kind, statement } => {
+            let result = match kind {
+                StatementKind::Query => StatementResult::Rows(
+                    mysql_query_on(&mut **transaction, &statement.sql, &statement.params).await?,
+                ),
+                StatementKind::Execute => StatementResult::Affected(
+                    mysql_execute_on(&mut **transaction, &statement.sql, &statement.params).await?,
+                ),
+            };
+            convert_result(spec, result)
+        }
+        TxPlan::CreateBatch(statements) => {
+            let mut total = 0u64;
+            for statement in &statements {
+                total += mysql_execute_on(
+                    &mut **transaction,
+                    &statement.sql,
+                    &statement.params,
+                )
+                .await?;
+            }
+            Ok(json!({ "rowsAffected": total }))
+        }
+    }
+}
+
+async fn postgres_tx_spec(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    spec: &DbOperationSpec,
+) -> Result<JsonValue, DbError> {
+    match prepare_tx_plan(DriverKind::Postgres, spec)? {
+        TxPlan::Single { kind, statement } => {
+            let result = match kind {
+                StatementKind::Query => StatementResult::Rows(
+                    postgres_query_on(&mut **transaction, &statement.sql, &statement.params)
+                        .await?,
+                ),
+                StatementKind::Execute => StatementResult::Affected(
+                    postgres_execute_on(&mut **transaction, &statement.sql, &statement.params)
+                        .await?,
+                ),
+            };
+            convert_result(spec, result)
+        }
+        TxPlan::CreateBatch(statements) => {
+            let mut total = 0u64;
+            for statement in &statements {
+                total += postgres_execute_on(
+                    &mut **transaction,
+                    &statement.sql,
+                    &statement.params,
+                )
+                .await?;
+            }
+            Ok(json!({ "rowsAffected": total }))
+        }
+    }
+}
+
+async fn run_transaction_actor(
+    slot: PoolSlot,
+    driver: DriverKind,
+    receiver: tokio_mpsc::UnboundedReceiver<TxCommand>,
+    event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+    op_id: u64,
+    request_id: u64,
+    tx_id: u64,
+    cancel: CancellationToken,
+    transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
+) {
+    if cancel.is_cancelled() {
+        remove_tx(&transactions, tx_id);
+        send_completion(&event_tx, op_id, request_id, Err(DbErrorKind::Canceled.into()));
+        return;
+    }
+    let acquired = match slot.acquire(&cancel).await {
+        Ok(acquired) => acquired,
+        Err(err) => {
+            remove_tx(&transactions, tx_id);
+            send_completion(&event_tx, op_id, request_id, Err(err));
+            return;
+        }
+    };
+    match (driver, acquired) {
+        (DriverKind::Sqlite, AcquiredConn::Sqlite(pooled)) => {
+            run_sqlite_transaction(
+                pooled, receiver, event_tx, op_id, request_id, tx_id, cancel, transactions,
+            )
+            .await
+        }
+        (DriverKind::MySql, AcquiredConn::MySql(pooled)) => {
+            run_mysql_transaction(
+                pooled, receiver, event_tx, op_id, request_id, tx_id, cancel, transactions,
+            )
+            .await
+        }
+        (DriverKind::Postgres, AcquiredConn::Postgres(pooled)) => {
+            run_postgres_transaction(
+                pooled, receiver, event_tx, op_id, request_id, tx_id, cancel, transactions,
+            )
+            .await
+        }
+        _ => {
+            remove_tx(&transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::OperationFailed.into()),
+            );
+        }
+    }
+}
+
+async fn run_sqlite_transaction(
+    mut pooled: PooledConn<SqliteFactory>,
+    mut receiver: tokio_mpsc::UnboundedReceiver<TxCommand>,
+    event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+    op_id: u64,
+    request_id: u64,
+    tx_id: u64,
+    cancel: CancellationToken,
+    transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
+) {
+    let transaction = match pooled.conn_mut().connection.unchecked_transaction().await {
+        Ok(transaction) => transaction,
+        Err(err) => {
+            remove_tx(&transactions, tx_id);
+            send_completion(&event_tx, op_id, request_id, Err(map_turso_error(err)));
+            return;
+        }
+    };
+    if event_tx
+        .send(WorkerEvent::DbComplete(DbCompletion {
+            op_id,
+            request_id,
+            result: Ok(json!({ "txId": tx_id })),
+        }))
+        .is_err()
+    {
+        let _ = transaction.rollback().await;
+        remove_tx(&transactions, tx_id);
+        return;
+    }
+    let mut end: Option<(bool, u64, u64)> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { end = None; break; }
+            command = receiver.recv() => {
+                let Some(command) = command else { end = None; break; };
+                match command {
+                    TxCommand::Operation { request_id: req, op_id: op, spec } => {
+                        let outcome = {
+                            let future = sqlite_tx_spec(&transaction, &spec);
+                            tokio::pin!(future);
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => None,
+                                result = &mut future => Some(result),
+                            }
+                        };
+                        let Some(result) = outcome else { end = None; break; };
+                        if event_tx
+                            .send(WorkerEvent::DbComplete(DbCompletion {
+                                op_id: op,
+                                request_id: req,
+                                result,
+                            }))
+                            .is_err()
+                        {
+                            end = None;
+                            break;
+                        }
+                    }
+                    TxCommand::Commit { request_id: req, op_id: op } => {
+                        end = Some((true, req, op));
+                        break;
+                    }
+                    TxCommand::Rollback { request_id: req, op_id: op } => {
+                        end = Some((false, req, op));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    match end {
+        Some((commit, req, op)) => {
+            let result = if commit {
+                transaction
+                    .commit()
+                    .await
+                    .map(|_| JsonValue::Null)
+                    .map_err(map_turso_error)
+            } else {
+                transaction
+                    .rollback()
+                    .await
+                    .map(|_| JsonValue::Null)
+                    .map_err(map_turso_error)
+            };
+            match result {
+                Ok(value) => {
+                    pooled.release();
+                    remove_tx(&transactions, tx_id);
+                    send_completion(&event_tx, op, req, Ok(value));
+                }
+                Err(err) => {
+                    drop(pooled);
+                    remove_tx(&transactions, tx_id);
+                    send_completion(&event_tx, op, req, Err(err));
+                }
+            }
+        }
+        None => {
+            let _ = transaction.rollback().await;
+            remove_tx(&transactions, tx_id);
+        }
+    }
+}
+
+async fn run_mysql_transaction(
+    mut pooled: PooledConn<MySqlFactory>,
+    mut receiver: tokio_mpsc::UnboundedReceiver<TxCommand>,
+    event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+    op_id: u64,
+    request_id: u64,
+    tx_id: u64,
+    cancel: CancellationToken,
+    transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
+) {
+    let mut transaction = match SqlxConnection::begin(&mut pooled.conn_mut().connection).await {
+        Ok(transaction) => transaction,
+        Err(err) => {
+            remove_tx(&transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbError::from(classify_sqlx_error(&err))),
+            );
+            return;
+        }
+    };
+    if event_tx
+        .send(WorkerEvent::DbComplete(DbCompletion {
+            op_id,
+            request_id,
+            result: Ok(json!({ "txId": tx_id })),
+        }))
+        .is_err()
+    {
+        let _ = transaction.rollback().await;
+        remove_tx(&transactions, tx_id);
+        return;
+    }
+    let mut end: Option<(bool, u64, u64)> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { end = None; break; }
+            command = receiver.recv() => {
+                let Some(command) = command else { end = None; break; };
+                match command {
+                    TxCommand::Operation { request_id: req, op_id: op, spec } => {
+                        let outcome = {
+                            let future = mysql_tx_spec(&mut transaction, &spec);
+                            tokio::pin!(future);
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => None,
+                                result = &mut future => Some(result),
+                            }
+                        };
+                        let Some(result) = outcome else { end = None; break; };
+                        if event_tx
+                            .send(WorkerEvent::DbComplete(DbCompletion {
+                                op_id: op,
+                                request_id: req,
+                                result,
+                            }))
+                            .is_err()
+                        {
+                            end = None;
+                            break;
+                        }
+                    }
+                    TxCommand::Commit { request_id: req, op_id: op } => {
+                        end = Some((true, req, op));
+                        break;
+                    }
+                    TxCommand::Rollback { request_id: req, op_id: op } => {
+                        end = Some((false, req, op));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    match end {
+        Some((commit, req, op)) => {
+            let result = if commit {
+                transaction
+                    .commit()
+                    .await
+                    .map(|_| JsonValue::Null)
+                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+            } else {
+                transaction
+                    .rollback()
+                    .await
+                    .map(|_| JsonValue::Null)
+                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+            };
+            match result {
+                Ok(value) => {
+                    pooled.release();
+                    remove_tx(&transactions, tx_id);
+                    send_completion(&event_tx, op, req, Ok(value));
+                }
+                Err(err) => {
+                    drop(pooled);
+                    remove_tx(&transactions, tx_id);
+                    send_completion(&event_tx, op, req, Err(err));
+                }
+            }
+        }
+        None => {
+            let _ = transaction.rollback().await;
+            remove_tx(&transactions, tx_id);
+        }
+    }
+}
+
+async fn run_postgres_transaction(
+    mut pooled: PooledConn<PgFactory>,
+    mut receiver: tokio_mpsc::UnboundedReceiver<TxCommand>,
+    event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+    op_id: u64,
+    request_id: u64,
+    tx_id: u64,
+    cancel: CancellationToken,
+    transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
+) {
+    let mut transaction = match SqlxConnection::begin(&mut pooled.conn_mut().connection).await {
+        Ok(transaction) => transaction,
+        Err(err) => {
+            remove_tx(&transactions, tx_id);
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbError::from(classify_sqlx_error(&err))),
+            );
+            return;
+        }
+    };
+    if event_tx
+        .send(WorkerEvent::DbComplete(DbCompletion {
+            op_id,
+            request_id,
+            result: Ok(json!({ "txId": tx_id })),
+        }))
+        .is_err()
+    {
+        let _ = transaction.rollback().await;
+        remove_tx(&transactions, tx_id);
+        return;
+    }
+    let mut end: Option<(bool, u64, u64)> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { end = None; break; }
+            command = receiver.recv() => {
+                let Some(command) = command else { end = None; break; };
+                match command {
+                    TxCommand::Operation { request_id: req, op_id: op, spec } => {
+                        let outcome = {
+                            let future = postgres_tx_spec(&mut transaction, &spec);
+                            tokio::pin!(future);
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => None,
+                                result = &mut future => Some(result),
+                            }
+                        };
+                        let Some(result) = outcome else { end = None; break; };
+                        if event_tx
+                            .send(WorkerEvent::DbComplete(DbCompletion {
+                                op_id: op,
+                                request_id: req,
+                                result,
+                            }))
+                            .is_err()
+                        {
+                            end = None;
+                            break;
+                        }
+                    }
+                    TxCommand::Commit { request_id: req, op_id: op } => {
+                        end = Some((true, req, op));
+                        break;
+                    }
+                    TxCommand::Rollback { request_id: req, op_id: op } => {
+                        end = Some((false, req, op));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    match end {
+        Some((commit, req, op)) => {
+            let result = if commit {
+                transaction
+                    .commit()
+                    .await
+                    .map(|_| JsonValue::Null)
+                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+            } else {
+                transaction
+                    .rollback()
+                    .await
+                    .map(|_| JsonValue::Null)
+                    .map_err(|err| DbError::from(classify_sqlx_error(&err)))
+            };
+            match result {
+                Ok(value) => {
+                    pooled.release();
+                    remove_tx(&transactions, tx_id);
+                    send_completion(&event_tx, op, req, Ok(value));
+                }
+                Err(err) => {
+                    drop(pooled);
+                    remove_tx(&transactions, tx_id);
+                    send_completion(&event_tx, op, req, Err(err));
+                }
+            }
+        }
+        None => {
+            let _ = transaction.rollback().await;
+            remove_tx(&transactions, tx_id);
+        }
     }
 }
 
@@ -928,5 +1715,400 @@ mod tests {
         assert_eq!(manager.default_connection_name(), None);
         assert!(manager.has_connection("a"));
         assert!(manager.has_connection("b"));
+    }
+
+    async fn recv_db(rx: &std::sync::mpsc::Receiver<crate::worker::WorkerEvent>) -> DbCompletion {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(crate::worker::WorkerEvent::DbComplete(completion)) => return completion,
+                Ok(_) => continue,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        panic!("db completion timeout");
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("db completion channel closed")
+                }
+            }
+        }
+    }
+
+    fn tx_command_operation(
+        request_id: u64,
+        op_id: u64,
+        spec: DbOperationSpec,
+    ) -> TxCommand {
+        TxCommand::Operation {
+            request_id,
+            op_id,
+            spec,
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_commit_rollback_and_callback_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.db");
+        let read1 = dir.path().join("read1.db");
+        let manager = make_manager(vec![db_config(
+            "main",
+            &file_dsn(&primary),
+            vec![file_dsn(&read1)],
+            true,
+        )]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT, n INTEGER, score REAL)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::worker::WorkerEvent>();
+
+        // commit path
+        manager.start_transaction(
+            event_tx.clone(),
+            1,
+            100,
+            10,
+            "main",
+            CancellationToken::new(),
+        );
+        let begin = recv_db(&event_rx).await;
+        assert_eq!(begin.op_id, 1);
+        assert_eq!(begin.request_id, 100);
+        assert_eq!(begin.result.unwrap(), json!({"txId": 10}));
+
+        manager
+            .send_tx_command(
+                10,
+                tx_command_operation(
+                    101,
+                    1,
+                    create(
+                        "items",
+                        vec![json!({"id": "t1", "name": "tx", "n": 1, "score": 2.0})],
+                    ),
+                ),
+            )
+            .unwrap();
+        let inserted = recv_db(&event_rx).await;
+        assert_eq!(inserted.request_id, 101);
+        assert_eq!(inserted.result.unwrap(), json!({"rowsAffected": 1}));
+
+        manager
+            .send_tx_command(10, tx_command_operation(102, 1, find("items")))
+            .unwrap();
+        let found = recv_db(&event_rx).await;
+        assert_eq!(found.result.unwrap()[0]["id"], json!("t1"));
+
+        manager
+            .send_tx_command(
+                10,
+                TxCommand::Commit {
+                    request_id: 103,
+                    op_id: 1,
+                },
+            )
+            .unwrap();
+        let committed = recv_db(&event_rx).await;
+        assert_eq!(committed.result.unwrap(), JsonValue::Null);
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    10,
+                    TxCommand::Commit {
+                        request_id: 104,
+                        op_id: 1,
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
+        let result = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.as_array().unwrap().len(), 1);
+        assert_eq!(result[0]["id"], json!("t1"));
+
+        // rollback path
+        manager.start_transaction(
+            event_tx.clone(),
+            2,
+            200,
+            11,
+            "main",
+            CancellationToken::new(),
+        );
+        let begin = recv_db(&event_rx).await;
+        assert_eq!(begin.result.unwrap(), json!({"txId": 11}));
+        manager
+            .send_tx_command(
+                11,
+                tx_command_operation(
+                    201,
+                    2,
+                    create("items", vec![json!({"id": "t2", "name": "rollback", "n": 2, "score": 1.0})]),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            recv_db(&event_rx).await.result.unwrap(),
+            json!({"rowsAffected": 1})
+        );
+        manager
+            .send_tx_command(
+                11,
+                TxCommand::Rollback {
+                    request_id: 202,
+                    op_id: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(recv_db(&event_rx).await.result.unwrap(), JsonValue::Null);
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    11,
+                    TxCommand::Rollback {
+                        request_id: 203,
+                        op_id: 2,
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
+        let result = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.as_array().unwrap().len(), 1);
+
+        // rollback after an operation error
+        manager.start_transaction(
+            event_tx.clone(),
+            3,
+            300,
+            12,
+            "main",
+            CancellationToken::new(),
+        );
+        let _ = recv_db(&event_rx).await;
+        manager
+            .send_tx_command(12, tx_command_operation(301, 3, exec("NOT VALID SQL")))
+            .unwrap();
+        let failed = recv_db(&event_rx).await;
+        assert_eq!(failed.result.unwrap_err().kind, DbErrorKind::OperationFailed);
+        manager
+            .send_tx_command(
+                12,
+                TxCommand::Rollback {
+                    request_id: 302,
+                    op_id: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(recv_db(&event_rx).await.result.unwrap(), JsonValue::Null);
+
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    999,
+                    TxCommand::Rollback {
+                        request_id: 1,
+                        op_id: 1,
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_row_create_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.db");
+        let manager = make_manager(vec![db_config(
+            "main",
+            &file_dsn(&primary),
+            vec![],
+            true,
+        )]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let err = manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &create(
+                    "items",
+                    vec![
+                        json!({"id": "a", "name": "first"}),
+                        json!({"id": "a", "name": "duplicate"}),
+                    ],
+                ),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, DbErrorKind::ConstraintViolation);
+        let result = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result, json!([]));
+
+        let result = manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &create(
+                    "items",
+                    vec![
+                        json!({"id": "a", "name": "first"}),
+                        json!({"id": "b", "name": "second"}),
+                    ],
+                ),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"rowsAffected": 2}));
+        let result = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn transaction_cancellation_and_op_abandon() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.db");
+        let manager = make_manager(vec![db_config(
+            "main",
+            &file_dsn(&primary),
+            vec![],
+            true,
+        )]);
+        let cancel = CancellationToken::new();
+        manager
+            .execute_operation(
+                "main",
+                DbMode::Auto,
+                &exec("CREATE TABLE items (id TEXT PRIMARY KEY)"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::worker::WorkerEvent>();
+
+        // pre-canceled token fails begin closed
+        let canceled = CancellationToken::new();
+        canceled.cancel();
+        manager.start_transaction(event_tx.clone(), 20, 200, 20, "main", canceled);
+        let begin = recv_db(&event_rx).await;
+        assert_eq!(begin.result.unwrap_err().kind, DbErrorKind::Canceled);
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    20,
+                    TxCommand::Operation {
+                        request_id: 201,
+                        op_id: 20,
+                        spec: find("items"),
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
+
+        // cancel_operation_transactions closes an active transaction without commit
+        manager.start_transaction(
+            event_tx.clone(),
+            21,
+            210,
+            21,
+            "main",
+            CancellationToken::new(),
+        );
+        assert_eq!(
+            recv_db(&event_rx).await.result.unwrap(),
+            json!({"txId": 21})
+        );
+        manager
+            .send_tx_command(
+                21,
+                tx_command_operation(211, 21, create("items", vec![json!({"id": "c1"})])),
+            )
+            .unwrap();
+        assert_eq!(
+            recv_db(&event_rx).await.result.unwrap(),
+            json!({"rowsAffected": 1})
+        );
+        manager.cancel_operation_transactions(21);
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    21,
+                    TxCommand::Rollback {
+                        request_id: 212,
+                        op_id: 21,
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let result = manager
+            .execute_operation("main", DbMode::Auto, &find("items"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result, json!([]));
+
+        // cancel_transaction closes the transaction directly
+        manager.start_transaction(
+            event_tx.clone(),
+            22,
+            220,
+            22,
+            "main",
+            CancellationToken::new(),
+        );
+        let _ = recv_db(&event_rx).await;
+        manager.cancel_transaction(22);
+        assert_eq!(
+            manager
+                .send_tx_command(
+                    22,
+                    TxCommand::Commit {
+                        request_id: 221,
+                        op_id: 22,
+                    },
+                )
+                .unwrap_err()
+                .kind,
+            DbErrorKind::TransactionClosed
+        );
     }
 }

@@ -151,8 +151,8 @@ fn mysql_row_to_json(row: &MySqlRow) -> Result<Map<String, JsonValue>, DbError> 
     Ok(map)
 }
 
-pub(crate) async fn mysql_query(
-    conn: &mut MySqlConn,
+pub(crate) async fn mysql_query_on(
+    conn: &mut MySqlConnection,
     sql: &str,
     params: &[DbValue],
 ) -> Result<Vec<Map<String, JsonValue>>, DbError> {
@@ -167,14 +167,14 @@ pub(crate) async fn mysql_query(
         };
     }
     let rows = query
-        .fetch_all(&mut conn.connection)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
     rows.iter().map(mysql_row_to_json).collect()
 }
 
-pub(crate) async fn mysql_execute(
-    conn: &mut MySqlConn,
+pub(crate) async fn mysql_execute_on(
+    conn: &mut MySqlConnection,
     sql: &str,
     params: &[DbValue],
 ) -> Result<u64, DbError> {
@@ -189,10 +189,57 @@ pub(crate) async fn mysql_execute(
         };
     }
     let result = query
-        .execute(&mut conn.connection)
+        .execute(&mut *conn)
         .await
         .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
     Ok(result.rows_affected())
+}
+
+pub(crate) async fn mysql_query(
+    conn: &mut MySqlConn,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<Map<String, JsonValue>>, DbError> {
+    mysql_query_on(&mut conn.connection, sql, params).await
+}
+
+pub(crate) async fn mysql_execute(
+    conn: &mut MySqlConn,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<u64, DbError> {
+    mysql_execute_on(&mut conn.connection, sql, params).await
+}
+
+pub(crate) async fn mysql_run_insert_batch(
+    conn: &mut MySqlConn,
+    statements: &[super::query::SqlStatement],
+) -> Result<u64, DbError> {
+    let mut transaction = SqlxConnection::begin(&mut conn.connection)
+        .await
+        .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
+    let result: Result<u64, DbError> = async {
+        let mut total = 0u64;
+        for statement in statements {
+            total +=
+                mysql_execute_on(&mut *transaction, &statement.sql, &statement.params).await?;
+        }
+        Ok(total)
+    }
+    .await;
+    match result {
+        Ok(total) => {
+            transaction
+                .commit()
+                .await
+                .map_err(|err| DbError::from(classify_sqlx_error(&err)))?;
+            Ok(total)
+        }
+        Err(err) => {
+            let _ = transaction.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

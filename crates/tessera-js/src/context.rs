@@ -1564,6 +1564,8 @@ impl JsEngine {
                     self.handle_http_complete(&mut ops, &mut active_timer, completion);
                     self.set_current_op(None);
                 }
+                // DB bridge wiring (JS app.db) arrives in the next task.
+                WorkerEvent::DbComplete(_) => {}
                 WorkerEvent::StopTimers => {}
                 WorkerEvent::Shutdown => {
                     self.cleanup_on_shutdown(&mut ops);

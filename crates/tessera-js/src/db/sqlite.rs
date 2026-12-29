@@ -178,7 +178,7 @@ pub(crate) fn create_sqlite_pool(
     ))
 }
 
-fn map_turso_error(err: turso::Error) -> DbError {
+pub(crate) fn map_turso_error(err: turso::Error) -> DbError {
     match err {
         turso::Error::Constraint(_) => DbErrorKind::ConstraintViolation.into(),
         turso::Error::Readonly(_) => DbErrorKind::ReadOnlyWrite.into(),
@@ -207,14 +207,13 @@ fn to_turso_value(value: &DbValue) -> TursoValue {
     }
 }
 
-pub(crate) async fn sqlite_query(
-    conn: &mut SqliteConn,
+pub(crate) async fn sqlite_query_on(
+    conn: &Connection,
     sql: &str,
     params: &[DbValue],
 ) -> Result<Vec<Map<String, JsonValue>>, DbError> {
     let values = params.iter().map(to_turso_value).collect::<Vec<_>>();
     let mut rows = conn
-        .connection
         .query(sql, values)
         .await
         .map_err(map_turso_error)?;
@@ -238,16 +237,60 @@ pub(crate) async fn sqlite_query(
     Ok(out)
 }
 
+pub(crate) async fn sqlite_execute_on(
+    conn: &Connection,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<u64, DbError> {
+    let values = params.iter().map(to_turso_value).collect::<Vec<_>>();
+    conn.execute(sql, values)
+        .await
+        .map_err(map_turso_error)
+}
+
+pub(crate) async fn sqlite_query(
+    conn: &mut SqliteConn,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<Map<String, JsonValue>>, DbError> {
+    sqlite_query_on(&conn.connection, sql, params).await
+}
+
 pub(crate) async fn sqlite_execute(
     conn: &mut SqliteConn,
     sql: &str,
     params: &[DbValue],
 ) -> Result<u64, DbError> {
-    let values = params.iter().map(to_turso_value).collect::<Vec<_>>();
-    conn.connection
-        .execute(sql, values)
+    sqlite_execute_on(&conn.connection, sql, params).await
+}
+
+pub(crate) async fn sqlite_run_insert_batch(
+    conn: &mut SqliteConn,
+    statements: &[super::query::SqlStatement],
+) -> Result<u64, DbError> {
+    let transaction = conn
+        .connection
+        .unchecked_transaction()
         .await
-        .map_err(map_turso_error)
+        .map_err(map_turso_error)?;
+    let result: Result<u64, DbError> = async {
+        let mut total = 0u64;
+        for statement in statements {
+            total += sqlite_execute_on(&transaction, &statement.sql, &statement.params).await?;
+        }
+        Ok(total)
+    }
+    .await;
+    match result {
+        Ok(total) => {
+            transaction.commit().await.map_err(map_turso_error)?;
+            Ok(total)
+        }
+        Err(err) => {
+            let _ = transaction.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
