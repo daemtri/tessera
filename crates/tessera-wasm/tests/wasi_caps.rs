@@ -506,6 +506,8 @@ async fn keyvalue_is_per_instance_and_persists_across_requests() {
     for (uri, expected) in [
         ("/kv-set?key=alpha&value=one", "ok"),
         ("/kv-get?key=alpha", "one"),
+        ("/kv-set?key=alpha&value=updated", "ok"),
+        ("/kv-get?key=alpha", "updated"),
         ("/kv-exists?key=alpha", "true"),
         ("/kv-set?key=beta&value=two", "ok"),
         ("/kv-list", "alpha,beta"),
@@ -516,9 +518,12 @@ async fn keyvalue_is_per_instance_and_persists_across_requests() {
         ("/kv-open?bucket=", "ok"),
         ("/kv-set?key=counter&value=5", "ok"),
         ("/kv-inc?key=counter&delta=3", "8"),
+        ("/kv-inc?key=counter", "9"),
         ("/kv-batch-set?pairs=k1:v1,k2:v2", "ok"),
         ("/kv-batch-get?keys=k1,missing,k2", "k1=v1\nmissing\nk2=v2"),
         ("/kv-batch-delete?keys=k1,k2", "ok"),
+        ("/kv-batch-get?keys=k1,k2", "missing\nmissing"),
+        ("/kv-exists?key=k1", "false"),
     ] {
         let resp = runtime.handle(get(uri)).await.unwrap();
         let expected_status = if uri == "/kv-open?bucket=other" {
@@ -535,6 +540,14 @@ async fn keyvalue_is_per_instance_and_persists_across_requests() {
         .unwrap();
     assert_eq!(overflow.status, http::StatusCode::INTERNAL_SERVER_ERROR);
     assert!(String::from_utf8_lossy(&overflow.body).starts_with("err"));
+
+    let invalid_delta = runtime
+        .handle(get("/kv-inc?key=counter&delta=abc"))
+        .await
+        .unwrap();
+    assert_eq!(invalid_delta.status, http::StatusCode::BAD_REQUEST);
+    let missing_key = runtime.handle(get("/kv-get")).await.unwrap();
+    assert_eq!(missing_key.status, http::StatusCode::BAD_REQUEST);
 
     // A guest trap destroys the instance; the rebuilt instance starts with an empty KV.
     runtime
@@ -584,8 +597,19 @@ async fn clocks_and_random_are_available() {
     let clock = runtime.handle(get("/clock")).await.unwrap();
     assert_eq!(clock.status, http::StatusCode::OK);
     let clock_text = String::from_utf8_lossy(&clock.body);
-    assert!(clock_text.contains("wall="), "{clock_text}");
-    assert!(clock_text.contains("mono="), "{clock_text}");
+    let mut fields = clock_text.split_whitespace();
+    let wall = fields.next().and_then(|value| value.strip_prefix("wall="));
+    let mono = fields.next().and_then(|value| value.strip_prefix("mono="));
+    assert!(wall.is_some(), "{clock_text}");
+    assert!(mono.is_some(), "{clock_text}");
+    assert!(fields.next().is_none(), "{clock_text}");
+    let wall = wall.unwrap();
+    let (seconds, nanos) = wall.split_once('.').unwrap_or((wall, ""));
+    seconds.parse::<u64>().unwrap();
+    if !nanos.is_empty() {
+        nanos.parse::<u32>().unwrap();
+    }
+    mono.unwrap().parse::<u64>().unwrap();
 
     let random = runtime.handle(get("/random?bytes=16")).await.unwrap();
     assert_eq!(random.status, http::StatusCode::OK);

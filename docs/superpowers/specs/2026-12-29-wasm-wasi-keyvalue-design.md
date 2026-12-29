@@ -77,14 +77,14 @@
 - 在 fixture WIT 中增加 `wasi:keyvalue@0.2.0-draft` 依赖与 `world keyvalue-imports { include wasi:keyvalue/imports@0.2.0-draft; }`；通过 `wit-bindgen` 生成 guest bindings。
 - guest 保持单个持久 bucket（首次调用时 `open("")` 并保存，跨请求复用）。
 - 新增路由：
-  - `/kv-open?bucket=...`：尝试 `open(bucket)`，成功返回 `ok`，失败返回错误摘要。
+  - `/kv-open?bucket=...`：尝试 `open(bucket)`，成功返回 `ok`，`NoSuchStore` 返回 404 `no-such-store`，其他错误返回 500 `err`。
   - `/kv-set?key=...&value=...`：写 key（body 或 query 值）。
   - `/kv-get?key=...`：读取 key，不存在返回空正文。
   - `/kv-exists?key=...`：返回 `true`/`false`。
   - `/kv-delete?key=...`：删除 key。
   - `/kv-list`：返回排序后的 key 列表。
   - `/kv-inc?key=...&delta=...`：执行 `atomics.increment` 并返回新值或错误。
-  - `/kv-batch-set?k1=v1,k2=v2`、`/kv-batch-get?keys=k1,k2`、`/kv-batch-delete?keys=...`：验证批量接口。
+  - `/kv-batch-set?pairs=k1:v1,k2:v2`、`/kv-batch-get?keys=k1,k2`、`/kv-batch-delete?keys=...`：验证批量接口。
   - `/clock`：读取 `wasi:clocks/wall-clock` 与 `monotonic-clock` 返回非空结果。
   - `/random?bytes=N`：调用 `wasi:random/random` 返回指定长度十六进制字符串。
 - 使用 `thread_local!`/组件持久状态保存 bucket 句柄，避免每次请求重新 `open`。

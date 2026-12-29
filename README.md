@@ -721,4 +721,4 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config、Turso（SQLite）、MiniJinja、TOML/serde、clap、notify、tracing。
+技术栈：Rust（edition 2024）、Tokio、Axum/Hyper、Boa、Wasmtime + wasmtime-wasi/-http/-config/-keyvalue、Turso（SQLite）、MiniJinja、TOML/serde、clap、notify、tracing。

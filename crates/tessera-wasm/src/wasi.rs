@@ -2,8 +2,8 @@
 //!
 //! Provides the standard WASI capabilities configured for a site: explicit
 //! `[wasm.env]` variables, confined `[wasm.fs]` preopens, captured stdio,
-//! unrestricted standard sockets/HTTP and the read-only `wasi:config/store`
-//! view of flattened `[settings]`.
+//! unrestricted standard sockets/HTTP, the read-only `wasi:config/store`
+//! view of flattened `[settings]` and an in-memory `wasi:keyvalue` store.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};

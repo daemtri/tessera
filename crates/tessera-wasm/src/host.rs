@@ -161,9 +161,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>, WasmError> {
     wasmtime_wasi_config::add_to_linker(&mut linker, config_view)
         .map_err(|err| WasmError::Load(format!("failed to add WASI config imports: {err:#}")))?;
     wasmtime_wasi_keyvalue::add_to_linker(&mut linker, keyvalue_view).map_err(|err| {
-        WasmError::Load(format!(
-            "failed to add WASI keyvalue imports: {err:#}"
-        ))
+        WasmError::Load(format!("failed to add WASI keyvalue imports: {err:#}"))
     })?;
     Ok(linker)
 }
