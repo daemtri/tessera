@@ -658,6 +658,8 @@ mounts = [
 - **`wasi:sockets`（默认开放、无限制）**：TCP 连接/监听/接受、UDP 收发与 DNS 解析均可用；不设目标、地址或端口白名单，不拦截回环/私有/链路本地地址；仅保留资源上限与超时保护，不提供原始 IP 包/ICMP。
 - **`wasi:filesystem`（默认不挂载）**：只允许通过 `[wasm.fs].mounts` 显式挂载。`site:<相对路径>` 只读（`writable = true` 报配置错误）；`data:<相对路径>` 映射到 `<data_dir>/sites/<id>/`（目录自动创建），默认只读，仅当显式 `writable = true` 时授予读写权限；`guest` 路径必须以 `/` 开头，禁止 `..`、绝对宿主路径和重复挂载，规范化后必须位于对应根目录内。
 - **`wasi:config/store`（只读）**：绑定 `wasi:config/store@0.2.0-rc.1`，将扁平 `[settings]` 暴露给组件，仅提供 `get` / `get-all` 读取接口。嵌套表用 `.` 连接键名（如 `database.host`），布尔值为 `true`/`false`，数字为十进制文本，数组与叶表值使用紧凑 JSON 字符串；未配置 `[settings]` 时为空 store，修改后热重载的新实例读取新值。
+- **`wasi:keyvalue`（`0.2.0-draft`）**：链接 `store` / `atomics` / `batch`，每个 Wasm 站点实例拥有独立的内存 keyvalue 上下文（仅 bucket 标识 `""` 有效，其他标识返回 `no-such-store`）；guest 需在实例存活期间只 `open("")` 一次并复用返回的 `bucket` 资源，后续请求即可跨请求读写同一份数据；实例因 trap、超时、热重载或进程重启重建后数据清空，不支持跨站点 bucket 共享或持久化；`wasi:keyvalue/watch` 未提供。
+- **暂不支持的 WASI 接口**：`wasi:crypto`（WASI 0.2 WIT 仍不稳定，Wasmtime 52 没有组件级 host crate，仅存在旧 preview1 witx 适配）、`wasi:url`（上游尚无标准 WIT 接口定义）、`wasi:threads`（preview1 核心线程 ABI，`wasmtime-wasi-threads` 最新仅到 Wasmtime 46 且官方明确声明不适合多租户嵌入，组件模型线程能力尚未上游稳定）。
 - **环境变量**：仅注入 `[wasm.env]`，不读取或透传宿主进程环境变量。
 - **其他**：`wasi:cli`、`wasi:clocks`、`wasi:random`、`wasi:io` 标准接口已链接；无启动参数，stdin 为空，stdout/stderr 捕获到日志（单请求 ≤64 KiB，超出截断并标记）；`wasi:cli/terminal-*` 接口已链接，但捕获的 stdout/stderr 报告为非终端，因此 `get-terminal-*` 返回 none（不提供交互终端）。
 - **资源限制**：线性内存受 `max_memory_bytes` 限制；`fuel` 可选，设置时实例化与每个请求前重置为该预算并在耗尽时 trap，未设置时不设 fuel 上限（仍受 `runtime_timeout` 约束）；实例化/初始化与请求处理受 `runtime_timeout` 限制（epoch 中断）。请求处理超时返回 504，实例化/初始化或重建失败/超时返回 503，trap、显式 fuel 耗尽或响应超限返回 500；失败后实例被销毁并在下一次请求重建，错误不会污染后续请求或其他站点。
