@@ -5095,11 +5095,14 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cap-std",
  "flate2",
  "futures-util",
+ "hmac 0.12.1",
  "http",
  "http-body-util",
  "notify",
+ "rand 0.9.5",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -5111,11 +5114,13 @@ dependencies = [
  "tessera-wasm",
  "thiserror 2.0.27",
  "tokio",
+ "toml",
  "tower",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
  "turso",
+ "url",
 ]
 
 [[package]]

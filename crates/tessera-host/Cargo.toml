@@ -6,10 +6,14 @@ rust-version.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
+cap-std.workspace = true
+hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 notify.workspace = true
+rand.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tessera-config = { path = "../tessera-config" }
@@ -20,13 +24,14 @@ tessera-template = { path = "../tessera-template" }
 tessera-wasm = { path = "../tessera-wasm" }
 thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-base64.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
