@@ -159,7 +159,7 @@ fn scan_placeholders(driver: DriverKind, sql: &str) -> Vec<Placeholder> {
             i += 1;
             while i < len {
                 if driver == DriverKind::MySql
-                    && b == b'\\'
+                    && bytes[i] == b'\\'
                     && quote != b'`'
                     && i + 1 < len
                 {

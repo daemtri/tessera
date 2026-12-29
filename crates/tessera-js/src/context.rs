@@ -29,6 +29,7 @@ use tokio::sync::oneshot;
 use crate::JsConfig;
 use crate::JsError as LoadError;
 use crate::builtins::http as builtins_http;
+use crate::db::{DatabaseManager, DbCompletion, bridge};
 use crate::module::{self, HostState, Phase};
 use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
@@ -92,7 +93,7 @@ impl HostHooks for OpAwareHostHooks {
 }
 
 const PRELUDE_JS: &str = r###"
-(function (global, nativeLog, nativeResolve, nativeDbExec, nativeDbCreate, nativeDbDelete, nativeProxy, nativeLoadBuiltin) {
+(function (global, nativeLog, nativeResolve, nativeDbStart, nativeProxy, nativeLoadBuiltin) {
   var ROUTE_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
   var routes = {};
   for (var ri = 0; ri < ROUTE_METHODS.length; ri++) {
@@ -106,6 +107,10 @@ const PRELUDE_JS: &str = r###"
   var outcomes = Object.create(null);
   var activeOps = Object.create(null);
   var httpPending = Object.create(null);
+  var dbPending = Object.create(null);
+  var dbHandleCache = Object.create(null);
+  var dbMeta = null;
+  var nextDbRequestId = 1;
   var responseTag = Symbol("tessera.response");
   var moduleCache = Object.create(null);
   var builtinCache = Object.create(null);
@@ -341,44 +346,792 @@ const PRELUDE_JS: &str = r###"
     };
   }
 
-  function dbPromise(run) {
+  var DB_LOAD_ERROR = "database is only available after load";
+  var DB_RO_WRITE_ERROR = "read-only connection does not support write operations";
+  var DB_RO_TX_ERROR = "transaction is not supported on read-only connection";
+  var DB_TX_CLOSED_ERROR = "transaction is no longer active";
+  var DB_INVALID_ARG = "invalid database argument";
+  var DB_UNSUPPORTED_VALUE = "unsupported database value";
+  var DB_TOO_MANY = "too many concurrent database operations";
+  var DB_MAX_SAFE_INT = 9007199254740991;
+
+  function isPlainObject(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return false;
+    }
+    var proto = Object.getPrototypeOf(value);
+    return proto === null || proto === Object.prototype;
+  }
+
+  function isDbIdentifier(value) {
+    if (typeof value !== "string" || value.length === 0) {
+      return false;
+    }
+    var parts = value.split(".");
+    if (parts.length === 0 || parts.length > 2) {
+      return false;
+    }
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (part.length === 0) {
+        return false;
+      }
+      var first = part.charCodeAt(0);
+      if (!((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first === 95)) {
+        return false;
+      }
+      for (var j = 1; j < part.length; j++) {
+        var code = part.charCodeAt(j);
+        if (!((code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+              (code >= 48 && code <= 57) || code === 95)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function isDbScalar(value) {
+    if (value === null) {
+      return true;
+    }
+    var valueType = typeof value;
+    if (valueType === "string" || valueType === "boolean") {
+      return true;
+    }
+    if (valueType === "number") {
+      return Number.isFinite(value);
+    }
+    return false;
+  }
+
+  function dbLoadError() {
+    return new Error(DB_LOAD_ERROR);
+  }
+
+  function setOwnValue(obj, key, value) {
+    Object.defineProperty(obj, key, {
+      value: value,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    });
+  }
+
+  function scanSqlPlaceholders(driver, sql) {
+    var placeholders = [];
+    var len = sql.length;
+    var i = 0;
+    while (i < len) {
+      var ch = sql.charAt(i);
+      if (ch === "'" || ch === '"' || ch === "`") {
+        var quote = ch;
+        i += 1;
+        while (i < len) {
+          if (driver === "mysql" && sql.charAt(i) === "\\" && quote !== "`" && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (sql.charAt(i) === quote) {
+            if (i + 1 < len && sql.charAt(i + 1) === quote) {
+              i += 2;
+              continue;
+            }
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "-" && i + 1 < len && sql.charAt(i + 1) === "-") {
+        i += 2;
+        while (i < len && sql.charAt(i) !== "\n") {
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "/" && i + 1 < len && sql.charAt(i + 1) === "*") {
+        i += 2;
+        while (i + 1 < len && !(sql.charAt(i) === "*" && sql.charAt(i + 1) === "/")) {
+          i += 1;
+        }
+        if (i + 1 < len) {
+          i += 2;
+        } else {
+          i = len;
+        }
+        continue;
+      }
+      if (driver === "mysql" && ch === "#") {
+        while (i < len && sql.charAt(i) !== "\n") {
+          i += 1;
+        }
+        continue;
+      }
+      if (driver !== "postgres" && ch === "?") {
+        placeholders.push(0);
+        i += 1;
+        continue;
+      }
+      if (driver === "postgres" && ch === "$") {
+        var j = i + 1;
+        while (j < len) {
+          var code = sql.charCodeAt(j);
+          if (code < 48 || code > 57) {
+            break;
+          }
+          j += 1;
+        }
+        if (j > i + 1) {
+          placeholders.push(parseInt(sql.slice(i + 1, j), 10));
+          i = j;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    return placeholders;
+  }
+
+  function validateWhereClause(driver, clause, argCount) {
+    if (clause.replace(/^\s+|\s+$/g, "").length === 0) {
+      throw new Error(DB_INVALID_ARG);
+    }
+    var placeholders = scanSqlPlaceholders(driver, clause);
+    if (driver === "postgres") {
+      var seen = Object.create(null);
+      var count = 0;
+      for (var i = 0; i < placeholders.length; i++) {
+        var index = placeholders[i];
+        if (index < 1 || index > argCount) {
+          throw new Error(DB_INVALID_ARG);
+        }
+        if (!hasOwn(seen, index)) {
+          seen[index] = true;
+          count += 1;
+        }
+      }
+      if (count !== argCount) {
+        throw new Error(DB_INVALID_ARG);
+      }
+      return;
+    }
+    if (placeholders.length !== argCount) {
+      throw new Error(DB_INVALID_ARG);
+    }
+  }
+
+  function normalizeDbArgs(args) {
+    var out = [];
+    for (var i = 0; i < args.length; i++) {
+      if (!isDbScalar(args[i])) {
+        throw new TypeError(DB_UNSUPPORTED_VALUE);
+      }
+      out.push(args[i]);
+    }
+    return out;
+  }
+
+  function normalizeValuesObject(values, allowEmpty) {
+    if (!isPlainObject(values)) {
+      throw new TypeError(DB_UNSUPPORTED_VALUE);
+    }
+    var keys = Object.keys(values);
+    if (!allowEmpty && keys.length === 0) {
+      throw new Error(DB_INVALID_ARG);
+    }
+    var out = {};
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!isDbIdentifier(key)) {
+        throw new Error(DB_INVALID_ARG);
+      }
+      var value = values[key];
+      if (!isDbScalar(value)) {
+        throw new TypeError(DB_UNSUPPORTED_VALUE);
+      }
+      setOwnValue(out, key, value);
+    }
+    return out;
+  }
+
+  function normalizeCreateRows(rows) {
+    var list;
+    if (Array.isArray(rows)) {
+      if (rows.length === 0) {
+        throw new Error(DB_INVALID_ARG);
+      }
+      list = rows;
+    } else {
+      list = [rows];
+    }
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var row = list[i];
+      if (!isPlainObject(row)) {
+        throw new TypeError(DB_UNSUPPORTED_VALUE);
+      }
+      var keys = Object.keys(row);
+      if (keys.length === 0) {
+        throw new Error(DB_INVALID_ARG);
+      }
+      var normalized = {};
+      for (var j = 0; j < keys.length; j++) {
+        var key = keys[j];
+        if (!isDbIdentifier(key)) {
+          throw new Error(DB_INVALID_ARG);
+        }
+        var value = row[key];
+        if (!isDbScalar(value)) {
+          throw new TypeError(DB_UNSUPPORTED_VALUE);
+        }
+        setOwnValue(normalized, key, value);
+      }
+      out.push(normalized);
+    }
+    return out;
+  }
+
+  function normalizeSelectColumns(args) {
+    if (args.length === 0) {
+      throw new Error(DB_INVALID_ARG);
+    }
+    var out = [];
+    for (var i = 0; i < args.length; i++) {
+      var arg = args[i];
+      if (typeof arg !== "string") {
+        throw new TypeError(DB_INVALID_ARG);
+      }
+      var parts = arg.split(",");
+      for (var j = 0; j < parts.length; j++) {
+        var part = parts[j].replace(/^\s+|\s+$/g, "");
+        if (part.length === 0) {
+          throw new Error(DB_INVALID_ARG);
+        }
+        if (part === "*") {
+          out.push("*");
+          continue;
+        }
+        if (part.length > 2 && part.slice(part.length - 2) === ".*") {
+          var prefix = part.slice(0, part.length - 2);
+          if (!isDbIdentifier(prefix)) {
+            throw new Error(DB_INVALID_ARG);
+          }
+          out.push(part);
+          continue;
+        }
+        if (!isDbIdentifier(part)) {
+          throw new Error(DB_INVALID_ARG);
+        }
+        out.push(part);
+      }
+    }
+    if (out.length === 0) {
+      throw new Error(DB_INVALID_ARG);
+    }
+    return out;
+  }
+
+  function makeDbQuery(table, wheres, selectCols, orders, limit, offset) {
+    var query = { table: table, wheres: wheres };
+    if (selectCols !== null) {
+      query.select = selectCols;
+    }
+    if (orders.length > 0) {
+      query.orders = orders;
+    }
+    if (limit !== null) {
+      query.limit = limit;
+    }
+    if (offset !== null) {
+      query.offset = offset;
+    }
+    return query;
+  }
+
+  function makeDbRequest(request) {
     return new Promise(function (resolve, reject) {
+      if (loading) {
+        reject(dbLoadError());
+        return;
+      }
+      var payload;
       try {
-        resolve(run());
+        payload = JSON.stringify(request);
       } catch (err) {
+        reject(new Error(DB_INVALID_ARG));
+        return;
+      }
+      var requestId = nextDbRequestId;
+      nextDbRequestId += 1;
+      dbPending[requestId] = { resolve: resolve, reject: reject };
+      try {
+        nativeDbStart(requestId, payload);
+      } catch (err) {
+        delete dbPending[requestId];
         reject(err);
       }
     });
   }
 
-  function makeDbBuilder(table, clauses, args) {
+  function makeDbHandleTarget(name, mode) {
     return {
-      where: function (clause) {
-        if (typeof clause !== "string") {
-          throw new TypeError("where clause must be a string");
-        }
-        if (clause.replace(/^\s+|\s+$/g, "").length === 0) {
-          throw new Error("where clause must not be empty");
-        }
-        var nextClauses = clauses.slice();
-        nextClauses.push(clause);
-        var nextArgs = args.slice();
-        for (var i = 1; i < arguments.length; i++) {
-          nextArgs.push(arguments[i]);
-        }
-        return makeDbBuilder(table, nextClauses, nextArgs);
-      },
-      create: function (rows) {
-        return dbPromise(function () {
-          return nativeDbCreate(table, rows);
-        });
-      },
-      delete: function () {
-        return dbPromise(function () {
-          return nativeDbDelete(table, clauses, args);
+      isTx: false,
+      name: name,
+      mode: mode,
+      driver: hasOwn(dbMeta.drivers, name) ? dbMeta.drivers[name] : "sqlite",
+      send: function (spec) {
+        return makeDbRequest({
+          kind: "operation",
+          connection: name,
+          mode: mode,
+          spec: spec
         });
       }
     };
+  }
+
+  function makeTxTarget(name, driver, state) {
+    return {
+      isTx: true,
+      name: name,
+      driver: driver,
+      state: state,
+      send: function (spec) {
+        if (!state.active) {
+          return Promise.reject(new Error(DB_TX_CLOSED_ERROR));
+        }
+        return makeDbRequest({
+          kind: "txOperation",
+          txId: state.txId,
+          spec: spec
+        });
+      }
+    };
+  }
+
+  function requireDbTableName(name) {
+    if (typeof name !== "string") {
+      throw new TypeError(DB_INVALID_ARG);
+    }
+    if (!isDbIdentifier(name)) {
+      throw new Error(DB_INVALID_ARG);
+    }
+  }
+
+  function makeDbBuilder(target, table, wheres, selectCols, orders, limit, offset) {
+    function withState(nextWheres, nextSelect, nextOrders, nextLimit, nextOffset) {
+      return makeDbBuilder(target, table, nextWheres, nextSelect, nextOrders, nextLimit, nextOffset);
+    }
+    function runTerminal(isWrite, buildSpec) {
+      if (loading) {
+        return Promise.reject(dbLoadError());
+      }
+      if (target.isTx && !target.state.active) {
+        return Promise.reject(new Error(DB_TX_CLOSED_ERROR));
+      }
+      if (isWrite && !target.isTx && target.mode === "read") {
+        return Promise.reject(new Error(DB_RO_WRITE_ERROR));
+      }
+      var spec;
+      try {
+        spec = buildSpec();
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      return target.send(spec);
+    }
+    var builder = {
+      where: function (clause) {
+        if (typeof clause === "string") {
+          var args = [];
+          for (var i = 1; i < arguments.length; i++) {
+            args.push(arguments[i]);
+          }
+          var normalizedArgs = normalizeDbArgs(args);
+          validateWhereClause(target.driver, clause, normalizedArgs.length);
+          var nextWheres = wheres.slice();
+          nextWheres.push({ kind: "clause", clause: clause, args: normalizedArgs });
+          return withState(nextWheres, selectCols, orders, limit, offset);
+        }
+        if (isPlainObject(clause)) {
+          if (arguments.length > 1) {
+            throw new TypeError(DB_INVALID_ARG);
+          }
+          var values = normalizeValuesObject(clause, true);
+          var copy = wheres.slice();
+          if (Object.keys(values).length > 0) {
+            copy.push({ kind: "object", values: values });
+          }
+          return withState(copy, selectCols, orders, limit, offset);
+        }
+        throw new TypeError(DB_INVALID_ARG);
+      },
+      select: function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) {
+          args.push(arguments[i]);
+        }
+        var columns = normalizeSelectColumns(args);
+        return withState(wheres.slice(), columns, orders.slice(), limit, offset);
+      },
+      order: function (expr) {
+        if (typeof expr !== "string") {
+          throw new TypeError(DB_INVALID_ARG);
+        }
+        var trimmed = expr.replace(/^\s+|\s+$/g, "");
+        if (trimmed.length === 0) {
+          throw new Error(DB_INVALID_ARG);
+        }
+        var nextOrders = orders.slice();
+        nextOrders.push(trimmed);
+        return withState(wheres.slice(), selectCols, nextOrders, limit, offset);
+      },
+      limit: function (n) {
+        if (typeof n !== "number" || !Number.isFinite(n) || !Number.isInteger(n) ||
+            n < 0 || n > DB_MAX_SAFE_INT) {
+          throw new TypeError(DB_INVALID_ARG);
+        }
+        return withState(wheres.slice(), selectCols, orders.slice(), n, offset);
+      },
+      offset: function (n) {
+        if (typeof n !== "number" || !Number.isFinite(n) || !Number.isInteger(n) ||
+            n < 0 || n > DB_MAX_SAFE_INT) {
+          throw new TypeError(DB_INVALID_ARG);
+        }
+        return withState(wheres.slice(), selectCols, orders.slice(), limit, n);
+      },
+      find: function () {
+        return runTerminal(false, function () {
+          return {
+            op: "find",
+            query: makeDbQuery(
+              table,
+              wheres.slice(),
+              selectCols === null ? null : selectCols.slice(),
+              orders.slice(),
+              limit,
+              offset
+            )
+          };
+        });
+      },
+      first: function () {
+        return runTerminal(false, function () {
+          return {
+            op: "first",
+            query: makeDbQuery(
+              table,
+              wheres.slice(),
+              selectCols === null ? null : selectCols.slice(),
+              orders.slice(),
+              limit,
+              offset
+            )
+          };
+        });
+      },
+      count: function () {
+        return runTerminal(false, function () {
+          return { op: "count", query: { table: table, wheres: wheres.slice() } };
+        });
+      },
+      pluck: function (column) {
+        return runTerminal(false, function () {
+          if (typeof column !== "string") {
+            throw new TypeError(DB_INVALID_ARG);
+          }
+          if (!isDbIdentifier(column)) {
+            throw new Error(DB_INVALID_ARG);
+          }
+          return {
+            op: "pluck",
+            query: makeDbQuery(
+              table,
+              wheres.slice(),
+              selectCols === null ? null : selectCols.slice(),
+              orders.slice(),
+              limit,
+              offset
+            ),
+            column: column
+          };
+        });
+      },
+      create: function (rows) {
+        return runTerminal(true, function () {
+          return { op: "create", table: table, rows: normalizeCreateRows(rows) };
+        });
+      },
+      update: function (values) {
+        return runTerminal(true, function () {
+          if (wheres.length === 0) {
+            throw new Error("update requires a where condition");
+          }
+          var normalized = normalizeValuesObject(values, false);
+          return {
+            op: "update",
+            query: makeDbQuery(
+              table,
+              wheres.slice(),
+              selectCols === null ? null : selectCols.slice(),
+              orders.slice(),
+              limit,
+              offset
+            ),
+            values: normalized
+          };
+        });
+      },
+      delete: function () {
+        return runTerminal(true, function () {
+          if (wheres.length === 0) {
+            throw new Error("delete requires a where condition");
+          }
+          return {
+            op: "delete",
+            query: makeDbQuery(
+              table,
+              wheres.slice(),
+              selectCols === null ? null : selectCols.slice(),
+              orders.slice(),
+              limit,
+              offset
+            )
+          };
+        });
+      }
+    };
+    return Object.freeze(builder);
+  }
+
+  function runRawOrExec(target, isWrite, opName, args) {
+    if (loading) {
+      return Promise.reject(dbLoadError());
+    }
+    if (target.isTx && !target.state.active) {
+      return Promise.reject(new Error(DB_TX_CLOSED_ERROR));
+    }
+    if (isWrite && !target.isTx && target.mode === "read") {
+      return Promise.reject(new Error(DB_RO_WRITE_ERROR));
+    }
+    var sql = args[0];
+    if (typeof sql !== "string") {
+      return Promise.reject(new TypeError(DB_INVALID_ARG));
+    }
+    if (sql.replace(/^\s+|\s+$/g, "").length === 0) {
+      return Promise.reject(new Error(DB_INVALID_ARG));
+    }
+    var rest = [];
+    for (var i = 1; i < args.length; i++) {
+      rest.push(args[i]);
+    }
+    var normalized;
+    try {
+      normalized = normalizeDbArgs(rest);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return target.send({ op: opName, sql: sql, args: normalized });
+  }
+
+  function makeTxObject(txTarget) {
+    var tx = {
+      table: function (tableName) {
+        requireDbTableName(tableName);
+        return makeDbBuilder(txTarget, tableName, [], null, [], null, null);
+      },
+      raw: function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) {
+          args.push(arguments[i]);
+        }
+        return runRawOrExec(txTarget, false, "raw", args);
+      },
+      exec: function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) {
+          args.push(arguments[i]);
+        }
+        return runRawOrExec(txTarget, true, "exec", args);
+      }
+    };
+    return Object.freeze(tx);
+  }
+
+  function makeDbHandle(name, mode) {
+    var cacheKey = name + "\u0000" + mode;
+    if (hasOwn(dbHandleCache, cacheKey)) {
+      return dbHandleCache[cacheKey];
+    }
+    var target = makeDbHandleTarget(name, mode);
+    var handle = {
+      table: function (tableName) {
+        requireDbTableName(tableName);
+        return makeDbBuilder(target, tableName, [], null, [], null, null);
+      },
+      raw: function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) {
+          args.push(arguments[i]);
+        }
+        return runRawOrExec(target, false, "raw", args);
+      },
+      exec: function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) {
+          args.push(arguments[i]);
+        }
+        return runRawOrExec(target, true, "exec", args);
+      },
+      transaction: function (callback) {
+        if (loading) {
+          return Promise.reject(dbLoadError());
+        }
+        if (mode === "read") {
+          return Promise.reject(new Error(DB_RO_TX_ERROR));
+        }
+        if (typeof callback !== "function") {
+          return Promise.reject(new TypeError(DB_INVALID_ARG));
+        }
+        return makeDbRequest({ kind: "beginTransaction", connection: name }).then(function (info) {
+          var txId = info && info.txId;
+          var state = { active: true, txId: txId };
+          var txTarget = makeTxTarget(name, target.driver, state);
+          var tx = makeTxObject(txTarget);
+          var result;
+          var failed = false;
+          var failure;
+          try {
+            result = callback(tx);
+          } catch (err) {
+            failed = true;
+            failure = err;
+          }
+          var callbackPromise = failed ? Promise.reject(failure) : Promise.resolve(result);
+          return callbackPromise.then(
+            function (value) {
+              state.active = false;
+              return makeDbRequest({ kind: "commitTransaction", txId: txId }).then(function () {
+                return value;
+              });
+            },
+            function (err) {
+              state.active = false;
+              return makeDbRequest({ kind: "rollbackTransaction", txId: txId }).then(
+                function () { throw err; },
+                function () { throw err; }
+              );
+            }
+          );
+        });
+      }
+    };
+    defineReadOnly(handle, "name", name);
+    defineReadOnly(handle, "mode", mode);
+    Object.freeze(handle);
+    dbHandleCache[cacheKey] = handle;
+    return handle;
+  }
+
+  function defaultDbName() {
+    if (dbMeta === null || dbMeta.default === null || dbMeta.default === undefined) {
+      throw new Error("default database connection is not configured");
+    }
+    return dbMeta.default;
+  }
+
+  function defaultDbHandle() {
+    return makeDbHandle(defaultDbName(), "auto");
+  }
+
+  function parseDbConnectionOptions(options) {
+    if (options === undefined || options === null) {
+      return "auto";
+    }
+    if (!isPlainObject(options)) {
+      throw new TypeError("options must be a plain object");
+    }
+    var keys = Object.keys(options);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] !== "mode") {
+        throw new TypeError("unknown option: " + String(keys[i]).slice(0, 64));
+      }
+    }
+    var mode = options.mode;
+    if (mode === undefined) {
+      return "auto";
+    }
+    if (mode !== "auto" && mode !== "read" && mode !== "write") {
+      throw new TypeError("invalid database mode");
+    }
+    return mode;
+  }
+
+  function makeAppDb() {
+    var db = {
+      connection: function (name, options) {
+        var connectionName;
+        if (name === undefined || name === null) {
+          connectionName = defaultDbName();
+        } else if (typeof name === "string") {
+          if (!hasOwn(dbMeta.drivers, name)) {
+            throw new Error("database connection not found");
+          }
+          connectionName = name;
+        } else {
+          throw new TypeError("database connection name must be a string");
+        }
+        var mode = parseDbConnectionOptions(options);
+        return makeDbHandle(connectionName, mode);
+      },
+      table: function (tableName) {
+        return defaultDbHandle().table(tableName);
+      },
+      raw: function () {
+        var handle = defaultDbHandle();
+        return handle.raw.apply(handle, arguments);
+      },
+      exec: function () {
+        var handle = defaultDbHandle();
+        return handle.exec.apply(handle, arguments);
+      },
+      transaction: function (callback) {
+        var handle = defaultDbHandle();
+        return handle.transaction(callback);
+      }
+    };
+    return Object.freeze(db);
+  }
+
+  function settleDbPending(requestId, ok, payloadJson) {
+    var entry = dbPending[requestId];
+    if (entry === undefined) {
+      return false;
+    }
+    delete dbPending[requestId];
+    if (ok) {
+      var data;
+      try {
+        data = JSON.parse(payloadJson);
+      } catch (err) {
+        entry.reject(new Error("invalid database response payload"));
+        return true;
+      }
+      entry.resolve(data);
+      return true;
+    }
+    var info = null;
+    try {
+      info = JSON.parse(payloadJson);
+    } catch (ignored) {}
+    var message = (info && typeof info.message === "string")
+      ? info.message
+      : "database operation failed";
+    var error = (info && info.type === true) ? new TypeError(message) : new Error(message);
+    entry.reject(error);
+    return true;
   }
 
   function buildSuccess(value) {
@@ -670,7 +1423,7 @@ const PRELUDE_JS: &str = r###"
     return value;
   }
 
-  function abandonOp(opId) {
+  function abandonOp(opId, dbRequestIdsJson) {
     delete outcomes[opId];
     delete activeOps[opId];
     for (var key in httpPending) {
@@ -678,6 +1431,16 @@ const PRELUDE_JS: &str = r###"
       if (entry && entry.op === opId) {
         delete httpPending[key];
       }
+    }
+    if (typeof dbRequestIdsJson === "string") {
+      try {
+        var dbIds = JSON.parse(dbRequestIdsJson);
+        if (Array.isArray(dbIds)) {
+          for (var dbi = 0; dbi < dbIds.length; dbi++) {
+            delete dbPending[dbIds[dbi]];
+          }
+        }
+      } catch (ignored) {}
     }
   }
 
@@ -778,21 +1541,31 @@ const PRELUDE_JS: &str = r###"
     }
     defineReadOnly(app, "settings", deepFreeze(settings));
 
-    if (config.hasDatabase === true) {
-      defineReadOnly(app, "db", {
-        exec: function (sql) {
-          var args = [];
-          for (var di = 1; di < arguments.length; di++) {
-            args.push(arguments[di]);
-          }
-          return dbPromise(function () {
-            return nativeDbExec(sql, args);
-          });
-        },
-        table: function (name) {
-          return makeDbBuilder(name, [], []);
+    if (config.databases && typeof config.databases === "object" &&
+        config.databases.names && config.databases.names.length > 0) {
+      dbMeta = {
+        default: (typeof config.databases.default === "string") ? config.databases.default : null,
+        drivers: Object.create(null)
+      };
+      var dbNames = config.databases.names;
+      for (var dni = 0; dni < dbNames.length; dni++) {
+        if (typeof dbNames[dni] === "string") {
+          dbMeta.drivers[dbNames[dni]] = "sqlite";
         }
-      });
+      }
+      var dbDrivers = config.databases.drivers;
+      if (dbDrivers && typeof dbDrivers === "object") {
+        var driverKeys = Object.keys(dbDrivers);
+        for (var ddi = 0; ddi < driverKeys.length; ddi++) {
+          var driverName = driverKeys[ddi];
+          if (hasOwn(dbMeta.drivers, driverName)) {
+            dbMeta.drivers[driverName] = String(dbDrivers[driverName]).toLowerCase();
+          }
+        }
+      }
+      defineReadOnly(app, "db", makeAppDb());
+    } else {
+      dbMeta = null;
     }
 
     for (var i = 0; i < ROUTE_METHODS.length; i++) {
@@ -893,6 +1666,7 @@ const PRELUDE_JS: &str = r###"
     global.__tessera_abandon_op = abandonOp;
     global.__tessera_http_create = createHttpPending;
     global.__tessera_http_settle = settleHttpPending;
+    global.__tessera_complete_db = settleDbPending;
     global.__tessera_finish_load = function () {
       loading = false;
       global.__tessera_loading = false;
@@ -905,13 +1679,10 @@ const PRELUDE_JS: &str = r###"
 
   global.__tessera_boot = boot;
 })(globalThis, __tessera_native_log, __tessera_native_resolve_module,
-   __tessera_native_db_exec, __tessera_native_db_create, __tessera_native_db_delete,
-   __tessera_native_proxy, __tessera_load_builtin);
+   __tessera_db_start, __tessera_native_proxy, __tessera_load_builtin);
 delete globalThis.__tessera_native_log;
 delete globalThis.__tessera_native_resolve_module;
-delete globalThis.__tessera_native_db_exec;
-delete globalThis.__tessera_native_db_create;
-delete globalThis.__tessera_native_db_delete;
+delete globalThis.__tessera_db_start;
 delete globalThis.__tessera_native_proxy;
 delete globalThis.__tessera_load_builtin;
 "###;
@@ -1060,18 +1831,14 @@ impl JsEngine {
         if deadline_passed(template_deadline) {
             return Err(load_timeout_error(&config.site_id));
         }
-        let default_database = config
-            .databases
-            .values()
-            .find(|db| db.default)
-            .cloned()
-            .or_else(|| {
-                if config.databases.len() == 1 {
-                    config.databases.values().next().cloned()
-                } else {
-                    None
-                }
-            });
+        let db_manager = if config.databases.is_empty() {
+            None
+        } else {
+            Some(Rc::new(DatabaseManager::new(
+                config.site_id.clone(),
+                config.databases.clone(),
+            )))
+        };
         let executor = Rc::new(SimpleJobExecutor::new());
         let active_ops = Rc::new(RefCell::new(BTreeSet::new()));
         let context = ContextBuilder::new()
@@ -1108,7 +1875,7 @@ impl JsEngine {
             engine.config.site_id.clone(),
             root.clone(),
             Phase::Loading,
-            default_database,
+            db_manager,
             engine.proxy_builder.clone(),
             event_tx,
         ));
@@ -1177,15 +1944,41 @@ impl JsEngine {
     fn boot(&mut self, root: &Path, entry_path: &Path) -> Result<(), LoadError> {
         let root_dir = module::path_to_string(root).map_err(LoadError::Load)?;
         let root_path = module::path_to_string(entry_path).map_err(LoadError::Load)?;
-        let boot_config = serde_json::json!({
+        let mut boot_config = serde_json::json!({
             "baseURL": self.config.base_url,
             "assetVersion": self.config.asset_version,
             "settings": self.config.settings,
             "rootDir": root_dir,
             "rootPath": root_path,
-            "hasDatabase": self.config.databases.values().any(|db| db.default)
-                || self.config.databases.len() == 1,
         });
+        if !self.config.databases.is_empty() {
+            let names: Vec<String> = self.config.databases.keys().cloned().collect();
+            let default_name = self
+                .config
+                .databases
+                .iter()
+                .find(|(_, db)| db.default)
+                .map(|(name, _)| name.clone())
+                .or_else(|| {
+                    if self.config.databases.len() == 1 {
+                        self.config.databases.keys().next().cloned()
+                    } else {
+                        None
+                    }
+                });
+            let mut drivers = serde_json::Map::new();
+            for (name, db) in &self.config.databases {
+                drivers.insert(
+                    name.clone(),
+                    Value::String(db.driver.trim().to_ascii_lowercase()),
+                );
+            }
+            boot_config["databases"] = serde_json::json!({
+                "names": names,
+                "default": default_name,
+                "drivers": drivers,
+            });
+        }
         let code = format!(
             "__tessera_boot({})",
             js_string_literal(&boot_config.to_string())
@@ -1564,8 +2357,10 @@ impl JsEngine {
                     self.handle_http_complete(&mut ops, &mut active_timer, completion);
                     self.set_current_op(None);
                 }
-                // DB bridge wiring (JS app.db) arrives in the next task.
-                WorkerEvent::DbComplete(_) => {}
+                WorkerEvent::DbComplete(completion) => {
+                    self.handle_db_complete(&mut ops, &mut active_timer, completion);
+                    self.set_current_op(None);
+                }
                 WorkerEvent::StopTimers => {}
                 WorkerEvent::Shutdown => {
                     self.cleanup_on_shutdown(&mut ops);
@@ -2050,21 +2845,124 @@ impl JsEngine {
 
     fn abandon_op(&mut self, op_id: u64) {
         self.active_ops.borrow_mut().remove(&op_id);
+        let mut db_ids = Vec::new();
         if let Some(state) = self.context.get_data::<HostState>() {
             if let Some(token) = state.take_op_token(op_id) {
                 token.cancel();
             }
             state.release_op_http(op_id);
+            db_ids = state.release_op_db(op_id);
+            state.cancel_operation_transactions(op_id);
         }
         if host_current_op(&self.context) == Some(op_id) {
             set_host_current_op(&self.context, None);
         }
-        if let Err(err) = self.eval_raw(&format!("__tessera_abandon_op({op_id})")) {
+        let db_ids_json = serde_json::to_string(&db_ids).unwrap_or_else(|_| "[]".to_string());
+        if let Err(err) = self.eval_raw(&format!(
+            "__tessera_abandon_op({op_id}, {})",
+            js_string_literal(&db_ids_json)
+        )) {
             tracing::error!(
                 site = %self.config.site_id,
                 error = %truncate_chars(&err.to_string(), 512),
                 "js operation cleanup failed"
             );
+        }
+    }
+
+    fn handle_db_complete(
+        &mut self,
+        ops: &mut BTreeMap<u64, Operation>,
+        active_timer: &mut Option<u64>,
+        completion: DbCompletion,
+    ) {
+        let op_id = completion.op_id;
+        let Some(op) = ops.get(&op_id) else {
+            // Operation already finished/cancelled; drop stale completion.
+            return;
+        };
+        let (deadline, route_label, is_api, timer_index) = match op {
+            Operation::Request(request) => (
+                request.deadline,
+                request.route_label.clone(),
+                request.is_api,
+                None,
+            ),
+            Operation::Timer(timer) => {
+                let js_index = self
+                    .timers
+                    .get(timer.timer_index)
+                    .map(|timer| timer.js_index)
+                    .unwrap_or(timer.timer_index);
+                (
+                    timer.deadline,
+                    format!("timer:{js_index}"),
+                    false,
+                    Some(timer.timer_index),
+                )
+            }
+        };
+        if deadline_passed(deadline) {
+            // Let advance_operations record the operation timeout; the late
+            // completion is ignored.
+            return;
+        }
+        let consumed = match self.context.get_data::<HostState>() {
+            Some(state) => state.release_db_request(op_id, completion.request_id),
+            None => false,
+        };
+        if !consumed {
+            return;
+        }
+        if completion.result.is_err() {
+            // A failed begin must release its ownership record. Transaction
+            // ids are the begin request id, so this only matches begin errors.
+            let failed_begin = match self.context.get_data::<HostState>() {
+                Some(state) => {
+                    if state.untrack_transaction(completion.request_id).is_some() {
+                        state.db.clone().map(|db| (db, completion.request_id))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            if let Some((db, tx_id)) = failed_begin {
+                db.cancel_transaction(tx_id);
+            }
+        }
+        let (ok, payload) = bridge::completion_payload(&completion.result);
+        self.set_route(&route_label);
+        self.set_current_op(Some(op_id));
+        let settle_result =
+            bridge::settle_pending(&mut self.context, completion.request_id, ok, &payload);
+        let job_result = match settle_result {
+            Ok(_) => self.run_jobs_until(deadline),
+            Err(err) => Err(err),
+        };
+        self.set_current_op(None);
+        if let Err(err) = job_result {
+            if let Some(timer_index) = timer_index {
+                let summary = if is_runtime_limit_error(&err) || deadline_passed(deadline) {
+                    "timeout".to_string()
+                } else {
+                    truncate_chars(&err.to_string(), 512)
+                };
+                let js_index = self
+                    .timers
+                    .get(timer_index)
+                    .map(|timer| timer.js_index)
+                    .unwrap_or(timer_index);
+                self.log_timer_error(js_index, &summary);
+                self.complete_timer_op(ops, active_timer, op_id, timer_index);
+            } else {
+                let result = if deadline_passed(deadline) {
+                    Err(self.timeout_failure(&route_label))
+                } else {
+                    self.handle_eval_error(err, is_api, &route_label)
+                };
+                self.complete_request_op(ops, op_id, result);
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 //! Database runtime for JS sites (query layer, pools, drivers, manager, bridge).
 
+pub(crate) mod bridge;
 pub(crate) mod error;
 pub(crate) mod mysql;
 pub(crate) mod pool;
@@ -257,9 +258,10 @@ struct TxHandle {
     cancel: CancellationToken,
 }
 
+#[derive(Clone)]
 pub(crate) struct DatabaseManager {
     site_id: String,
-    connections: BTreeMap<String, ConnectionRuntime>,
+    connections: BTreeMap<String, Arc<ConnectionRuntime>>,
     default_name: Option<String>,
     transactions: Arc<Mutex<BTreeMap<u64, TxHandle>>>,
 }
@@ -323,6 +325,15 @@ fn count_json(rows: Vec<Map<String, JsonValue>>) -> Result<JsonValue, DbError> {
         }
         _ => Err(DbErrorKind::OperationFailed.into()),
     }
+}
+
+fn check_result_size(output: JsonValue) -> Result<JsonValue, DbError> {
+    let serialized = serde_json::to_string(&output)
+        .map_err(|_| DbError::from(DbErrorKind::ResultTooLarge))?;
+    if serialized.len() > MAX_RESULT_BYTES {
+        return Err(DbErrorKind::ResultTooLarge.into());
+    }
+    Ok(output)
 }
 
 fn convert_result(
@@ -394,12 +405,12 @@ impl DatabaseManager {
             };
             connections.insert(
                 name,
-                ConnectionRuntime {
+                Arc::new(ConnectionRuntime {
                     driver,
                     write_pool,
                     read_pools,
                     round_robin: AtomicUsize::new(0),
-                },
+                }),
             );
         }
         Self {
@@ -424,6 +435,34 @@ impl DatabaseManager {
 
     pub(crate) fn default_connection_name(&self) -> Option<String> {
         self.default_name.clone()
+    }
+
+    pub(crate) fn start_operation(
+        &self,
+        event_tx: std::sync::mpsc::Sender<WorkerEvent>,
+        op_id: u64,
+        request_id: u64,
+        connection: String,
+        mode: DbMode,
+        spec: DbOperationSpec,
+        cancel: CancellationToken,
+    ) {
+        let Ok(runtime) = crate::runtime::shared() else {
+            send_completion(
+                &event_tx,
+                op_id,
+                request_id,
+                Err(DbErrorKind::OperationFailed.into()),
+            );
+            return;
+        };
+        let manager = self.clone();
+        runtime.spawn(async move {
+            let result = manager
+                .execute_operation(&connection, mode, &spec, &cancel)
+                .await;
+            send_completion(&event_tx, op_id, request_id, result);
+        });
     }
 
     pub(crate) async fn execute_operation(
@@ -518,13 +557,7 @@ impl DatabaseManager {
                 .ok_or(DbError::from(DbErrorKind::InvalidConfig))?;
             run_statement(primary, cancel, &statement, kind).await?
         };
-        let output = convert_result(spec, result)?;
-        let serialized = serde_json::to_string(&output)
-            .map_err(|_| DbError::from(DbErrorKind::ResultTooLarge))?;
-        if serialized.len() > MAX_RESULT_BYTES {
-            return Err(DbErrorKind::ResultTooLarge.into());
-        }
-        Ok(output)
+        check_result_size(convert_result(spec, result)?)
     }
 
     async fn execute_create_batch(
@@ -724,6 +757,22 @@ impl DatabaseManager {
             cancel.cancel();
         }
     }
+
+    pub(crate) fn cancel_all_transactions(&self) {
+        let mut cancels = Vec::new();
+        {
+            let mut transactions = self
+                .transactions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for (_, handle) in std::mem::take(&mut *transactions) {
+                cancels.push(handle.cancel);
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
 }
 
 async fn cancellable<F, T>(cancel: &CancellationToken, future: F) -> Result<T, DbError>
@@ -784,7 +833,7 @@ async fn sqlite_tx_spec(
                     sqlite_execute_on(transaction, &statement.sql, &statement.params).await?,
                 ),
             };
-            convert_result(spec, result)
+            check_result_size(convert_result(spec, result)?)
         }
         TxPlan::CreateBatch(statements) => {
             let mut total = 0u64;
@@ -810,7 +859,7 @@ async fn mysql_tx_spec(
                     mysql_execute_on(&mut **transaction, &statement.sql, &statement.params).await?,
                 ),
             };
-            convert_result(spec, result)
+            check_result_size(convert_result(spec, result)?)
         }
         TxPlan::CreateBatch(statements) => {
             let mut total = 0u64;
@@ -843,7 +892,7 @@ async fn postgres_tx_spec(
                         .await?,
                 ),
             };
-            convert_result(spec, result)
+            check_result_size(convert_result(spec, result)?)
         }
         TxPlan::CreateBatch(statements) => {
             let mut total = 0u64;
