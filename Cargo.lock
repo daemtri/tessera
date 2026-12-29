@@ -4328,6 +4328,7 @@ dependencies = [
  "hmac",
  "http",
  "md-5",
+ "percent-encoding",
  "rand 0.9.5",
  "serde_json",
  "sha1",

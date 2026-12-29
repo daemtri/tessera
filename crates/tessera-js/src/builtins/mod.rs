@@ -3,6 +3,7 @@
 pub(crate) mod crypto;
 pub(crate) mod encoding;
 pub(crate) mod hash;
+pub(crate) mod url;
 
 use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
@@ -29,6 +30,7 @@ pub(crate) fn load(name: &str, context: &mut Context) -> JsResult<JsValue> {
     match name {
         "crypto" => crypto::build(context),
         "hash" => hash::build(context),
+        "url" => url::build(context),
         _ => Err(error("unknown builtin module")),
     }
 }
@@ -70,7 +72,7 @@ pub(crate) fn arg_string(args: &[JsValue], index: usize, name: &str) -> JsResult
         .ok_or_else(|| type_error(&message))
 }
 
-fn is_plain_object(object: &JsObject, context: &mut Context) -> bool {
+pub(crate) fn is_plain_object(object: &JsObject, context: &mut Context) -> bool {
     let Some(prototype) = object.prototype() else {
         return true;
     };
