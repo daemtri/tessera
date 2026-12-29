@@ -7,7 +7,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **单二进制、多站点**：一个进程按 Host 路由多个站点；未知 Host 会触发站点目录重扫，新站点自动发现。
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
-- **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
+- **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
 - **Wasm 站点**：标准 WASI Preview 2 Component，单一 HTTP 入口 `wasi:http/incoming-handler@0.2.x`；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
 - **自动 SSL**：通过 ACME DNS-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
@@ -83,7 +83,7 @@ sites/<id>/
 
 请求按 Host 匹配站点；`/api/healthz` 为宿主保留接口。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 根静态挂载 `404.html` / 纯文本 404；`/api/*` 未命中固定返回 JSON 404。
 
-- 每个站点拥有独立 worker 线程与 runtime；同一站点的请求与定时任务串行执行，站点间互不影响。
+- 每个站点拥有独立 worker 线程与 runtime；同一站点任意时刻只有一段 JS 在串行执行，但请求或定时任务等待异步 `http` 时其他请求与定时任务仍可继续推进，站点间互不影响。
 - 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
 - 新站点目录或未知 Host 会自动触发重扫；仅当站点目录或 `site.toml` 被删除时才移除其路由。`site.toml` 无效、重载冲突或新 runtime 启动失败时保留旧配置/旧 runtime 并记录 ERROR；首次加载时运行时不健康仍保留该站点 Host 映射并返回 503，配置无效则跳过该站点。
 
@@ -342,11 +342,175 @@ app.proxy("/api", {
 
 模块与限制：
 
-- `require` 仅支持站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`），解析顺序为 `<path>.js` → `<path>/index.js`；只允许在加载阶段使用，越界加载会被拒绝。
-- 支持 `async`/`await`/Promise；未捕获异常返回 500，超时返回 504，站点 worker 在错误后仍可继续处理后续请求。
-- 不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 或 Node 内置模块；`console.log/info/warn/error` 写入宿主结构化日志。
+- `require` 仅支持内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`）；相对模块解析顺序为 `<path>.js` → `<path>/index.js`，只允许在加载阶段使用，越界加载会被拒绝。
+- 支持 `async`/`await`/Promise；同一站点可同时存在多个等待中的操作（如等待 `http` 的请求或定时任务），等待期间其他请求与定时任务继续执行。未捕获异常返回 500，操作超过 `runtime_timeout` 时请求返回 504、定时任务记录超时日志并继续后续调度，站点 worker 在错误后仍可继续处理后续请求。
+- 除 `http`、`hash`、`crypto`、`jwt`、`url` 五个内置模块外，不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 等其他 Node 内置模块或全局；也不提供 Web `fetch`/Web Crypto/动态 `import()`；`console.log/info/warn/error` 写入宿主结构化日志。
 - 当站点配置了默认数据库且驱动为 `sqlite` 时提供 `app.db`（Turso 引擎）：`app.db.exec(sql, ...args)`、`app.db.table(name).where(clause, ...args).create(rowOrRows)`、`.where(...).delete()`；调用返回 Promise，仅在请求处理器与定时任务中可用，DSN 不会暴露给 JS 或日志。
-- 当前阶段尚未提供内置模块 `require("http" | "hash" | "crypto" | "jwt" | "url")`、MySQL/PostgreSQL 运行时及完整数据库查询能力。
+- MySQL/PostgreSQL 运行时及完整数据库查询能力尚未提供（完整 `app.db` 留待后续任务）。
+
+### JS 内置模块
+
+```js
+const http = require("http");
+const hash = require("hash");
+const crypto = require("crypto");
+const jwt = require("jwt");
+const url = require("url");
+```
+
+- **解析、缓存与冻结**：`require(spec)` 先匹配 bare 内置名 `http` / `hash` / `crypto` / `jwt` / `url`，未命中时再按相对路径 `./` / `../` 解析；其他 bare 名报错。每个 runtime 单独缓存内置模块，`require("crypto") === require("crypto")`，模块对象及其子命名空间对象递归 `Object.freeze`，不可修改。未知内置名或内部加载失败导致站点加载失败。
+- **加载阶段限制**：`require` 只在加载阶段可用，请在入口或相对模块顶层保存模块对象供处理器/定时任务使用。`hash` / `crypto` / `jwt` / `url` 在加载阶段与请求/定时任务执行期间均可调用；`http` 可以在加载阶段 `require` 得到对象，但 `http.request` / `get` / `head` / `post` / `put` / `patch` / `delete` 只有在存在当前活动操作（请求处理器、`notFound`、定时任务回调）时才能调用，在加载阶段或操作结束后调用会同步抛 `Error`（加载阶段调用会导致站点加载失败）。
+- **通用选项与错误**：选项省略、`undefined` 或 `null` 时使用默认值；提供时必须是普通对象（非数组/函数），出现未知字段、字段类型错误、非有限数字或越界值同步抛 `TypeError`。算法、数据、密钥、认证校验失败抛 `Error`。错误信息只包含字段名、选项名或安全原因，不回显密钥、PEM、token、密码、请求/响应体、Header 值或 URL 查询串。
+- **编码**：支持 `utf8`、`utf-8`（等价 `utf8`）、`hex`、`base64`、`base64url`，编码名忽略大小写与首尾空白，其他值同步抛 `TypeError`。`utf8` 输出要求字节为合法 UTF-8，否则抛 `Error`（`http` 的 `responseType: "text"` 例外，非法字节替换为 U+FFFD）；`hex` 必须是偶数长度十六进制且不含空白；`base64` 必须是严格标准 Base64（带 `=` 填充、不接受空白）；`base64url` 输出无填充，输入接受无填充或正确带填充，使用 `-`/`_` 字母表且不接受空白。所有同步工具单次输入与输出上限均为 16 MiB，超限抛 `Error`。
+- **并发与生命周期**：同一站点同一时刻只有一段 JS 串行执行，但等待 `http` 的操作会让出 worker，其他请求与定时任务可继续推进；同一站点任意时刻最多一个定时任务回调在执行或等待，不重叠。每个请求处理器与定时任务回调受 `runtime_timeout` 总时限约束：操作超时后，该请求返回 504、取消该操作全部在途 HTTP 并丢弃迟到结果，定时任务记录超时日志后继续按完成时刻安排后续调度。热重载成功时新请求立即使用新 runtime，旧 runtime 的在途请求（含 HTTP）可优雅完成，最后引用释放后停止 worker；热重载失败保留旧 runtime 与旧代理；宿主关闭时立即取消全部在途 HTTP 与操作并停止定时器，不执行旧 JS 回调。
+
+#### `hash`
+
+- `hash.digest(algorithm, data, options?)`：`algorithm` 支持 `md5` / `sha1` / `sha256` / `sha384` / `sha512`（忽略大小写与首尾空白）；`data` 为字符串；`options: { inputEncoding = "utf8", outputEncoding = "hex" }`。返回编码后的摘要字符串。
+- `hash.hmac(algorithm, key, data, options?)`：`key`、`data` 为字符串；`options: { keyEncoding = "utf8", inputEncoding = "utf8", outputEncoding = "hex" }`。返回编码后的 MAC 字符串。
+- 不提供流式 `update`/`digest` 对象。
+
+```js
+const hash = require("hash");
+
+hash.digest("sha256", "abc"); // hex 摘要
+hash.hmac("sha256", app.settings.hmacKey, "payload", { outputEncoding: "base64url" });
+```
+
+#### `crypto`
+
+- **编码与随机**：`crypto.encode(data, { inputEncoding = "utf8", outputEncoding })`（`outputEncoding` 必填）；`crypto.decode(data, { inputEncoding, outputEncoding = "utf8" })`（`inputEncoding` 必填）；`crypto.randomBytes(length, { encoding = "hex" }?)`（`length` 为 1–1048576 的整数，编码仅允许 `hex` / `base64` / `base64url`，使用操作系统随机源）；`crypto.randomUUID()` 返回小写 v4 UUID；`crypto.timingSafeEqual(a, b, { encoding = "utf8" }?)` 解码后长度不同返回 `false`，长度相同使用恒定时间比较。
+- **AES-CBC**：`crypto.aes.cbc.encrypt/decrypt(options)`，必填字符串 `key`、`iv`、`data`；可选 `keyEncoding = "utf8"`、`ivEncoding = "utf8"`、`dataEncoding`（加密默认 `utf8`，解密默认 `base64`）、`outputEncoding`（加密默认 `base64`，解密默认 `utf8`）、`padding = true`。`key` 长度必须为 16/24/32 字节，`iv` 必须 16 字节；`padding: true` 使用 PKCS#7，`false` 时加密数据必须非空且长度为 16 的倍数；解密密文必须非空且长度为 16 的倍数，padding 非法或校验失败抛通用 `Error`。
+- **AES-GCM**：`crypto.aes.gcm.encrypt({ key, data, aad?, ... })`，必填 `key`、`data`，可选 `aad`（默认空字符串），`keyEncoding` / `dataEncoding` / `aadEncoding` 默认 `utf8`，`outputEncoding` 默认 `base64`；`key` 长度 16/24/32 字节，每次使用操作系统随机源生成 12 字节 nonce，tag 固定 16 字节；返回 `{ nonce, ciphertext, tag }`（按 `outputEncoding` 编码）。`crypto.aes.gcm.decrypt({ key, nonce, ciphertext, tag, aad?, ... })` 的 `nonce` / `ciphertext` / `tag` 默认编码均为 `base64`，`keyEncoding` / `aadEncoding` 默认 `utf8`，`outputEncoding` 默认 `utf8`；`nonce` 必须 12 字节、`tag` 必须 16 字节，认证失败抛通用 `Error`。不支持自定义 nonce 长度。
+- **RSA（PKCS#1 v1.5）**：`crypto.rsa.sign({ privateKeyPem, data, algorithm = "RSA-SHA256", dataEncoding = "utf8", outputEncoding = "base64" })` 与 `crypto.rsa.verify({ publicKeyPem, data, signature, algorithm = "RSA-SHA256", dataEncoding = "utf8", signatureEncoding = "base64" })`。算法支持 `RSA-SHA256` / `RSA-SHA384` / `RSA-SHA512`（忽略大小写与首尾空白），不提供 SHA-1。私钥支持 PKCS#1（`RSA PRIVATE KEY`）或 PKCS#8（`PRIVATE KEY`），不支持加密私钥；公钥支持 PKCS#1、PKIX SPKI 或 X.509 证书内 RSA 公钥。签名不匹配或结构非法返回 `false`，密钥/配置/编码错误抛错。
+- **ECDSA**：`crypto.ecdsa.sign/verify(options)` 必填 `privateKeyPem` / `publicKeyPem`、`data`、`signature`（仅 verify），可选 `algorithm`（`ES256` = P-256/SHA-256 默认、`ES384` = P-384/SHA-384、`ES512` = P-521/SHA-512，忽略大小写与首尾空白）、`format`（`"ieee"` 默认，固定长度 `r||s`，P-256/P-384/P-521 分别为 64/96/132 字节；或 `"der"`）、`dataEncoding = "utf8"`、`outputEncoding` / `signatureEncoding = "base64"`。私钥支持 SEC1（`EC PRIVATE KEY`）或 PKCS#8（`PRIVATE KEY`），公钥支持 PKIX SPKI 或 X.509 证书内 EC 公钥，曲线必须与算法匹配；签名格式/长度不匹配或验签失败返回 `false`，密钥/配置/编码错误抛错。
+
+```js
+const crypto = require("crypto");
+
+const key = crypto.randomBytes(32); // 64 位 hex 字符串（32 字节）
+const sealed = crypto.aes.gcm.encrypt({ key, keyEncoding: "hex", data: "hello" });
+// sealed = { nonce, ciphertext, tag }，默认 base64
+const plain = crypto.aes.gcm.decrypt({
+  key,
+  keyEncoding: "hex",
+  nonce: sealed.nonce,
+  ciphertext: sealed.ciphertext,
+  tag: sealed.tag
+}); // "hello"
+
+const signature = crypto.rsa.sign({ privateKeyPem: app.settings.rsaPrivateKey, data: "message" });
+const valid = crypto.rsa.verify({
+  publicKeyPem: app.settings.rsaPublicKey,
+  data: "message",
+  signature
+}); // true / false
+```
+
+#### `jwt`
+
+- 算法集合：`HS256/HS384/HS512`、`RS256/RS384/RS512`、`ES256/ES384/ES512`。选项中的算法名忽略大小写与首尾空白；token header 中的 `alg` 必须与规范大写名称完全一致；始终拒绝 `none`。
+- `jwt.sign(payload, key, options?)`：`payload` 顶层必须是普通对象（非 `null`、非数组），按 `JSON.stringify` 语义序列化；`key` 为字符串。选项：`algorithm = "HS256"`、`keyEncoding = "utf8"`（仅 HS 可用，RS/ES 显式传入抛 `TypeError`）、`expiresIn`、`notBefore`（非负整数秒，或由 `<非负整数><s|m|h|d>` 组成的一个或多个片段如 `"1h30m"`；`expiresIn` 必须大于 0，`notBefore` 可为 0）、`issuer`（字符串）、`subject`（字符串）、`audience`（字符串或字符串数组）、`header`（普通对象，作为额外 JWT header 字段）。payload 未提供 `iat` 时写入当前 Unix 秒 `iat`；提供 `expiresIn` 写入 `exp = now + expiresIn`，提供 `notBefore` 写入 `nbf = now + notBefore`；`issuer` / `subject` / `audience` 分别覆盖 `iss` / `sub` / `aud`。header 默认 `typ: "JWT"`，合并 `options.header` 后强制写入 `alg`。HS 密钥不得为空且不得包含 `-----BEGIN `；RS/ES 复用 `crypto.rsa` / `crypto.ecdsa` 的 PEM 规则，ES 签名使用固定长度 `r||s`。header、payload 各自 JSON 序列化后按无填充 base64url 编码，返回 `header.payload.signature`。
+- `jwt.verify(token, key, options?)`：`token`、`key` 为字符串；token 必须是恰好 3 段非空 compact 格式，各段为无填充 base64url（拒绝 `=` 填充与空白），header、payload 解码后必须是 JSON 对象。选项：`algorithms`（字符串或字符串数组，默认 `["HS256"]`，每项必须是支持算法）、`keyEncoding = "utf8"`（仅 HS 可用，RS/ES 显式传入抛 `TypeError`）、`clockToleranceSeconds`（非负有限整数，默认 0）、`issuer`（字符串）、`audience`（字符串或字符串数组）。校验顺序：header `alg` 必须是支持算法、精确匹配规范大写名称且在 `algorithms` 允许列表中（拒绝 `none`）→ 验签（HS 使用恒定时间比较且密钥规则与 `sign` 相同，RS/ES 复用 `crypto` 公钥解析规则；签名不合法抛 `JWT signature invalid`）→ 若 payload 含 `exp` 必须为有限数字，`now >= exp + tolerance` 抛已过期错误 → 若含 `nbf` 必须为有限数字，`now + tolerance < nbf` 抛尚未生效错误 → `issuer` 严格相等、`audience` 与 payload `aud`（字符串或字符串数组）存在交集。成功返回 payload 普通对象；失败抛 `Error`，消息只含安全摘要，不回显 token 或 key。
+- `jwt.decode(token, options?)`：校验 3 段非空、无填充 base64url 且 header/payload 为 JSON 对象，但不验证签名、算法白名单或时间/声明。`options: { complete = false }`；默认返回 payload 对象，`complete: true` 返回 `{ header, payload, signature }`（`signature` 为 token 原始第三段字符串）。格式非法抛安全摘要 `Error`。
+
+```js
+const jwt = require("jwt");
+
+const token = jwt.sign({ sub: "alice", role: "admin" }, app.settings.jwtSecret, {
+  expiresIn: "1h",
+  issuer: "demo"
+});
+const payload = jwt.verify(token, app.settings.jwtSecret, {
+  algorithms: ["HS256"],
+  issuer: "demo"
+});
+const complete = jwt.decode(token, { complete: true });
+```
+
+#### `url`
+
+- `url.parse(input)`：字符串去掉首尾空白后按绝对 URL 解析，非法 URL 抛 `Error`；返回 `{ protocol, hostname, port, host, pathname, search, query, hash }`。`protocol` 带 `:`；`hostname` 为小写主机名，IPv6 不带方括号；`port` 为显式非默认端口字符串（无或默认端口为 `""`）；`host` 为 `hostname[:port]`，IPv6 加方括号；`pathname` 为 URL 序列化路径（百分号编码形式）；`search` 带前导 `?`（无查询为 `""`）；`query` 按 `decodeQuery` 规则解码（重复 key 为数组，非法百分号编码抛错）；`hash` 带前导 `#`（无 fragment 为 `""`）。
+- `url.format(parts)`：`parts` 必须是对象，`protocol` 必填字符串（末尾 `:` 规范化为一个冒号）；主机优先使用非空字符串 `host`，否则使用必填 `hostname` 加可选 `port`（字符串或非负整数），IPv6 自动补方括号；`pathname` 省略、空字符串或 `"/"` 均按 `/` 处理，其他值必须以 `/` 开头；提供 `query` 时按 `encodeQuery` 编码并优先于 `search`，否则使用 `search` 字符串（省略 `?` 时自动补上）；`hash` 可选字符串（省略 `#` 时自动补上，空字符串表示无 fragment）；以 URL 规则序列化并校验，无法组成合法 URL 抛 `Error`。
+- `url.encodeQuery(value)`：`value` 必须是普通对象，键按字典序稳定输出，使用 `application/x-www-form-urlencoded`（空格编码为 `+`），返回不带 `?` 的字符串。值支持字符串、有限数字、布尔、标量数组；`null`/`undefined` 忽略，空数组忽略；嵌套对象、函数、symbol、bigint、非有限数字抛 `TypeError`；数组按原顺序重复同一 key。
+- `url.decodeQuery(input)`：`input` 必须是字符串；去掉可选前导 `?`；`+` 解码为空格，`&` 分隔；空输入返回 `{}`；重复 key 返回字符串数组，否则字符串；非法百分号编码抛 `Error`，不执行 `+` 以外额外转义。
+- `url.percentEncode(value)`：`value` 必须是字符串；只保留 RFC3986 unreserved 字符 `A-Z a-z 0-9 - . _ ~`，其余按 UTF-8 字节编码为大写 `%XX`（空格为 `%20`，`*` 为 `%2A`）。
+
+```js
+const url = require("url");
+
+const parsed = url.parse("https://example.com:8443/a?x=1&y=a+b");
+const formatted = url.format({
+  protocol: "https",
+  hostname: "example.com",
+  pathname: "/search",
+  query: { q: "a b", tag: ["x", "y"] }
+});
+url.encodeQuery({ b: 2, a: "x y" }); // "a=x+y&b=2"
+url.decodeQuery("?a=1&a=2"); // { a: ["1", "2"] }
+url.percentEncode("a b*"); // "a%20b%2A"
+```
+
+#### `http`
+
+- **调用与错误**：`http.request(url, options?)` 默认方法 `GET`，可由 `options.method` 覆盖；`http.get` / `head` / `post` / `put` / `patch` / `delete(url, options?)` 由函数名固定方法，若同时提供 `options.method` 抛 `TypeError`。只有存在当前活动操作时可调用，否则同步抛 `Error`。参数/选项校验、请求体大小检查、TLS PEM 解析在返回 Promise 前同步完成，失败同步抛 `TypeError` 或 `Error`；运行期失败 reject `Error`，`error.code` 为稳定错误码（`HTTP_BUSY` 同样以 reject 返回）；成功 resolve 响应对象。URL 必须是绝对 `http://` 或 `https://` 地址（去掉首尾空白），拒绝含用户名或密码的 URL。
+- **选项**（未知字段抛 `TypeError`）：
+  - `method`：合法 HTTP token，规范化为大写（仅 `http.request`）。
+  - `headers`：普通对象；值为字符串或字符串数组，`null`/`undefined` 忽略；拒绝非法头名/头值（含 CR/LF/NUL 或 HTTP 不允许字符）；拒绝由客户端管理的头：`host`、`content-length`、`transfer-encoding`、`connection`、`upgrade`、`keep-alive`、`proxy-connection`、`te`、`trailer` 及任意 `proxy-*`。
+  - `query`：普通对象，值与 `encodeQuery` 相同的标量/数组规则，`null`/`undefined` 忽略；指定 key 覆盖 URL 原有同 key 参数（先移除原有该 key 全部值，再按标量或数组追加），其他原参数保持原顺序，指定 key 按字典序追加。
+  - `body`：字符串按原始 UTF-8 发送；普通对象/数组按 `JSON.stringify` 语义序列化，未显式设置 `Content-Type` 时补 `application/json`（序列化失败抛 `TypeError`）；`null`/`undefined` 表示无请求体；其他类型抛 `TypeError`。序列化后字节数超过 `maxRequestBytes` 时同步抛 `Error`。
+  - `timeoutMs`：正整数；实际超时取 `min(timeoutMs, 当前操作剩余时限)`；未提供时仅受操作截止时间约束。`timeoutMs` 到期 reject `HTTP_TIMEOUT`，操作总时限到期由事件循环返回 504。
+  - `followRedirects`：布尔，默认 `true`；`maxRedirects`：非负整数，默认 `5`。
+  - `maxRequestBytes`、`maxResponseBytes`：正整数，默认 4 MiB，硬上限 16 MiB，超上限抛 `TypeError`。
+  - `decompress`：布尔，默认 `true`（仅处理 gzip）；`true` 且未设置 `Accept-Encoding` 时自动添加 `gzip`，响应 `Content-Encoding` 为 gzip（忽略大小写）时流式解压，解压后正文同样受 `maxResponseBytes` 限制，空 gzip 正文按空正文处理，解压失败 reject `HTTP_PROTOCOL`；`false` 时不自动添加 `Accept-Encoding` 也不解压。
+  - `responseType`：`"text"`（默认，UTF-8 替换解码）或 `"base64"`（标准带填充 Base64）。
+  - `tls`：仅允许用于 `https://` URL，否则抛 `TypeError`；对象字段：`insecureSkipVerify = false`、`serverName?`（非空合法 DNS/IP，覆盖 TLS SNI 与证书主机名校验）、`caPem?`（追加到系统根证书的受信 CA，可包含多张 PEM 证书）、`clientCertPem?` 与 `clientKeyPem?`（必须成对提供，用于 mTLS）。未知字段抛 `TypeError`；PEM 无法解析或证书/私钥不匹配同步抛 `Error`，错误不回显 PEM。
+- **响应对象**：resolve `{ status, ok, url, headers, body, bytes }`。`status` 为 HTTP 状态码；`ok` 为 `200 <= status <= 299`；`url` 为重定向后的最终 URL；`headers` 为普通对象（key 小写，重复响应头按出现顺序以 `, ` 连接）；`body` 按 `responseType` 输出（解压后正文的文本或 Base64）；`bytes` 为解压后原始正文字节数。非 2xx 响应也会 resolve，由站点代码按 `status` 判断。
+- **重定向**：`followRedirects: false` 时直接返回 3xx 响应。支持 301/302/303/307/308：301/302/303 且当前方法非 HEAD 时下一跳改为 `GET` 并丢弃请求体及 `Content-Length` / `Content-Type`；307/308 保持方法与请求体；其他 3xx 不自动跟随，直接返回响应。`Location` 相对地址基于当前 URL 解析，只允许跳转到 `http://` 或 `https://`；非法/缺失 `Location` 或超过 `maxRedirects` reject `HTTP_REDIRECT`。跨 origin（scheme、host、port 任一不同）时删除 `Authorization`、`Cookie`、`Proxy-Authorization` 请求头；每一跳继续使用请求配置的 TLS 选项校验。
+- **gzip 与大小限制**：响应正文流式读取，累计（解压后）超过 `maxResponseBytes` 立即中止并 reject `HTTP_TOO_LARGE`。
+- **并发限制**：每站点最多 64 个在途 HTTP 请求；满额时新调用直接 reject `HTTP_BUSY`，不排队；请求完成、失败或取消后释放名额。
+- **错误码**：
+  - `HTTP_TIMEOUT`：`timeoutMs` 到期（操作总时限到期由事件循环返回 504）。
+  - `HTTP_CANCELLED`：请求因操作取消/关闭被中止（迟到结果不再回调 JS）。
+  - `HTTP_NETWORK`：DNS、连接、读写等网络错误。
+  - `HTTP_TLS`：TLS 握手、证书或主机名校验失败。
+  - `HTTP_REDIRECT`：重定向次数超限或 `Location` 非法/缺失。
+  - `HTTP_TOO_LARGE`：响应超过 `maxResponseBytes`。
+  - `HTTP_PROTOCOL`：非法 HTTP 响应、协议错误或 gzip 解压失败。
+  - `HTTP_BUSY`：站点在途 HTTP 达到 64 上限。
+- **安全**：默认严格校验 TLS 证书与主机名，`insecureSkipVerify` 仅显式开启；拒绝 Header 注入与 URL userinfo；跨 origin 重定向剥离敏感头；不限制目标地址（允许回环/内网，站点代码属于受信配置）。错误消息为安全摘要，不含 URL 查询串、userinfo、Header、body、token 或密钥；HTTP 失败被站点捕获时不额外记录日志，未捕获错误只记录站点、路由与安全摘要。
+
+```js
+const http = require("http");
+
+app.get("/api/upstream", async function (ctx) {
+  try {
+    const res = await http.get("https://api.example.com/v1/items", {
+      query: { page: 1, tag: ["a", "b"] },
+      headers: { Accept: "application/json" },
+      timeoutMs: 1500,
+      maxResponseBytes: 1024 * 1024,
+      tls: { caPem: app.settings.upstreamCaPem, serverName: "api.internal" }
+    });
+    if (!res.ok) return ctx.json(502, { upstream: res.status });
+    return ctx.json(200, JSON.parse(res.body));
+  } catch (err) {
+    if (err.code === "HTTP_TIMEOUT") return ctx.json(504, { error: "upstream timeout" });
+    return ctx.json(502, { error: err.code || "HTTP_NETWORK" });
+  }
+});
+
+app.every(60000, async function () {
+  try {
+    await http.post("https://hooks.example.com/ping", {
+      body: { ok: true },
+      timeoutMs: 2000
+    });
+  } catch (err) {
+    console.warn("hook failed", err.code);
+  }
+});
+```
 
 ## Wasm 站点运行时
 
@@ -384,10 +548,10 @@ mounts = [
 ## 安全与限制
 
 - 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担，自动 SSL 只负责签发/续期并将证书部署到 ALB 或本地文件。
-- 配置不使用环境变量；日志不记录请求体/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
+- 配置不使用环境变量；日志与内置模块错误不记录请求体/响应体、查询串、userinfo、Authorization/Cookie、完整 Header、密钥、PEM/TLS 私钥、JWT token、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
-- 当前阶段尚未实现：完整 JS 数据库与内置工具库（阶段 2，当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD）。
-- 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env` 或 `setTimeout`。
+- JS 内置模块 `http` / `hash` / `crypto` / `jwt` / `url` 已提供；当前阶段尚未实现完整 `app.db` 数据库能力与 MySQL/PostgreSQL 驱动（当前仅提供默认 SQLite/Turso 的 `app.db` 最小 CRUD，完整数据库能力留待后续任务）。
+- 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env`、`setTimeout` 或上述 5 个模块之外的 Node 内置模块。
 - `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
 
 ## 构建与部署
