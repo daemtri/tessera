@@ -848,3 +848,168 @@ async fn demo_admin_site_api_rejects_self_and_honors_flags() {
 
     host.shutdown();
 }
+
+fn assert_no_inline_scripts(html: &str) {
+    let mut rest = html;
+    let mut count = 0;
+    while let Some(index) = rest.find("<script") {
+        count += 1;
+        let after = &rest[index..];
+        let end = after
+            .find('>')
+            .unwrap_or_else(|| panic!("unterminated script tag in: {html}"));
+        let tag = &after[..end];
+        assert!(
+            tag.contains("src="),
+            "script tag must have src= (no inline scripts): {tag}"
+        );
+        rest = &after[end + 1..];
+    }
+    assert!(count > 0, "page must load its scripts: {html}");
+}
+
+#[tokio::test]
+async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
+    let root = tempfile::tempdir().unwrap();
+    let _site_dir = copy_demo_site(root.path(), ADMIN_SITE_ID, ADMIN_HOST, ADMIN_PASSWORD);
+    let sites = root.path().join("sites");
+    let host = tessera_host::build_host(host_config(
+        root.path(),
+        sites,
+        [(ADMIN_SITE_ID, grant(&["*"], true, false))],
+    ))
+    .unwrap();
+    let app = host.router();
+
+    let login_page = get(&app, ADMIN_HOST, "/login", &[]).await;
+    assert_eq!(login_page.status, StatusCode::OK);
+    let login_html = login_page.text();
+    for needle in [
+        "action=\"/login\"",
+        "method=\"post\"",
+        "name=\"username\"",
+        "name=\"password\"",
+    ] {
+        assert!(
+            login_html.contains(needle),
+            "login page missing {needle}: {login_html}"
+        );
+    }
+    assert!(
+        !login_html.contains("<script"),
+        "login page must not inline scripts: {login_html}"
+    );
+    assert!(
+        !login_html.contains("<style") && !login_html.contains("style="),
+        "login page must not inline styles: {login_html}"
+    );
+
+    let css = get(&app, ADMIN_HOST, "/assets/admin.css", &[]).await;
+    assert_eq!(css.status, StatusCode::OK);
+    let content_type = css.header("content-type").unwrap_or_default();
+    assert!(
+        content_type.contains("text/css"),
+        "admin.css content-type should be text/css, got {content_type}"
+    );
+
+    let cookie = login(&app, ADMIN_HOST, ADMIN_PASSWORD).await;
+    let page = get(&app, ADMIN_HOST, "/", &[("cookie", &cookie)]).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    for asset in [
+        "/assets/admin.css",
+        "/assets/api.js",
+        "/assets/sites.js",
+        "/assets/files.js",
+        "/assets/admin.js",
+    ] {
+        assert!(html.contains(asset), "index page missing {asset}: {html}");
+    }
+    assert_no_inline_scripts(&html);
+    assert!(
+        !html.contains("<style") && !html.contains("style="),
+        "index page must not inline styles: {html}"
+    );
+
+    let api_js = get(&app, ADMIN_HOST, "/assets/api.js", &[]).await;
+    assert_eq!(api_js.status, StatusCode::OK);
+    let api_source = api_js.text();
+    assert!(
+        api_source.contains("X-Tessera-Admin") && api_source.contains("fetch("),
+        "api.js must set admin header and call fetch: {api_source}"
+    );
+
+    let sites_js = get(&app, ADMIN_HOST, "/assets/sites.js", &[]).await;
+    assert_eq!(sites_js.status, StatusCode::OK);
+    let sites_source = sites_js.text();
+    for needle in [
+        "/api/sites/create",
+        "/api/site/config",
+        "/api/site/config/raw",
+        "/api/site/delete",
+    ] {
+        assert!(
+            sites_source.contains(needle),
+            "sites.js missing {needle}: {sites_source}"
+        );
+    }
+
+    let admin_js = get(&app, ADMIN_HOST, "/assets/admin.js", &[]).await;
+    assert_eq!(admin_js.status, StatusCode::OK);
+    let admin_source = admin_js.text();
+    assert!(
+        admin_source.contains("hashchange") && admin_source.contains("#/sites"),
+        "admin.js must route hash changes for #/sites: {admin_source}"
+    );
+
+    let create_body = json!({
+        "id": "managed",
+        "draft": {
+            "base_url": "https://managed.example.com",
+            "default": false,
+            "runtime_timeout": "2s",
+            "domains": [{ "host": "managed.example.com", "certificate": null }],
+            "settings": {},
+        },
+    });
+    let headers = [("cookie", cookie.as_str()), ("x-tessera-admin", "1")];
+    let created = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/sites/create",
+        &headers,
+        &create_body,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "body={}", created.text());
+
+    let site = get(
+        &app,
+        ADMIN_HOST,
+        "/api/site?site_id=managed",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(site.status, StatusCode::OK, "body={}", site.text());
+    let site_json = site.json();
+    assert_eq!(site_json["ok"], json!(true));
+    let data = &site_json["data"];
+    assert!(data["draft"].is_object(), "draft missing: {data}");
+    assert!(
+        data["revision"]
+            .as_str()
+            .is_some_and(|text| text.len() == 64),
+        "revision missing/invalid: {data}"
+    );
+    let config_toml = data["config_toml"].as_str().expect("config_toml string");
+    assert!(
+        config_toml.contains("base_url"),
+        "config_toml should contain site config: {config_toml}"
+    );
+    assert_eq!(
+        data["draft"]["base_url"],
+        json!("https://managed.example.com")
+    );
+
+    host.shutdown();
+}
