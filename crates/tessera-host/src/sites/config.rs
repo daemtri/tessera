@@ -1,11 +1,9 @@
-use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tessera_js::sites::SitesError;
 
-use super::MAX_FILE_BYTES;
 use super::policy::validate_site_id;
-use super::workspace::{read_regular_file, sha256_hex};
+use super::workspace::sha256_hex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,14 +32,6 @@ pub(crate) fn parse_draft(value: &Value) -> Result<SiteDraft, SitesError> {
 
 pub(crate) fn revision_of_toml(config_toml: &str) -> String {
     sha256_hex(config_toml.as_bytes())
-}
-
-pub(crate) fn revision_of_config(site: &Dir) -> Result<String, SitesError> {
-    let bytes = read_regular_file(site, &["site.toml"], Some(MAX_FILE_BYTES))?
-        .ok_or_else(|| SitesError::new("invalid_config", "缺少 site.toml"))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| SitesError::new("invalid_config", "site.toml 不是有效 UTF-8"))?;
-    Ok(revision_of_toml(&text))
 }
 
 pub(crate) fn draft_to_toml(

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, File};
+use cap_std::fs::{Dir, File, OpenOptions};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tessera_config::{DomainConfig, SiteConfig, SiteEntryKind, parse_site_config};
@@ -47,6 +47,7 @@ pub(crate) struct SitesWorkspace {
     pub(crate) sites_root: PathBuf,
     pub(crate) data_dir: PathBuf,
     pub(crate) state: Mutex<WorkspaceState>,
+    mutation_lock: Mutex<()>,
 }
 
 struct FileEntry {
@@ -64,7 +65,14 @@ impl SitesWorkspace {
             state: Mutex::new(WorkspaceState {
                 uploads: BTreeMap::new(),
             }),
+            mutation_lock: Mutex::new(()),
         }
+    }
+
+    fn lock_mutations(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutation_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 
     pub(crate) fn list_sites(&self) -> Result<Value, SitesError> {
@@ -157,6 +165,7 @@ impl SitesWorkspace {
     }
 
     pub(crate) fn sites_create(&self, id: &str, draft: SiteDraft) -> Result<Value, SitesError> {
+        let _mutation = self.lock_mutations();
         validate_site_id(id)?;
         let root_path = canonicalize_sites_root(&self.sites_root)?;
         let root = open_root_dir(&root_path)?;
@@ -167,16 +176,17 @@ impl SitesWorkspace {
         }
         let config_toml = draft_to_toml(id, &draft, None)?;
         let revision = revision_of_toml(&config_toml);
-        let snapshot = TempSnapshot::create(&root, &root_path)?;
+        let mut snapshot = TempSnapshot::create(&root, &root_path)?;
         snapshot.write_file("site.toml", config_toml.as_bytes())?;
         snapshot.write_file("index.js", STARTER_INDEX_JS.as_bytes())?;
-        validate_snapshot(&snapshot.site_dir, id, &self.sites_root)?;
+        validate_snapshot(&snapshot.site_path, id, &self.sites_root)?;
 
         match root.symlink_metadata(id) {
             Ok(_) => return Err(SitesError::new("already_exists", "站点已存在")),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(io_error("无法读取站点目录信息", err)),
         }
+        snapshot.close_site();
         let relative = snapshot.relative_site_dir();
         root.rename(&relative, &root, Path::new(id))
             .map_err(|err| io_error("无法创建站点目录", err))?;
@@ -189,6 +199,7 @@ impl SitesWorkspace {
         draft: SiteDraft,
         expected_revision: &str,
     ) -> Result<Value, SitesError> {
+        let _mutation = self.lock_mutations();
         let root_path = canonicalize_sites_root(&self.sites_root)?;
         let root = open_root_dir(&root_path)?;
         let site = open_site_dir(&root_path, id)?;
@@ -204,7 +215,7 @@ impl SitesWorkspace {
         let snapshot = TempSnapshot::create(&root, &root_path)?;
         copy_confined_site_files(&site, &snapshot)?;
         snapshot.write_file("site.toml", new_toml.as_bytes())?;
-        validate_snapshot(&snapshot.site_dir, id, &self.sites_root)?;
+        validate_snapshot(&snapshot.site_path, id, &self.sites_root)?;
 
         let mut changes = ChangeSet::new();
         changes.set_config_toml(new_toml);
@@ -218,6 +229,7 @@ impl SitesWorkspace {
         config_toml: &str,
         expected_revision: &str,
     ) -> Result<Value, SitesError> {
+        let _mutation = self.lock_mutations();
         let root_path = canonicalize_sites_root(&self.sites_root)?;
         let root = open_root_dir(&root_path)?;
         let site = open_site_dir(&root_path, id)?;
@@ -235,7 +247,7 @@ impl SitesWorkspace {
         let snapshot = TempSnapshot::create(&root, &root_path)?;
         copy_confined_site_files(&site, &snapshot)?;
         snapshot.write_file("site.toml", config_toml.as_bytes())?;
-        validate_snapshot(&snapshot.site_dir, id, &self.sites_root)?;
+        validate_snapshot(&snapshot.site_path, id, &self.sites_root)?;
 
         let mut changes = ChangeSet::new();
         changes.set_config_toml(config_toml.to_string());
@@ -244,6 +256,7 @@ impl SitesWorkspace {
     }
 
     pub(crate) fn sites_delete(&self, id: &str, confirm_id: &str) -> Result<Value, SitesError> {
+        let _mutation = self.lock_mutations();
         validate_site_id(id)?;
         if confirm_id != id {
             return Err(SitesError::new(
@@ -345,21 +358,37 @@ impl SitesWorkspace {
 }
 
 struct TempSnapshot {
-    tx_dir: PathBuf,
     tx_name: String,
-    site_dir: PathBuf,
+    site_path: PathBuf,
+    root: Option<Dir>,
+    admin: Option<Dir>,
+    tmp: Option<Dir>,
+    site: Option<Dir>,
 }
 
 impl TempSnapshot {
     fn create(root: &Dir, root_path: &Path) -> Result<Self, SitesError> {
         let tx_name = unique_token();
-        ensure_internal_dirs(root, &[".tessera-admin", "tmp", tx_name.as_str(), "site"])?;
-        let tx_dir = root_path.join(".tessera-admin").join("tmp").join(&tx_name);
-        let site_dir = tx_dir.join("site");
+        let root_handle = root
+            .try_clone()
+            .map_err(|err| io_error("无法访问站点根目录", err))?;
+        let admin = ensure_internal_dir(root, &[".tessera-admin"])?;
+        let tmp = ensure_internal_dir(&admin, &["tmp"])?;
+        let tx = ensure_internal_dir(&tmp, &[tx_name.as_str()])?;
+        let site = ensure_internal_dir(&tx, &["site"])?;
+        drop(tx);
+        let site_path = root_path
+            .join(".tessera-admin")
+            .join("tmp")
+            .join(&tx_name)
+            .join("site");
         Ok(Self {
-            tx_dir,
             tx_name,
-            site_dir,
+            site_path,
+            root: Some(root_handle),
+            admin: Some(admin),
+            tmp: Some(tmp),
+            site: Some(site),
         })
     }
 
@@ -370,23 +399,67 @@ impl TempSnapshot {
             .join("site")
     }
 
+    fn close_site(&mut self) {
+        self.site.take();
+    }
+
     fn write_file(&self, relative: &str, bytes: &[u8]) -> Result<(), SitesError> {
-        let target = self.site_dir.join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| io_error("无法创建快照目录", err))?;
+        let segments: Vec<&str> = relative.split('/').collect();
+        if segments.is_empty()
+            || segments
+                .iter()
+                .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+        {
+            return Err(invalid_path("快照路径无效"));
         }
-        std::fs::write(&target, bytes).map_err(|err| io_error("无法写入快照文件", err))
+        let (file_name, parent_segments) = segments
+            .split_last()
+            .ok_or_else(|| invalid_path("快照路径无效"))?;
+        let site = self
+            .site
+            .as_ref()
+            .ok_or_else(|| SitesError::new("io_error", "快照已关闭"))?;
+        let mut current = site
+            .try_clone()
+            .map_err(|err| io_error("无法访问快照目录", err))?;
+        for segment in parent_segments {
+            match current.symlink_metadata(segment) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(invalid_path("快照路径分量必须是普通目录"));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    current
+                        .create_dir(segment)
+                        .map_err(|err| io_error("无法创建快照目录", err))?;
+                }
+                Err(err) => return Err(io_error("无法读取快照目录信息", err)),
+            }
+            current = current
+                .open_dir(segment)
+                .map_err(|err| io_error("无法打开快照目录", err))?;
+        }
+        let mut file = current
+            .open_with(file_name, &OpenOptions::new().write(true).create_new(true))
+            .map_err(|err| io_error("无法创建快照文件", err))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .map_err(|err| io_error("无法写入快照文件", err))?;
+        Ok(())
     }
 }
 
 impl Drop for TempSnapshot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.tx_dir);
-        if let Some(parent) = self.tx_dir.parent() {
-            let _ = std::fs::remove_dir(parent);
-            if let Some(grandparent) = parent.parent() {
-                let _ = std::fs::remove_dir(grandparent);
-            }
+        self.site.take();
+        if let Some(tmp) = self.tmp.take() {
+            let _ = tmp.remove_dir_all(&self.tx_name);
+        }
+        if let Some(admin) = self.admin.take() {
+            let _ = admin.remove_dir("tmp");
+        }
+        if let Some(root) = self.root.take() {
+            let _ = root.remove_dir(".tessera-admin");
         }
     }
 }
@@ -556,7 +629,7 @@ pub(super) fn open_site_dir(sites_root: &Path, id: &str) -> Result<Dir, SitesErr
         .map_err(|err| io_error("无法打开站点目录", err))
 }
 
-pub(super) fn ensure_internal_dirs(root: &Dir, segments: &[&str]) -> Result<(), SitesError> {
+pub(super) fn ensure_internal_dir(root: &Dir, segments: &[&str]) -> Result<Dir, SitesError> {
     let mut current = root
         .try_clone()
         .map_err(|err| io_error("无法访问站点根目录", err))?;
@@ -578,7 +651,11 @@ pub(super) fn ensure_internal_dirs(root: &Dir, segments: &[&str]) -> Result<(), 
             .open_dir(segment)
             .map_err(|err| io_error("无法打开内部目录", err))?;
     }
-    Ok(())
+    Ok(current)
+}
+
+pub(super) fn ensure_internal_dirs(root: &Dir, segments: &[&str]) -> Result<(), SitesError> {
+    ensure_internal_dir(root, segments).map(|_| ())
 }
 
 pub(super) fn load_site_from_dir(
@@ -830,6 +907,7 @@ mod tests {
     use crate::sites::config::{DomainDraft, SiteDraft};
     use crate::sites::transaction::{ChangeSet, apply_change_set};
     use std::path::Path;
+    use std::sync::{Arc, Barrier};
     use tessera_config::load_site_config;
 
     const INDEX_JS: &str = "app.get(\"/\", function () { return \"a\"; });\n";
@@ -1531,5 +1609,172 @@ title = "before"
             .collect();
         assert!(!ids.contains(&"gone"));
         assert!(ids.contains(&"keep"));
+    }
+
+    #[test]
+    fn cross_site_conflict_scan_reads_config_without_valid_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+
+        let missing = sites_root.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::write(
+            missing.join("site.toml"),
+            "base_url = \"https://missing.example.com\"\n[[domains]]\nhost = \"missing.example.com\"\n",
+        )
+        .unwrap();
+
+        let ambiguous = sites_root.join("ambiguous");
+        std::fs::create_dir_all(&ambiguous).unwrap();
+        std::fs::write(
+            ambiguous.join("site.toml"),
+            "base_url = \"https://ambiguous.example.com\"\n[[domains]]\nhost = \"ambiguous.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(ambiguous.join("index.js"), INDEX_JS).unwrap();
+        std::fs::write(ambiguous.join("index.wasm"), b"not wasm").unwrap();
+
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+        for (new_id, host) in [
+            ("newmissing", "missing.example.com"),
+            ("newambiguous", "ambiguous.example.com"),
+        ] {
+            let base_url = format!("https://{host}");
+            let err = workspace
+                .sites_create(new_id, draft(&base_url, &[host], false, None, &[]))
+                .unwrap_err();
+            assert_eq!(err.code, "validation_failed", "{new_id}");
+            assert!(!sites_root.join(new_id).exists(), "{new_id}");
+        }
+    }
+
+    #[test]
+    fn create_rejects_symlinked_internal_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        let external = root.path().join("external");
+        std::fs::create_dir_all(&sites_root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        if !create_dir_symlink(&external, &sites_root.join(".tessera-admin")) {
+            return;
+        }
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+        let err = workspace
+            .sites_create(
+                "new",
+                draft(
+                    "https://new.example.com",
+                    &["new.example.com"],
+                    false,
+                    None,
+                    &[],
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        assert!(!sites_root.join("new").exists());
+        assert!(read_dir_names(&external).is_empty());
+    }
+
+    #[test]
+    fn concurrent_config_updates_are_serialized() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "app", "app.example.com");
+        let workspace = Arc::new(SitesWorkspace::new(sites_root.clone(), data_dir));
+        let revision = workspace.sites_get("app").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for title in ["one", "two"] {
+            let workspace = workspace.clone();
+            let barrier = barrier.clone();
+            let revision = revision.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let draft = SiteDraft {
+                    base_url: "https://app.example.com".to_string(),
+                    default: false,
+                    runtime_timeout: None,
+                    domains: vec![DomainDraft {
+                        host: "app.example.com".to_string(),
+                        certificate: None,
+                    }],
+                    settings: serde_json::from_value(json!({ "title": title })).unwrap(),
+                };
+                workspace.sites_update_config("app", draft, &revision)
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let successes = results.iter().filter(|result| result.is_ok()).count();
+        let conflicts = results
+            .iter()
+            .filter(|result| matches!(result, Err(err) if err.code == "conflict"))
+            .count();
+        assert_eq!(successes, 1, "{results:?}");
+        assert_eq!(conflicts, 1, "{results:?}");
+        let loaded = load_site_config(&sites_root.join("app")).unwrap();
+        let title = loaded.config.settings["title"].as_str().unwrap();
+        assert!(title == "one" || title == "two");
+        let current = workspace.sites_get("app").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            current,
+            sha256_hex(&std::fs::read(sites_root.join("app/site.toml")).unwrap())
+        );
+    }
+
+    #[test]
+    fn concurrent_creates_with_conflicting_hosts_are_serialized() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir_all(&sites_root).unwrap();
+        let workspace = Arc::new(SitesWorkspace::new(sites_root.clone(), data_dir));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for id in ["alpha", "beta"] {
+            let workspace = workspace.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                workspace.sites_create(
+                    id,
+                    draft(
+                        "https://same.example.com",
+                        &["same.example.com"],
+                        false,
+                        None,
+                        &[],
+                    ),
+                )
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let successes = results.iter().filter(|result| result.is_ok()).count();
+        let validation_failures = results
+            .iter()
+            .filter(|result| matches!(result, Err(err) if err.code == "validation_failed"))
+            .count();
+        assert_eq!(successes, 1, "{results:?}");
+        assert_eq!(validation_failures, 1, "{results:?}");
+        let created = [sites_root.join("alpha"), sites_root.join("beta")]
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .count();
+        assert_eq!(created, 1);
     }
 }

@@ -1,7 +1,9 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use tessera_config::{SiteConfig, SiteEntryKind, detect_site_entry, load_site_config};
+use tessera_config::{
+    SiteConfig, SiteEntryKind, detect_site_entry, load_site_config, parse_site_config,
+};
 use tessera_js::sites::SitesError;
 use tessera_js::{JsError, check_js_syntax};
 use tessera_template::{TemplateError, TemplateSet};
@@ -10,7 +12,7 @@ use tessera_wasm::{WasmError, check_wasm_component_with_schedule};
 use super::policy::{
     MAX_PATH_BYTES, MAX_PATH_SEGMENTS, is_valid_segment, validate_site_file_path, validate_site_id,
 };
-use super::workspace::{load_site_from_dir, open_root_dir};
+use super::workspace::{open_root_dir, read_regular_file};
 use super::{MAX_FILE_BYTES, MAX_SITE_FILES, MAX_SITE_TOTAL_BYTES};
 
 fn invalid_path(message: impl Into<String>) -> SitesError {
@@ -267,7 +269,7 @@ fn check_cross_site_conflicts(
         let Ok(other_dir) = root.open_dir(name) else {
             continue;
         };
-        let Ok((other, _, _)) = load_site_from_dir(name, &other_dir) else {
+        let Some(other) = load_config_for_conflicts(name, &other_dir) else {
             continue;
         };
         if candidate.default && other.default {
@@ -284,6 +286,17 @@ fn check_cross_site_conflicts(
         }
     }
     Ok(())
+}
+
+/// Parse an existing site's config for cross-site conflict checks without
+/// requiring a valid/detectable entry file. The entry kind only affects
+/// entry-specific validation, not domain/default conflict semantics.
+fn load_config_for_conflicts(id: &str, site: &cap_std::fs::Dir) -> Option<SiteConfig> {
+    let bytes = read_regular_file(site, &["site.toml"], Some(MAX_FILE_BYTES)).ok()??;
+    let source = String::from_utf8(bytes).ok()?;
+    parse_site_config(id, &source, SiteEntryKind::Js)
+        .or_else(|_| parse_site_config(id, &source, SiteEntryKind::Wasm))
+        .ok()
 }
 
 fn domain_conflict(a: &str, b: &str) -> bool {

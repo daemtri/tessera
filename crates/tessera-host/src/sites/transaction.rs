@@ -11,8 +11,8 @@ use super::workspace::{open_site_dir, read_regular_file};
 
 #[derive(Debug, Default)]
 pub(crate) struct ChangeSet {
-    pub(crate) upserts: BTreeMap<String, Vec<u8>>,
-    pub(crate) deletes: BTreeSet<String>,
+    upserts: BTreeMap<String, Vec<u8>>,
+    deletes: BTreeSet<String>,
 }
 
 impl ChangeSet {
@@ -78,11 +78,15 @@ impl Drop for TransactionDirGuard {
 }
 
 fn validate_change_path(path: &str) -> Result<Vec<String>, SitesError> {
+    let normalized = validate_site_file_path(path)?;
+    Ok(normalized.split('/').map(str::to_string).collect())
+}
+
+fn validate_upsert_path(path: &str) -> Result<Vec<String>, SitesError> {
     if path == "site.toml" {
         return Ok(vec![path.to_string()]);
     }
-    let normalized = validate_site_file_path(path)?;
-    Ok(normalized.split('/').map(str::to_string).collect())
+    validate_change_path(path)
 }
 
 fn open_or_create_parent(
@@ -329,12 +333,18 @@ pub(crate) fn apply_change_set(
     fail_after: Option<usize>,
 ) -> Result<(), SitesError> {
     let mut validated = BTreeMap::new();
-    for path in change_set.upserts.keys().chain(change_set.deletes.iter()) {
-        if change_set.upserts.contains_key(path) && change_set.deletes.contains(path) {
+    for path in change_set.upserts.keys() {
+        if change_set.deletes.contains(path) {
             return Err(SitesError::new(
                 "invalid_argument",
                 "同一路径不能同时写入和删除",
             ));
+        }
+        validated.insert(path.clone(), validate_upsert_path(path)?);
+    }
+    for path in &change_set.deletes {
+        if path == "site.toml" {
+            return Err(invalid_path("site.toml 只能经配置接口写入，不能删除"));
         }
         validated.insert(path.clone(), validate_change_path(path)?);
     }
@@ -402,8 +412,58 @@ pub(crate) fn apply_change_set(
     })();
 
     if let Err(err) = result {
-        let _ = rollback(&site, &validated, &backups, &created_dirs);
+        if let Err(rollback_err) = rollback(&site, &validated, &backups, &created_dirs) {
+            tracing::error!(
+                error = %rollback_err.message,
+                "site transaction rollback failed"
+            );
+            return Err(SitesError::new(
+                err.code.clone(),
+                format!("{}（回滚失败：{}）", err.message, rollback_err.message),
+            ));
+        }
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_set_rejects_site_toml_and_delete_loop_rejects_config_path() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        let site_dir = sites_root.join("app");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(site_dir.join("site.toml"), b"original").unwrap();
+
+        let mut changes = ChangeSet::new();
+        assert_eq!(
+            changes
+                .upsert("site.toml", b"new".to_vec())
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+        assert_eq!(
+            changes.delete("site.toml").unwrap_err().code,
+            "invalid_path"
+        );
+        changes.set_config_toml("updated".to_string());
+        assert_eq!(changes.upserts.get("site.toml").unwrap(), b"updated");
+
+        let direct_delete = ChangeSet {
+            upserts: BTreeMap::new(),
+            deletes: BTreeSet::from(["site.toml".to_string()]),
+        };
+        let err = apply_change_set(&sites_root, &data_dir, "app", direct_delete, None).unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        assert_eq!(
+            std::fs::read(site_dir.join("site.toml")).unwrap(),
+            b"original"
+        );
+    }
 }
