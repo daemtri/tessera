@@ -176,7 +176,7 @@ pub mod sites {
 | `MAX_SITE_TOTAL_BYTES` | 64 MiB（快照全部允许路径文件之和） |
 | `MAX_UPLOAD_TOTAL_BYTES` | 32 MiB（单个上传会话声明的文件总量） |
 | `UPLOAD_CHUNK_BYTES` | 512 KiB（解码后单块） |
-| `UPLOAD_STALE_AFTER` | 1 小时（启动及新上传时清理过期会话） |
+| `UPLOAD_STALE_AFTER` | 1 小时（新上传会话开始时清理过期暂存；过期会话在访问时拒绝并清理） |
 
 超限返回 `limit_exceeded`；不允许通过上传或覆盖使站点快照超过总配额。
 
@@ -230,7 +230,7 @@ pub mod sites {
   - `uploads.finish_file` 校验已接收字节数等于声明大小。
   - `uploads.delete_path` 在提交时删除已有文件（不能与上传路径重复）。
   - `uploads.commit` 要求所有文件 finished 且至少一个文件或删除操作；构建完整快照校验后事务提交。
-  - `uploads.abort` 删除暂存；过期暂存启动/begin 时清理。
+  - `uploads.abort` 删除暂存；过期暂存在新上传会话开始时清理，过期会话在访问时拒绝并清理。
 - 文本文件可直接 `files.write`（UTF-8 ≤512 KiB）；二进制文件只能走上传会话。
 
 ---

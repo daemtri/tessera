@@ -155,6 +155,10 @@ struct ApplyOutcome {
 pub(crate) struct SiteRegistry {
     config: Arc<HostConfig>,
     shared_kv: Arc<SharedKvHost>,
+    /// Shared by every granted JS runtime (including reloads) so mutations are
+    /// serialized across grantees and generations and upload sessions are
+    /// visible to all authorized managers.
+    sites_workspace: Arc<SitesWorkspace>,
     state: RwLock<RegistryState>,
     /// Serializes reload/rescan mutations without blocking request routing.
     reload_lock: Mutex<()>,
@@ -204,6 +208,10 @@ impl SiteRegistry {
         let registry = Self {
             config: config.clone(),
             shared_kv: Arc::new(SharedKvHost::new()),
+            sites_workspace: Arc::new(SitesWorkspace::new(
+                config.sites_root.clone(),
+                config.data_dir.clone(),
+            )),
             state: RwLock::new(RegistryState::default()),
             reload_lock: Mutex::new(()),
             failures: Mutex::new(HashMap::new()),
@@ -294,17 +302,22 @@ impl SiteRegistry {
                 continue;
             }
 
-            let (runtime, error) =
-                match spawn_slot_runtime(config, &loaded, &id, &registry.shared_kv) {
-                    Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
-                    Err(failure) => {
-                        let message = truncate_chars(failure.message(), 300);
-                        if registry.record_failure(&id, &format!("runtime:{message}")) {
-                            failure.log_start_failure(&id);
-                        }
-                        (None, Some(message))
+            let (runtime, error) = match spawn_slot_runtime(
+                config,
+                &loaded,
+                &id,
+                &registry.shared_kv,
+                &registry.sites_workspace,
+            ) {
+                Ok(runtime) => (Some(Arc::new(RuntimeLease::active(runtime))), None),
+                Err(failure) => {
+                    let message = truncate_chars(failure.message(), 300);
+                    if registry.record_failure(&id, &format!("runtime:{message}")) {
+                        failure.log_start_failure(&id);
                     }
-                };
+                    (None, Some(message))
+                }
+            };
             let slot = Arc::new(SiteSlot {
                 config: loaded.config,
                 runtime,
@@ -468,8 +481,13 @@ impl SiteRegistry {
             }
         }
 
-        let (runtime, error) = match spawn_slot_runtime(&self.config, &loaded, &id, &self.shared_kv)
-        {
+        let (runtime, error) = match spawn_slot_runtime(
+            &self.config,
+            &loaded,
+            &id,
+            &self.shared_kv,
+            &self.sites_workspace,
+        ) {
             Ok(runtime) => {
                 if let Some(handle) = self.current_runtime_handle() {
                     runtime.start_background(&handle);
@@ -607,23 +625,28 @@ impl SiteRegistry {
                 return;
             }
             let id = loaded.config.id.clone();
-            let (runtime, error, success) =
-                match spawn_slot_runtime(&self.config, loaded, &id, &self.shared_kv) {
-                    Ok(runtime) => {
-                        if let Some(handle) = self.current_runtime_handle() {
-                            runtime.start_background(&handle);
-                        }
-                        (Some(Arc::new(RuntimeLease::active(runtime))), None, true)
+            let (runtime, error, success) = match spawn_slot_runtime(
+                &self.config,
+                loaded,
+                &id,
+                &self.shared_kv,
+                &self.sites_workspace,
+            ) {
+                Ok(runtime) => {
+                    if let Some(handle) = self.current_runtime_handle() {
+                        runtime.start_background(&handle);
                     }
-                    Err(failure) => {
-                        let message = truncate_chars(failure.message(), 300);
-                        let fingerprint_input = format!("runtime:{message}");
-                        let summary =
-                            format!("runtime start failed: {}", sanitize_runtime_error(&message));
-                        self.log_reload_failure_once(name, &fingerprint_input, &summary);
-                        (None, Some(message), false)
-                    }
-                };
+                    (Some(Arc::new(RuntimeLease::active(runtime))), None, true)
+                }
+                Err(failure) => {
+                    let message = truncate_chars(failure.message(), 300);
+                    let fingerprint_input = format!("runtime:{message}");
+                    let summary =
+                        format!("runtime start failed: {}", sanitize_runtime_error(&message));
+                    self.log_reload_failure_once(name, &fingerprint_input, &summary);
+                    (None, Some(message), false)
+                }
+            };
             if success {
                 succeeded.push(name.clone());
             }
@@ -1075,6 +1098,7 @@ fn spawn_slot_runtime(
     loaded: &LoadedSite,
     id: &str,
     shared_kv: &Arc<SharedKvHost>,
+    sites_workspace: &Arc<SitesWorkspace>,
 ) -> Result<Arc<dyn SiteRuntime>, SpawnFailure> {
     let databases = loaded
         .config
@@ -1102,13 +1126,12 @@ fn spawn_slot_runtime(
             let asset_version = compute_asset_version(&loaded.dir, id);
             let sites = match host_config.capabilities.sites.get(id) {
                 Some(grant) => {
-                    let workspace = Arc::new(SitesWorkspace::new(
-                        host_config.sites_root.clone(),
-                        host_config.data_dir.clone(),
-                    ));
-                    let capability: Arc<dyn SitesCapability> = Arc::new(
-                        ScopedSitesCapability::new(workspace, id.to_string(), grant.clone()),
-                    );
+                    let capability: Arc<dyn SitesCapability> =
+                        Arc::new(ScopedSitesCapability::new(
+                            sites_workspace.clone(),
+                            id.to_string(),
+                            grant.clone(),
+                        ));
                     Some(capability)
                 }
                 None => None,
@@ -1310,9 +1333,14 @@ mod tests {
         slots.insert("app".to_string(), slot);
         let (hosts, wildcards, default_slot) = build_routing(&slots);
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let sites_workspace = Arc::new(SitesWorkspace::new(
+            config.sites_root.clone(),
+            config.data_dir.clone(),
+        ));
         SiteRegistry {
             config,
             shared_kv: Arc::new(SharedKvHost::new()),
+            sites_workspace,
             state: RwLock::new(RegistryState {
                 slots,
                 hosts,
@@ -1620,9 +1648,14 @@ mod tests {
         let config = test_config(&base, base.join("sites"));
         let (hosts, wildcards, default_slot) = build_routing(&slots);
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let sites_workspace = Arc::new(SitesWorkspace::new(
+            config.sites_root.clone(),
+            config.data_dir.clone(),
+        ));
         SiteRegistry {
             config,
             shared_kv: Arc::new(SharedKvHost::new()),
+            sites_workspace,
             state: RwLock::new(RegistryState {
                 slots,
                 hosts,

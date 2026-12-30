@@ -130,6 +130,68 @@ async fn sites_call_roundtrips_json_and_reports_error_code() {
     assert_eq!(body["nonStringMethod"]["typeError"], true);
 }
 
+#[tokio::test]
+async fn sites_call_rejects_params_that_serialize_to_non_object() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.js"),
+        r#"
+      var sites = require("sites");
+      function capture(fn) {
+        try {
+          fn();
+          return { threw: false };
+        } catch (e) {
+          return {
+            threw: true,
+            typeError: e instanceof TypeError,
+            name: e.name
+          };
+        }
+      }
+      app.get("/api/tojson", function () {
+        return {
+          numberParams: capture(function () {
+            sites.call("sites.ping", { toJSON: function () { return 42; } });
+          }),
+          stringParams: capture(function () {
+            sites.call("sites.ping", { toJSON: function () { return "x"; } });
+          }),
+          nullParams: capture(function () {
+            sites.call("sites.ping", { toJSON: function () { return null; } });
+          }),
+          objectParams: sites.call("sites.ping", {
+            toJSON: function () { return { ok: true }; }
+          })
+        };
+      });
+    "#,
+    )
+    .unwrap();
+
+    let mut config = cfg(dir.path(), 2000);
+    config.sites = Some(Arc::new(EchoSites));
+    let runtime = spawn_js_runtime(config).unwrap();
+    let response = runtime
+        .handle(get(runtime.as_ref(), "/api/tojson"))
+        .await
+        .expect("runtime response");
+    assert_eq!(response.status, http::StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    for key in ["numberParams", "stringParams", "nullParams"] {
+        assert_eq!(body[key]["threw"], true, "{key}: {body}");
+        assert_eq!(body[key]["typeError"], true, "{key}: {body}");
+        assert_eq!(body[key]["name"], "TypeError", "{key}: {body}");
+    }
+    assert_eq!(
+        body["objectParams"],
+        serde_json::json!({
+            "method": "sites.ping",
+            "params": {"ok": true}
+        })
+    );
+}
+
 #[test]
 fn sites_call_is_rejected_during_load() {
     let dir = tempfile::tempdir().unwrap();

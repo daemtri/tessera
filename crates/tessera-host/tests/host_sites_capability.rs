@@ -617,6 +617,171 @@ async fn capability_method_and_argument_errors_are_stable() {
     host.shutdown();
 }
 
+const RACE_MANAGER_JS: &str = r#"
+var sites = require("sites");
+app.post("/api/call", function (ctx) {
+  var method = ctx.query.method;
+  var params = (ctx.body && typeof ctx.body === "object") ? ctx.body : {};
+  try {
+    return ctx.json(200, { ok: true, data: sites.call(method, params) });
+  } catch (err) {
+    return ctx.json(200, { ok: false, error: { code: err.code || "io_error", message: String(err.message || err) } });
+  }
+});
+app.post("/api/race", function (ctx) {
+  var params = (ctx.body && typeof ctx.body === "object") ? ctx.body : {};
+  var startAt = typeof params.startAt === "number" ? params.startAt : 0;
+  while (Date.now() < startAt) {}
+  try {
+    return ctx.json(200, { ok: true, data: sites.call("sites.update_config", params.update) });
+  } catch (err) {
+    return ctx.json(200, { ok: false, error: { code: err.code || "io_error", message: String(err.message || err) } });
+  }
+});
+"#;
+
+async fn race_call(app: &Router, host: &str, payload: Value) -> Value {
+    let body = serde_json::to_vec(&payload).unwrap();
+    let (status, bytes) = send(
+        app,
+        host,
+        "POST",
+        "/api/race",
+        Some("application/json"),
+        Body::from(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "race call status");
+    serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        panic!(
+            "race call response is not JSON ({err}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
+#[tokio::test]
+async fn concurrent_updates_from_two_granted_managers_are_serialized() {
+    let root = tempfile::tempdir().unwrap();
+    let sites = root.path().join("sites");
+    write_site(
+        &sites,
+        "manager_a",
+        "manager-a.example.com",
+        RACE_MANAGER_JS,
+    );
+    write_site(
+        &sites,
+        "manager_b",
+        "manager-b.example.com",
+        RACE_MANAGER_JS,
+    );
+    write_site(
+        &sites,
+        "managed",
+        MANAGED_HOST,
+        "app.get(\"/\", function () { return \"managed\"; });",
+    );
+    // Make snapshot copying take long enough that two runtimes using separate
+    // workspaces both pass the optimistic revision check before either applies.
+    let public = sites.join("managed/public");
+    std::fs::create_dir_all(&public).unwrap();
+    let blob = vec![b'x'; 8 * 1024 * 1024];
+    for index in 0..3 {
+        std::fs::write(public.join(format!("blob-{index}.bin")), &blob).unwrap();
+    }
+
+    let host = tessera_host::build_host(host_config(
+        root.path(),
+        sites.clone(),
+        [
+            ("manager_a", grant(&["managed"], false, false)),
+            ("manager_b", grant(&["managed"], false, false)),
+        ],
+    ))
+    .unwrap();
+    let app = host.router();
+
+    let manager_a_host = "manager-a.example.com";
+    let managed = success_data(
+        call(
+            &app,
+            manager_a_host,
+            "sites.get",
+            json!({ "id": "managed" }),
+        )
+        .await,
+    );
+    let revision = managed["revision"].as_str().unwrap().to_string();
+    let mut draft_a = managed["draft"].clone();
+    draft_a["settings"]["winner"] = json!("a");
+    let mut draft_b = managed["draft"].clone();
+    draft_b["settings"]["winner"] = json!("b");
+
+    let start_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 300;
+    let payload_a = json!({
+        "startAt": start_at,
+        "update": {
+            "id": "managed",
+            "draft": draft_a,
+            "expected_revision": revision,
+        },
+    });
+    let payload_b = json!({
+        "startAt": start_at,
+        "update": {
+            "id": "managed",
+            "draft": draft_b,
+            "expected_revision": revision,
+        },
+    });
+
+    let (response_a, response_b) = tokio::join!(
+        race_call(&app, "manager-a.example.com", payload_a),
+        race_call(&app, "manager-b.example.com", payload_b),
+    );
+    let results = [("a", response_a), ("b", response_b)];
+    let successes: Vec<&(&str, Value)> = results
+        .iter()
+        .filter(|(_, response)| response["ok"] == json!(true))
+        .collect();
+    let conflicts: Vec<&(&str, Value)> = results
+        .iter()
+        .filter(|(_, response)| {
+            response["ok"] == json!(false) && response["error"]["code"].as_str() == Some("conflict")
+        })
+        .collect();
+    assert_eq!(successes.len(), 1, "results: {results:?}");
+    assert_eq!(conflicts.len(), 1, "results: {results:?}");
+
+    let winner = successes[0].0;
+    let winner_revision = successes[0].1["data"]["revision"]
+        .as_str()
+        .expect("winner revision")
+        .to_string();
+    let reread = success_data(
+        call(
+            &app,
+            manager_a_host,
+            "sites.get",
+            json!({ "id": "managed" }),
+        )
+        .await,
+    );
+    assert_eq!(reread["revision"], json!(winner_revision));
+    assert_eq!(reread["draft"]["settings"]["winner"], json!(winner));
+    let config_toml = std::fs::read_to_string(sites.join("managed/site.toml")).unwrap();
+    assert!(
+        config_toml.contains(&format!("winner = \"{winner}\"")),
+        "winner config must remain committed: {config_toml}"
+    );
+    host.shutdown();
+}
+
 #[tokio::test]
 async fn config_cannot_be_modified_through_capability() {
     let root = tempfile::tempdir().unwrap();

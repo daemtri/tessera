@@ -4,7 +4,6 @@ mod middleware;
 mod registry;
 mod reload;
 mod router;
-#[allow(dead_code)]
 pub(crate) mod sites;
 
 use std::future::{Future, IntoFuture};

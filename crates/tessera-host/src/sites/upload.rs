@@ -33,7 +33,6 @@ pub(crate) struct UploadFile {
 }
 
 pub(crate) struct UploadSession {
-    pub(crate) upload_id: String,
     pub(crate) site_id: String,
     pub(crate) files: BTreeMap<String, UploadFile>,
     pub(crate) deletes: BTreeSet<String>,
@@ -318,7 +317,6 @@ impl SitesWorkspace {
         state.uploads.insert(
             upload_id.clone(),
             UploadSession {
-                upload_id: upload_id.clone(),
                 site_id: site_id.to_string(),
                 files: BTreeMap::new(),
                 deletes: BTreeSet::new(),

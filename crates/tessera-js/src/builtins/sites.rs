@@ -46,7 +46,12 @@ fn parse_params(args: &[JsValue], context: &mut Context) -> JsResult<Value> {
     }
     plain_object(value, "params", context)?;
     let text = json_stringify(value, context)?;
-    serde_json::from_str(&text).map_err(|_| type_error("params must be JSON serializable"))
+    let parsed: Value =
+        serde_json::from_str(&text).map_err(|_| type_error("params must be JSON serializable"))?;
+    if !parsed.is_object() {
+        return Err(type_error("params must serialize to a JSON object"));
+    }
+    Ok(parsed)
 }
 
 fn native_call(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

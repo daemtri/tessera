@@ -223,6 +223,13 @@
         "，全部完成后一次提交。"
     );
     uploadCard.appendChild(uploadHint);
+    uploadCard.appendChild(
+      el(
+        "p",
+        "muted",
+        "切换 JS / Wasm 入口（index.js 与 index.wasm 互斥）时，请在同一上传会话中上传新入口，并把旧入口加入删除队列后一起提交。"
+      )
+    );
 
     var uploadControls = el("div", "upload-controls");
     var filesLabel = el("label", "field-label", "选择文件（可多选）");

@@ -5098,7 +5098,6 @@ dependencies = [
  "cap-std",
  "flate2",
  "futures-util",
- "hmac 0.12.1",
  "http",
  "http-body-util",
  "notify",
@@ -5121,7 +5120,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso",
- "url",
 ]
 
 [[package]]
