@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -280,12 +280,16 @@ fn js_session_key_bytes(secret: &str, username: &str, password: &str) -> Vec<u8>
     hmac_sha256(secret.as_bytes(), message.as_bytes())
 }
 
-fn expired_session_token(secret: &str, username: &str, password: &str) -> String {
+fn session_token_with_exp(secret: &str, username: &str, password: &str, exp: u64) -> String {
     let key = js_session_key_bytes(secret, username, password);
     let nonce = "0123456789abcdef0123456789abcdef";
-    let message = format!("v1.1.{nonce}");
+    let message = format!("v1.{exp}.{nonce}");
     let tag = hex(&hmac_sha256(&key, message.as_bytes()));
-    format!("v1.1.{nonce}.{tag}")
+    format!("v1.{exp}.{nonce}.{tag}")
+}
+
+fn expired_session_token(secret: &str, username: &str, password: &str) -> String {
+    session_token_with_exp(secret, username, password, 1)
 }
 
 async fn wait_until<F, Fut>(deadline_secs: u64, mut check: F) -> bool
@@ -425,6 +429,46 @@ async fn demo_admin_site_auth_session_and_csrf() {
         "wrong login must not set a cookie"
     );
 
+    let wrong_content_type = request_bytes(
+        &app,
+        "POST",
+        ADMIN_HOST,
+        "/login",
+        &[("content-type", "application/json")],
+        b"username=admin&password=change-me",
+    )
+    .await;
+    assert_eq!(
+        wrong_content_type.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        wrong_content_type.json()["error"]["code"],
+        json!("invalid_argument")
+    );
+
+    let oversized_body = format!(
+        "username=admin&password=change-me&padding={}",
+        "x".repeat(9000)
+    );
+    let oversized = post_form(&app, ADMIN_HOST, "/login", &oversized_body).await;
+    assert_eq!(oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(oversized.json()["error"]["code"], json!("limit_exceeded"));
+    assert!(oversized.header("set-cookie").is_none());
+
+    let duplicate_username = post_form(
+        &app,
+        ADMIN_HOST,
+        "/login",
+        "username=admin&username=admin&password=change-me",
+    )
+    .await;
+    assert_eq!(duplicate_username.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        duplicate_username.json()["error"]["code"],
+        json!("invalid_argument")
+    );
+
     let correct = post_form(
         &app,
         ADMIN_HOST,
@@ -452,6 +496,10 @@ async fn demo_admin_site_auth_session_and_csrf() {
         "Secure must be omitted without X-Forwarded-Proto https: {set_cookie}"
     );
     let cookie = cookie_pair_from_set_cookie(&set_cookie);
+
+    let already_logged_in = get(&app, ADMIN_HOST, "/login", &[("cookie", &cookie)]).await;
+    assert_eq!(already_logged_in.status, StatusCode::SEE_OTHER);
+    assert_eq!(already_logged_in.header("location").as_deref(), Some("/"));
 
     let secure_login = request_bytes(
         &app,
@@ -528,6 +576,36 @@ async fn demo_admin_site_auth_session_and_csrf() {
         Some(64)
     );
 
+    let logout_without_session = request_bytes(
+        &app,
+        "POST",
+        ADMIN_HOST,
+        "/logout",
+        &[("x-tessera-admin", "1")],
+        &[],
+    )
+    .await;
+    assert_eq!(logout_without_session.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        logout_without_session.json()["error"]["code"],
+        json!("unauthorized")
+    );
+
+    let logout_without_csrf = request_bytes(
+        &app,
+        "POST",
+        ADMIN_HOST,
+        "/logout",
+        &[("cookie", &cookie)],
+        &[],
+    )
+    .await;
+    assert_eq!(logout_without_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        logout_without_csrf.json()["error"]["code"],
+        json!("forbidden")
+    );
+
     let logout = request_bytes(
         &app,
         "POST",
@@ -583,6 +661,22 @@ async fn demo_admin_site_rejects_tampered_expired_and_password_changed_sessions(
     .await;
     assert_eq!(tampered.status, StatusCode::UNAUTHORIZED);
     assert_eq!(tampered.json()["error"]["code"], json!("unauthorized"));
+
+    let active_exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let active_token = session_token_with_exp(SESSION_SECRET, "admin", ADMIN_PASSWORD, active_exp);
+    let active_pair = format!("tessera_admin_session={active_token}");
+    let active = get(&app, ADMIN_HOST, "/api/sites", &[("cookie", &active_pair)]).await;
+    assert_eq!(
+        active.status,
+        StatusCode::OK,
+        "known-answer token must verify: {}",
+        active.text()
+    );
+    assert_eq!(active.json()["ok"], json!(true));
 
     let expired_token = expired_session_token(SESSION_SECRET, "admin", ADMIN_PASSWORD);
     let expired_pair = format!("tessera_admin_session={expired_token}");
