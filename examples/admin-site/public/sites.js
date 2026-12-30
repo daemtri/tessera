@@ -243,7 +243,10 @@
     var refresh = el("button", "secondary small", "刷新列表");
     refresh.type = "button";
     refresh.addEventListener("click", loadList);
+    var newButton = el("button", null, "新建站点");
+    newButton.type = "button";
     head.appendChild(refresh);
+    head.appendChild(newButton);
     root.appendChild(head);
     root.appendChild(messages.element);
 
@@ -269,11 +272,25 @@
     listCard.appendChild(listBody);
     root.appendChild(listCard);
 
-    // Create form
-    var createCard = el("section", "card");
-    createCard.appendChild(el("h2", null, "新建站点"));
+    // Create form in a modal dialog
+    var createOverlay = el("div", "modal-backdrop");
+    createOverlay.hidden = true;
+    var createDialog = el("div", "modal");
+    createDialog.setAttribute("role", "dialog");
+    createDialog.setAttribute("aria-modal", "true");
+    createDialog.setAttribute("aria-labelledby", "new-site-title");
+    var dialogHead = el("div", "modal-head");
+    var dialogTitle = el("h2", null, "新建站点");
+    dialogTitle.id = "new-site-title";
+    dialogHead.appendChild(dialogTitle);
+    var dialogClose = el("button", "icon-button", "×");
+    dialogClose.type = "button";
+    dialogClose.setAttribute("aria-label", "关闭");
+    dialogHead.appendChild(dialogClose);
+    createDialog.appendChild(dialogHead);
+    var createCard = el("div", "modal-body");
     createCard.appendChild(
-      el("p", "card-sub", "创建一个新的 JS 站点并生成 starter index.js；创建后可直接进入配置页。")
+      el("p", "modal-sub", "创建一个新的 JS 站点并生成 starter index.js，创建后进入站点配置。")
     );
     var createForm = el("form", "form-grid");
     createForm.setAttribute("novalidate", "novalidate");
@@ -308,8 +325,36 @@
     var createActions = el("div", "form-actions");
     var createButton = el("button", null, "创建站点");
     createButton.type = "submit";
+    var cancelButton = el("button", "secondary", "取消");
+    cancelButton.type = "button";
     createActions.appendChild(createButton);
+    createActions.appendChild(cancelButton);
     createForm.appendChild(createActions);
+
+    function openCreate() {
+      createOverlay.hidden = false;
+      document.body.classList.add("modal-open");
+      idInput.focus();
+    }
+
+    function closeCreate() {
+      createOverlay.hidden = true;
+      document.body.classList.remove("modal-open");
+    }
+
+    newButton.addEventListener("click", openCreate);
+    dialogClose.addEventListener("click", closeCreate);
+    cancelButton.addEventListener("click", closeCreate);
+    createOverlay.addEventListener("click", function (event) {
+      if (event.target === createOverlay) {
+        closeCreate();
+      }
+    });
+    createOverlay.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        closeCreate();
+      }
+    });
 
     createForm.addEventListener("submit", function (event) {
       event.preventDefault();
@@ -334,6 +379,7 @@
       }).then(
         function () {
           createButton.disabled = false;
+          closeCreate();
           window.location.hash =
             "#/sites/" + encodeURIComponent(id) + "/config";
         },
@@ -345,7 +391,9 @@
     });
 
     createCard.appendChild(createForm);
-    root.appendChild(createCard);
+    createDialog.appendChild(createCard);
+    createOverlay.appendChild(createDialog);
+    root.appendChild(createOverlay);
 
     function renderTable(sites) {
       clear(listBody);
@@ -449,6 +497,7 @@
   function renderConfig(root, id) {
     clear(root);
     var api = window.TesseraAdmin.api;
+    var activeTab = "visual";
 
     function load(notice) {
       clear(root);
@@ -509,6 +558,27 @@
       if (notice && notice.text) {
         messages.show(notice.kind || "success", notice.text);
       }
+
+      var tabs = el("div", "tabs");
+      tabs.setAttribute("role", "tablist");
+      function addTab(key, label) {
+        var tab = el("button", "tab" + (activeTab === key ? " active" : ""), label);
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", activeTab === key ? "true" : "false");
+        tab.addEventListener("click", function () {
+          if (activeTab === key) {
+            return;
+          }
+          activeTab = key;
+          load(null);
+        });
+        tabs.appendChild(tab);
+      }
+      addTab("visual", "基础配置");
+      addTab("raw", "原始 TOML");
+      addTab("danger", "危险操作");
+      root.appendChild(tabs);
 
       // Visual form
       var visualCard = el("section", "card");
@@ -597,7 +667,9 @@
       });
 
       visualCard.appendChild(visualForm);
-      root.appendChild(visualCard);
+      if (activeTab === "visual") {
+        root.appendChild(visualCard);
+      }
 
       // Raw TOML form
       var rawCard = el("section", "card");
@@ -646,7 +718,9 @@
       });
 
       rawCard.appendChild(rawForm);
-      root.appendChild(rawCard);
+      if (activeTab === "raw") {
+        root.appendChild(rawCard);
+      }
 
       // Delete zone
       var deleteCard = el("section", "card danger-zone");
@@ -697,7 +771,9 @@
       });
 
       deleteCard.appendChild(deleteForm);
-      root.appendChild(deleteCard);
+      if (activeTab === "danger") {
+        root.appendChild(deleteCard);
+      }
     }
 
     load(null);

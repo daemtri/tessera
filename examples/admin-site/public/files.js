@@ -148,9 +148,12 @@
     back.href = "#/sites";
     var configLink = el("a", "button-link secondary", "站点配置");
     configLink.href = "#/sites/" + encodedSite + "/config";
+    var uploadButton = el("button", null, "上传 / 删除文件");
+    uploadButton.type = "button";
     head.appendChild(headCopy);
     head.appendChild(back);
     head.appendChild(configLink);
+    head.appendChild(uploadButton);
     root.appendChild(head);
     root.appendChild(messages.element);
 
@@ -216,9 +219,8 @@
     layout.appendChild(treeCard);
     layout.appendChild(editorCard);
 
-    // Upload panel
-    var uploadCard = el("section", "card upload-card");
-    uploadCard.appendChild(el("h2", null, "分块上传与队列删除"));
+    // Upload drawer
+    var uploadCard = el("section", "drawer-content upload-card");
     var uploadHint = el(
       "p",
       "muted",
@@ -303,7 +305,49 @@
     uploadCard.appendChild(uploadActions);
 
     root.appendChild(layout);
-    root.appendChild(uploadCard);
+
+    var uploadOverlay = el("div", "drawer-backdrop");
+    uploadOverlay.hidden = true;
+    var uploadDrawer = el("aside", "drawer");
+    uploadDrawer.setAttribute("role", "dialog");
+    uploadDrawer.setAttribute("aria-modal", "true");
+    uploadDrawer.setAttribute("aria-labelledby", "upload-drawer-title");
+    var drawerHead = el("div", "drawer-head");
+    var drawerTitle = el("h2", null, "上传与删除文件");
+    drawerTitle.id = "upload-drawer-title";
+    var drawerClose = el("button", "icon-button", "×");
+    drawerClose.type = "button";
+    drawerClose.setAttribute("aria-label", "关闭上传面板");
+    drawerHead.appendChild(drawerTitle);
+    drawerHead.appendChild(drawerClose);
+    uploadDrawer.appendChild(drawerHead);
+    uploadDrawer.appendChild(uploadCard);
+    uploadOverlay.appendChild(uploadDrawer);
+    root.appendChild(uploadOverlay);
+
+    function openUploadDrawer() {
+      uploadOverlay.hidden = false;
+      document.body.classList.add("drawer-open");
+      drawerClose.focus();
+    }
+
+    function closeUploadDrawer() {
+      uploadOverlay.hidden = true;
+      document.body.classList.remove("drawer-open");
+    }
+
+    uploadButton.addEventListener("click", openUploadDrawer);
+    drawerClose.addEventListener("click", closeUploadDrawer);
+    uploadOverlay.addEventListener("click", function (event) {
+      if (event.target === uploadOverlay) {
+        closeUploadDrawer();
+      }
+    });
+    uploadOverlay.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        closeUploadDrawer();
+      }
+    });
 
     var uploadItems = [];
     var deleteItems = [];
@@ -927,6 +971,7 @@
           uploading = false;
           renderQueue();
           renderDeleteQueue();
+          closeUploadDrawer();
           return refreshFiles();
         })
         .catch(function (err) {
