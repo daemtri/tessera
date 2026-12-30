@@ -65,19 +65,18 @@
     brand.href = "#/sites";
     brand.appendChild(el("span", "brand-mark", "T"));
     var wordmark = el("span", "brand-wordmark");
-    wordmark.appendChild(el("span", "brand-name", "TESSERA"));
-    wordmark.appendChild(el("span", "brand-sub", "SITE ATELIER"));
+    wordmark.appendChild(el("span", "brand-name", "Tessera"));
+    wordmark.appendChild(el("span", "brand-sub", "站点管理后台"));
     brand.appendChild(wordmark);
 
     var nav = el("nav", "nav");
     sitesLink = el("a", "nav-link");
     sitesLink.href = "#/sites";
-    sitesLink.appendChild(el("span", "nav-index", "01"));
     sitesLink.appendChild(el("span", "nav-label", "站点列表"));
     nav.appendChild(sitesLink);
 
     var railFooter = el("div", "rail-footer");
-    railFooter.appendChild(el("p", "rail-tag", "PRIVATE CONSOLE"));
+    railFooter.appendChild(el("p", "rail-tag", "控制台"));
     var logoutButton = el("button", "secondary rail-logout", "退出登录");
     logoutButton.type = "button";
     logoutButton.addEventListener("click", logout);
@@ -140,7 +139,7 @@
   function renderUnavailable(root, message) {
     var head = el("div", "page-head");
     var copy = el("div", "page-head-main");
-    copy.appendChild(el("p", "eyebrow", "SYSTEM NOTICE"));
+    copy.appendChild(el("p", "eyebrow", "提示"));
     copy.appendChild(el("h1", null, "界面暂不可用"));
     copy.appendChild(el("p", "page-sub", "管理界面资源未能正常加载，请刷新页面重试。"));
     head.appendChild(copy);

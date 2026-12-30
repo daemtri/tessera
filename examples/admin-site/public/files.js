@@ -139,10 +139,10 @@
 
     var head = el("div", "page-head");
     var headCopy = el("div", "page-head-main");
-    headCopy.appendChild(el("p", "eyebrow", "03 / SOURCE WORKBENCH"));
+    headCopy.appendChild(el("p", "eyebrow", "源码管理"));
     headCopy.appendChild(el("h1", null, "源码管理：" + siteId));
     headCopy.appendChild(
-      el("p", "page-sub", "浏览并编辑站点文本文件，或以分块上传替换源码与二进制入口。")
+      el("p", "page-sub", "浏览并编辑文本文件，或通过分块上传替换源码与二进制入口。")
     );
     var back = el("a", "back-link", "← 返回站点列表");
     back.href = "#/sites";

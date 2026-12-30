@@ -236,9 +236,9 @@
     var messages = createMessages();
 
     var head = createPageHeading(
-      "01 / SITE REGISTRY",
+      "管理后台",
       "站点管理",
-      "管理授权站点的域名、运行时与配置。每次保存都会先校验完整站点快照。"
+      "管理已授权站点的配置、域名与源码，保存前会自动校验完整站点快照。"
     );
     var refresh = el("button", "secondary small", "刷新列表");
     refresh.type = "button";
@@ -257,9 +257,9 @@
       card.appendChild(valueNode);
       return card;
     }
-    stats.appendChild(makeStat("TOTAL SITES", totalValue));
-    stats.appendChild(makeStat("HEALTHY", validValue));
-    stats.appendChild(makeStat("NEEDS ATTENTION", invalidValue));
+    stats.appendChild(makeStat("授权站点", totalValue));
+    stats.appendChild(makeStat("运行正常", validValue));
+    stats.appendChild(makeStat("需要处理", invalidValue));
     root.appendChild(stats);
 
     // Site table
@@ -462,7 +462,7 @@
         function (err) {
           clear(root);
           var head = createPageHeading(
-            "02 / CONFIGURATION",
+            "站点配置",
             "站点配置：" + id,
             "读取站点配置失败。"
           );
@@ -487,7 +487,7 @@
         data.draft && typeof data.draft === "object" ? data.draft : {};
 
       var head = createPageHeading(
-        "02 / CONFIGURATION",
+        "站点配置",
         "站点配置：" + siteId,
         "可视化修改基础字段，或在下方直接维护完整 site.toml。"
       );
