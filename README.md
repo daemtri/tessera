@@ -664,7 +664,7 @@ allow_delete = false
 
 - 管理界面只是示例普通 JS 站点；示例自带登录页、签名会话 Cookie（`tessera_admin_session`，`HttpOnly`、`SameSite=Strict`、12 小时）和写操作 CSRF 校验（`X-Tessera-Admin: 1`），均由示例 JS 使用现有 `hash` / `crypto` / `url` 内置模块实现，**不是宿主内置认证**。
 - 修改示例密码或 `session_secret` 会使旧会话失效；API 响应带 `Cache-Control: no-store`，日志不记录密码、Cookie、令牌或配置内容。
-- 生产使用前应审查或替换示例访问控制，并启用 HTTPS（HTTPS 请求下会话 Cookie 追加 `Secure`）；也可在示例前增加反向代理认证。Tessera 不提供内置认证兜底。
+- 生产使用前应审查或替换示例访问控制，并启用 HTTPS；示例仅在请求头 `X-Forwarded-Proto` 精确等于 `https`（如经反向代理终止 TLS）时给会话 Cookie 追加 `Secure`，直连 TLS 时不会自动追加，部署时需确保该头正确或自行调整示例；也可在示例前增加反向代理认证。Tessera 不提供内置认证兜底。
 
 ### 权限边界与可写范围
 
@@ -683,12 +683,12 @@ allow_delete = false
 | 站点总大小（允许路径快照之和） | 64 MiB |
 | 单个上传会话声明总量 | 32 MiB |
 | 单个上传分块（解码后） | 512 KiB |
-| 上传会话暂存过期 | 1 小时（启动及新上传时清理） |
+| 上传会话暂存过期 | 1 小时（新上传会话开始时清理；过期会话在访问时拒绝并清理） |
 | 示例登录会话有效期 | 12 小时 |
 
-- `<data_dir>/admin/uploads/`：上传暂存，仅宿主工作区访问，提交/中止/过期清理。
+- `<data_dir>/admin/uploads/`：上传暂存，仅宿主工作区访问；提交/中止时删除，过期会话在新上传会话开始时清理、在访问时拒绝并清理。
 - `<data_dir>/admin/transactions/`：事务备份与临时文件，提交或回滚后清理。
-- `<sites_root>/.tessera-admin/trash/`：删除站点时的同文件系统移入位置（`<UTC时间戳>-<site_id>/`），**不自动清理**，需要时由运维手动清理；以 `.` 开头的顶层隐藏目录不会被站点扫描和 watcher 处理。
+- `<sites_root>/.tessera-admin/trash/`：删除站点时的同文件系统移入位置（`<时间戳>-<唯一令牌>-<site_id>/`），**不自动清理**，需要时由运维手动清理；以 `.` 开头的顶层隐藏目录不会被站点扫描和 watcher 处理。
 - 二进制文件只能通过分块上传会话（JSON + 标准 Base64，512 KiB 分块）写入；文本文件可直接通过文件 API 保存（≤512 KiB）。
 
 ### 安全建议
