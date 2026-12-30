@@ -247,7 +247,7 @@ async fn explicit_grant_limits_sites_and_blocks_self() {
     let host = tessera_host::build_host(host_config(
         root.path(),
         sites.clone(),
-        [("manager", grant(&["managed"], false, false))],
+        [("manager", grant(&["managed", "future"], false, false))],
     ))
     .unwrap();
     let app = host.router();
@@ -259,6 +259,29 @@ async fn explicit_grant_limits_sites_and_blocks_self() {
         success_data(call(&app, MANAGER_HOST, "sites.get", json!({ "id": "managed" })).await);
     assert_eq!(managed["id"], json!("managed"));
     assert_eq!(managed["entry_kind"], json!("js"));
+
+    let mut updated_draft = managed["draft"].clone();
+    updated_draft["settings"]["updated"] = json!("yes");
+    let updated = success_data(
+        call(
+            &app,
+            MANAGER_HOST,
+            "sites.update_config",
+            json!({
+                "id": "managed",
+                "draft": updated_draft,
+                "expected_revision": managed["revision"].as_str().unwrap(),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!("managed"));
+    assert_ne!(updated["revision"], managed["revision"]);
+    assert_eq!(updated["revision"].as_str().unwrap().len(), 64);
+    let reread =
+        success_data(call(&app, MANAGER_HOST, "sites.get", json!({ "id": "managed" })).await);
+    assert_eq!(reread["draft"]["settings"]["updated"], json!("yes"));
+    assert_eq!(reread["revision"], updated["revision"]);
 
     assert_eq!(
         error_code(call(&app, MANAGER_HOST, "sites.get", json!({ "id": "manager" })).await),
@@ -276,14 +299,15 @@ async fn explicit_grant_limits_sites_and_blocks_self() {
                 MANAGER_HOST,
                 "sites.create",
                 json!({
-                    "id": "fresh",
-                    "draft": draft("https://fresh.example.com", "fresh.example.com"),
+                    "id": "future",
+                    "draft": draft("https://future.example.com", "future.example.com"),
                 }),
             )
             .await
         ),
         "forbidden"
     );
+    assert!(!sites.join("future").exists());
     assert_eq!(
         error_code(
             call(
@@ -366,9 +390,21 @@ async fn explicit_grant_limits_sites_and_blocks_self() {
             &app,
             MANAGER_HOST,
             "uploads.add_file",
-            json!({ "upload_id": upload_id, "path": "public/u.bin", "size": 3 }),
+            json!({ "upload_id": upload_id.clone(), "path": "public/u.bin", "size": 3 }),
         )
         .await,
+    );
+    assert_eq!(
+        error_code(
+            call(
+                &app,
+                MANAGER_HOST,
+                "uploads.add_file",
+                json!({ "upload_id": upload_id, "path": "public/v.bin", "size": "3" }),
+            )
+            .await
+        ),
+        "invalid_argument"
     );
     assert_eq!(
         error_code(
