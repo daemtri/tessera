@@ -610,6 +610,18 @@ fn check_validates_global_alb_listener_defaults() {
 }
 
 #[test]
+fn install_admin_command_is_not_provided() {
+    let out = bin().arg("install-admin").output().unwrap();
+    assert!(!out.status.success(), "install-admin must not be a command");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let lower = err.to_ascii_lowercase();
+    assert!(
+        lower.contains("unrecognized subcommand") && err.contains("install-admin"),
+        "expected unknown subcommand error, stderr={err}"
+    );
+}
+
+#[test]
 fn serve_disables_ssl_on_invalid_targets_but_serves_http() {
     let root = tempfile::tempdir().unwrap();
     let port = ephemeral_port();

@@ -1,0 +1,10 @@
+base_url = "https://admin.example.com"
+runtime_timeout = "30s"
+
+[settings]
+admin_username = "admin"
+admin_password = "change-me"
+session_secret = "replace-with-a-long-random-secret"
+
+[[domains]]
+host = "admin.example.com"
