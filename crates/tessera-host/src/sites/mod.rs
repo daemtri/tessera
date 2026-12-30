@@ -1,5 +1,6 @@
 //! Host-side confined workspace backing the `sites` JS capability.
 
+pub(crate) mod capability;
 pub(crate) mod config;
 pub(crate) mod policy;
 pub(crate) mod transaction;
@@ -30,6 +31,8 @@ pub(crate) fn unique_token() -> String {
     format!("{nanos:x}-{:x}-{sequence:x}", std::process::id())
 }
 
+#[allow(unused_imports)]
+pub(crate) use capability::ScopedSitesCapability;
 #[allow(unused_imports)]
 pub(crate) use config::{DomainDraft, SiteDraft, parse_draft};
 #[allow(unused_imports)]

@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tessera_config::{LoadedSite, SiteConfig, SiteEntryKind, load_site_config};
+use tessera_js::sites::SitesCapability;
 use tessera_js::{JsConfig, JsDatabaseConfig, spawn_js_runtime};
 use tessera_proxy::ProxyTable;
 use tessera_runtime::{RuntimeError, RuntimeRequest, RuntimeResponse, SiteRuntime};
 use tessera_wasm::{SharedKvHost, WasmConfig, spawn_wasm_runtime};
 
 use crate::router::normalize_host;
+use crate::sites::{ScopedSitesCapability, SitesWorkspace};
 use crate::{HostConfig, HostError};
 
 pub(crate) const MAX_REQUEST_BODY: usize = 1 << 20;
@@ -1098,6 +1100,19 @@ fn spawn_slot_runtime(
     match loaded.entry {
         SiteEntryKind::Js => {
             let asset_version = compute_asset_version(&loaded.dir, id);
+            let sites = match host_config.capabilities.sites.get(id) {
+                Some(grant) => {
+                    let workspace = Arc::new(SitesWorkspace::new(
+                        host_config.sites_root.clone(),
+                        host_config.data_dir.clone(),
+                    ));
+                    let capability: Arc<dyn SitesCapability> = Arc::new(
+                        ScopedSitesCapability::new(workspace, id.to_string(), grant.clone()),
+                    );
+                    Some(capability)
+                }
+                None => None,
+            };
             let js_config = JsConfig {
                 site_id: id.to_string(),
                 site_dir: loaded.dir.clone(),
@@ -1108,7 +1123,7 @@ fn spawn_slot_runtime(
                 max_request_body: MAX_REQUEST_BODY,
                 max_response_body: MAX_RESPONSE_BODY,
                 databases,
-                sites: None,
+                sites,
             };
             spawn_js_runtime(js_config)
                 .map_err(|err| SpawnFailure::Js(truncate_chars(&err.to_string(), 300)))

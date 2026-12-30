@@ -289,6 +289,17 @@ fn append_staged_chunk(files_root: &Dir, path: &str, bytes: &[u8]) -> Result<(),
 }
 
 impl SitesWorkspace {
+    pub(crate) fn upload_site_id(&self, upload_id: &str) -> Result<String, SitesError> {
+        let _mutation = self.lock_mutations();
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
+        state
+            .uploads
+            .get(upload_id)
+            .map(|session| session.site_id.clone())
+            .ok_or_else(|| not_found("上传会话不存在"))
+    }
+
     pub(crate) fn uploads_begin(&self, site_id: &str) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
         let site = open_site_dir(&self.sites_root, site_id)?;
