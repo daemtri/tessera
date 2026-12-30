@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, OpenOptions};
@@ -18,26 +17,13 @@ use super::policy::{
     validate_site_id,
 };
 use super::transaction::ChangeSet;
+use super::upload::UploadSession;
 use super::validate::validate_snapshot;
 use super::{
     MAX_FILE_BYTES, MAX_SITE_FILES, MAX_SITE_TOTAL_BYTES, MAX_TEXT_EDIT_BYTES, unique_token,
 };
 
 const STARTER_INDEX_JS: &str = "app.get(\"/\", function () { return \"site ready\"; });\n";
-
-pub(crate) struct UploadFile {
-    pub(crate) size: u64,
-    pub(crate) received: u64,
-    pub(crate) finished: bool,
-}
-
-pub(crate) struct UploadSession {
-    pub(crate) upload_id: String,
-    pub(crate) site_id: String,
-    pub(crate) files: BTreeMap<String, UploadFile>,
-    pub(crate) deletes: BTreeSet<String>,
-    pub(crate) created_at: Instant,
-}
 
 pub(crate) struct WorkspaceState {
     pub(crate) uploads: BTreeMap<String, UploadSession>,
@@ -69,7 +55,7 @@ impl SitesWorkspace {
         }
     }
 
-    fn lock_mutations(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(super) fn lock_mutations(&self) -> std::sync::MutexGuard<'_, ()> {
         self.mutation_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -348,6 +334,90 @@ impl SitesWorkspace {
         }))
     }
 
+    pub(crate) fn files_write(
+        &self,
+        id: &str,
+        path: &str,
+        content: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Value, SitesError> {
+        let normalized = validate_site_file_path(path)?;
+        if !is_editable_file(&normalized) {
+            return Err(SitesError::new("invalid_argument", "文件不是可编辑文本"));
+        }
+        let content_bytes = content.as_bytes();
+        if content_bytes.len() > MAX_TEXT_EDIT_BYTES {
+            return Err(SitesError::new("limit_exceeded", "文本文件超过大小限制"));
+        }
+        let _mutation = self.lock_mutations();
+        let site = self.open_site(id)?;
+        let segments: Vec<&str> = normalized.split('/').collect();
+        match read_regular_file(&site, &segments, Some(MAX_FILE_BYTES)) {
+            Ok(Some(bytes)) => {
+                let current = sha256_hex(&bytes);
+                match expected_sha256 {
+                    Some(expected) if expected == current => {}
+                    _ => {
+                        return Err(SitesError::new("conflict", "文件已被修改，请刷新后重试"));
+                    }
+                }
+            }
+            Ok(None) => {
+                if expected_sha256.is_some() {
+                    return Err(SitesError::new("conflict", "文件已被修改，请刷新后重试"));
+                }
+            }
+            Err(err)
+                if err.code == "invalid_path"
+                    && target_is_existing_directory(&site, &segments)? =>
+            {
+                return Err(SitesError::new("conflict", "目标路径已被占用"));
+            }
+            Err(err) => return Err(err),
+        }
+        let new_sha = sha256_hex(content_bytes);
+        let mut upserts = BTreeMap::new();
+        upserts.insert(normalized.clone(), content_bytes.to_vec());
+        let deletes = BTreeSet::new();
+        validate_change_snapshot(&self.sites_root, id, &upserts, &deletes)?;
+
+        let mut changes = ChangeSet::new();
+        changes.upsert(&normalized, content_bytes.to_vec())?;
+        super::transaction::apply_change_set(&self.sites_root, &self.data_dir, id, changes, None)?;
+        Ok(json!({
+            "path": normalized,
+            "sha256": new_sha,
+        }))
+    }
+
+    pub(crate) fn files_delete(
+        &self,
+        id: &str,
+        path: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Value, SitesError> {
+        let normalized = validate_site_file_path(path)?;
+        let _mutation = self.lock_mutations();
+        let site = self.open_site(id)?;
+        let segments: Vec<&str> = normalized.split('/').collect();
+        let existing = read_regular_file(&site, &segments, Some(MAX_FILE_BYTES))?
+            .ok_or_else(|| SitesError::new("not_found", "文件不存在"))?;
+        if let Some(expected) = expected_sha256
+            && expected != sha256_hex(&existing)
+        {
+            return Err(SitesError::new("conflict", "文件已被修改，请刷新后重试"));
+        }
+        let mut deletes = BTreeSet::new();
+        deletes.insert(normalized.clone());
+        let upserts = BTreeMap::new();
+        validate_change_snapshot(&self.sites_root, id, &upserts, &deletes)?;
+
+        let mut changes = ChangeSet::new();
+        changes.delete(&normalized)?;
+        super::transaction::apply_change_set(&self.sites_root, &self.data_dir, id, changes, None)?;
+        Ok(json!({}))
+    }
+
     fn open_root(&self) -> Result<Dir, SitesError> {
         open_root_dir(&self.sites_root)
     }
@@ -464,7 +534,39 @@ impl Drop for TempSnapshot {
     }
 }
 
-fn read_config_text(site: &Dir) -> Result<(String, String), SitesError> {
+pub(super) fn target_is_existing_directory(
+    site: &Dir,
+    segments: &[&str],
+) -> Result<bool, SitesError> {
+    if segments.is_empty() {
+        return Ok(false);
+    }
+    let mut current = site
+        .try_clone()
+        .map_err(|err| io_error("无法访问站点目录", err))?;
+    for (index, segment) in segments.iter().enumerate() {
+        let meta = match current.symlink_metadata(segment) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(io_error("无法读取站点文件信息", err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        if index + 1 == segments.len() {
+            return Ok(meta.is_dir());
+        }
+        if !meta.is_dir() {
+            return Ok(false);
+        }
+        current = current
+            .open_dir(segment)
+            .map_err(|err| io_error("无法打开站点目录", err))?;
+    }
+    Ok(false)
+}
+
+pub(super) fn read_config_text(site: &Dir) -> Result<(String, String), SitesError> {
     let bytes = read_regular_file(site, &["site.toml"], Some(MAX_FILE_BYTES))?
         .ok_or_else(|| SitesError::new("invalid_config", "缺少 site.toml"))?;
     let text = String::from_utf8(bytes)
@@ -474,6 +576,14 @@ fn read_config_text(site: &Dir) -> Result<(String, String), SitesError> {
 }
 
 fn copy_confined_site_files(site: &Dir, snapshot: &TempSnapshot) -> Result<(), SitesError> {
+    let files = collect_confined_site_files(site)?;
+    for (path, bytes) in files {
+        snapshot.write_file(&path, &bytes)?;
+    }
+    Ok(())
+}
+
+fn collect_confined_site_files(site: &Dir) -> Result<BTreeMap<String, Vec<u8>>, SitesError> {
     let mut files = BTreeMap::new();
     let mut total_bytes: usize = 0;
     for name in ["index.js", "index.wasm"] {
@@ -496,9 +606,56 @@ fn copy_confined_site_files(site: &Dir, snapshot: &TempSnapshot) -> Result<(), S
             Err(err) => return Err(io_error("无法读取站点目录信息", err)),
         }
     }
-    for (path, bytes) in files {
-        snapshot.write_file(&path, &bytes)?;
+    Ok(files)
+}
+
+/// Build a private snapshot of the current site with the given upserts and
+/// deletions applied, then validate the complete snapshot.
+pub(super) fn validate_change_snapshot(
+    sites_root: &Path,
+    id: &str,
+    upserts: &BTreeMap<String, Vec<u8>>,
+    deletes: &BTreeSet<String>,
+) -> Result<(), SitesError> {
+    let root_path = canonicalize_sites_root(sites_root)?;
+    let root = open_root_dir(&root_path)?;
+    let site = open_site_dir(sites_root, id)?;
+    let config_toml = read_regular_file(&site, &["site.toml"], Some(MAX_FILE_BYTES))?
+        .ok_or_else(|| SitesError::new("invalid_config", "缺少 site.toml"))?;
+    let mut files = collect_confined_site_files(&site)?;
+    for path in deletes {
+        if path == "site.toml" {
+            return Err(invalid_path("site.toml 只能经配置接口写入"));
+        }
+        validate_site_file_path(path)?;
+        files.remove(path);
     }
+    for (path, bytes) in upserts {
+        if path == "site.toml" {
+            return Err(invalid_path("site.toml 只能经配置接口写入"));
+        }
+        validate_site_file_path(path)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(SitesError::new("limit_exceeded", "站点文件超过大小限制"));
+        }
+        files.insert(path.clone(), bytes.clone());
+    }
+    if files.len() > MAX_SITE_FILES {
+        return Err(SitesError::new("limit_exceeded", "站点文件数量超过限制"));
+    }
+    let mut total_bytes: usize = 0;
+    for bytes in files.values() {
+        total_bytes = total_bytes.saturating_add(bytes.len());
+    }
+    if total_bytes > MAX_SITE_TOTAL_BYTES {
+        return Err(SitesError::new("limit_exceeded", "站点文件总大小超过限制"));
+    }
+    let snapshot = TempSnapshot::create(&root, &root_path)?;
+    for (path, bytes) in &files {
+        snapshot.write_file(path, bytes)?;
+    }
+    snapshot.write_file("site.toml", &config_toml)?;
+    validate_snapshot(&snapshot.site_path, id, sites_root)?;
     Ok(())
 }
 
@@ -1776,5 +1933,123 @@ title = "before"
             .filter(|path| path.is_dir())
             .count();
         assert_eq!(created, 1);
+    }
+
+    #[test]
+    fn text_file_edit_checks_sha_and_validates_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "a", "a.example.com");
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let read = workspace.files_read("a", "index.js").unwrap();
+        let old_sha = read["sha256"].as_str().unwrap().to_string();
+        let updated = "app.get(\"/\", function () { return \"updated\"; });\n";
+        let written = workspace
+            .files_write("a", "index.js", updated, Some(&old_sha))
+            .unwrap();
+        assert_eq!(written["path"], "index.js");
+        let new_sha = written["sha256"].as_str().unwrap().to_string();
+        assert_eq!(new_sha, sha256_hex(updated.as_bytes()));
+        assert_eq!(
+            std::fs::read_to_string(sites_root.join("a/index.js")).unwrap(),
+            updated
+        );
+
+        let conflict = workspace
+            .files_write("a", "index.js", "app.get(\"/x\", 1);\n", Some(&old_sha))
+            .unwrap_err();
+        assert_eq!(conflict.code, "conflict");
+        assert_eq!(
+            std::fs::read_to_string(sites_root.join("a/index.js")).unwrap(),
+            updated
+        );
+
+        let invalid = workspace
+            .files_write("a", "index.js", "app.get(", Some(&new_sha))
+            .unwrap_err();
+        assert_eq!(invalid.code, "validation_failed");
+        assert_eq!(
+            std::fs::read_to_string(sites_root.join("a/index.js")).unwrap(),
+            updated
+        );
+
+        let new_file = workspace
+            .files_write("a", "lib/new.js", "module.exports = 2;\n", None)
+            .unwrap();
+        assert_eq!(new_file["path"], "lib/new.js");
+        assert_eq!(new_file["sha256"], sha256_hex(b"module.exports = 2;\n"));
+        assert_eq!(
+            std::fs::read_to_string(sites_root.join("a/lib/new.js")).unwrap(),
+            "module.exports = 2;\n"
+        );
+
+        let existing_without_expected = workspace
+            .files_write("a", "index.js", updated, None)
+            .unwrap_err();
+        assert_eq!(existing_without_expected.code, "conflict");
+
+        for bad_path in ["site.toml", "../x"] {
+            let err = workspace.files_write("a", bad_path, "x", None).unwrap_err();
+            assert_eq!(err.code, "invalid_path", "{bad_path}");
+        }
+
+        let too_large = "a".repeat(MAX_TEXT_EDIT_BYTES + 1);
+        let err = workspace
+            .files_write("a", "index.js", &too_large, Some(&new_sha))
+            .unwrap_err();
+        assert_eq!(err.code, "limit_exceeded");
+        assert_eq!(
+            std::fs::read_to_string(sites_root.join("a/index.js")).unwrap(),
+            updated
+        );
+
+        std::fs::create_dir_all(sites_root.join("a/public/occupied.css")).unwrap();
+        let err = workspace
+            .files_write("a", "public/occupied.css", "x", None)
+            .unwrap_err();
+        assert_eq!(err.code, "conflict");
+    }
+
+    #[test]
+    fn delete_file_checks_digest_and_cannot_remove_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "a", "a.example.com");
+        let a_dir = sites_root.join("a");
+        std::fs::create_dir_all(a_dir.join("public")).unwrap();
+        std::fs::write(a_dir.join("public/x.css"), "body{}\n").unwrap();
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let wrong = workspace
+            .files_delete("a", "public/x.css", Some("deadbeef"))
+            .unwrap_err();
+        assert_eq!(wrong.code, "conflict");
+        assert!(a_dir.join("public/x.css").exists());
+
+        let deleted = workspace
+            .files_delete("a", "public/x.css", Some(&sha256_hex(b"body{}\n")))
+            .unwrap();
+        assert!(deleted.as_object().unwrap().is_empty());
+        assert!(!a_dir.join("public/x.css").exists());
+
+        let missing = workspace
+            .files_delete("a", "public/missing.css", None)
+            .unwrap_err();
+        assert_eq!(missing.code, "not_found");
+
+        let entry = workspace.files_delete("a", "index.js", None).unwrap_err();
+        assert_eq!(entry.code, "validation_failed");
+        assert_eq!(
+            std::fs::read_to_string(a_dir.join("index.js")).unwrap(),
+            INDEX_JS
+        );
+
+        for bad_path in ["site.toml", "../x"] {
+            let err = workspace.files_delete("a", bad_path, None).unwrap_err();
+            assert_eq!(err.code, "invalid_path", "{bad_path}");
+        }
     }
 }

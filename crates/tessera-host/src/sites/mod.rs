@@ -3,6 +3,7 @@
 pub(crate) mod config;
 pub(crate) mod policy;
 pub(crate) mod transaction;
+pub(crate) mod upload;
 pub(crate) mod validate;
 pub(crate) mod workspace;
 
@@ -35,6 +36,8 @@ pub(crate) use config::{DomainDraft, SiteDraft, parse_draft};
 pub(crate) use policy::{is_editable_file, validate_site_file_path, validate_site_id};
 #[allow(unused_imports)]
 pub(crate) use transaction::{ChangeSet, apply_change_set};
+#[allow(unused_imports)]
+pub(crate) use upload::{UploadFile, UploadSession};
 #[allow(unused_imports)]
 pub(crate) use validate::validate_snapshot;
 #[allow(unused_imports)]
