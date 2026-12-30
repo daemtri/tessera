@@ -20,7 +20,11 @@ use super::workspace::{
     SitesWorkspace, WorkspaceState, ensure_internal_dir, load_site_from_dir, open_site_dir,
     read_config_text, read_regular_file, validate_change_snapshot,
 };
-use super::{MAX_FILE_BYTES, MAX_UPLOAD_TOTAL_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_STALE_AFTER};
+use super::{
+    MAX_FILE_BYTES, MAX_SITE_FILES, MAX_UPLOAD_TOTAL_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_STALE_AFTER,
+};
+
+const MAX_ENCODED_CHUNK_BYTES: usize = 4 * ((UPLOAD_CHUNK_BYTES + 2) / 3);
 
 pub(crate) struct UploadFile {
     pub(crate) size: u64,
@@ -34,6 +38,7 @@ pub(crate) struct UploadSession {
     pub(crate) files: BTreeMap<String, UploadFile>,
     pub(crate) deletes: BTreeSet<String>,
     pub(crate) created_at: Instant,
+    pub(crate) declared_bytes: u64,
 }
 
 fn invalid_argument(message: impl Into<String>) -> SitesError {
@@ -134,6 +139,23 @@ fn remove_staging_dir(data_dir: &Path, upload_id: &str) -> Result<(), SitesError
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io_error("无法读取上传暂存目录信息", err)),
     }
+}
+
+fn ensure_session_fresh(
+    data_dir: &Path,
+    state: &mut WorkspaceState,
+    upload_id: &str,
+) -> Result<(), SitesError> {
+    let stale = match state.uploads.get(upload_id) {
+        None => return Err(not_found("上传会话不存在")),
+        Some(session) => session.created_at.elapsed() >= UPLOAD_STALE_AFTER,
+    };
+    if stale {
+        let _ = remove_staging_dir(data_dir, upload_id);
+        state.uploads.remove(upload_id);
+        return Err(not_found("上传会话不存在"));
+    }
+    Ok(())
 }
 
 fn cleanup_stale_uploads(uploads: &Dir, state: &mut WorkspaceState) -> Result<(), SitesError> {
@@ -290,6 +312,7 @@ impl SitesWorkspace {
                 files: BTreeMap::new(),
                 deletes: BTreeSet::new(),
                 created_at: Instant::now(),
+                declared_bytes: 0,
             },
         );
         Ok(json!({ "upload_id": upload_id }))
@@ -302,11 +325,12 @@ impl SitesWorkspace {
         size: u64,
     ) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
         let normalized = validate_site_file_path(path)?;
         if size > MAX_FILE_BYTES as u64 {
             return Err(SitesError::new("limit_exceeded", "文件超过大小限制"));
         }
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         let session = state
             .uploads
             .get_mut(upload_id)
@@ -314,11 +338,13 @@ impl SitesWorkspace {
         if session.files.contains_key(&normalized) || session.deletes.contains(&normalized) {
             return Err(invalid_argument("同一路径不能重复声明"));
         }
-        let declared = session
-            .files
-            .values()
-            .fold(0u64, |total, file| total.saturating_add(file.size));
-        let new_total = declared.saturating_add(size);
+        if session.files.len() >= MAX_SITE_FILES {
+            return Err(SitesError::new(
+                "limit_exceeded",
+                "上传会话文件数量超过限制",
+            ));
+        }
+        let new_total = session.declared_bytes.saturating_add(size);
         if new_total > MAX_UPLOAD_TOTAL_BYTES as u64 {
             return Err(SitesError::new("limit_exceeded", "上传会话总大小超过限制"));
         }
@@ -332,6 +358,7 @@ impl SitesWorkspace {
                 finished: false,
             },
         );
+        session.declared_bytes = new_total;
         Ok(json!({ "offset": 0 }))
     }
 
@@ -344,11 +371,12 @@ impl SitesWorkspace {
     ) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
+        let normalized = validate_site_file_path(path)?;
         let session = state
             .uploads
             .get_mut(upload_id)
             .ok_or_else(|| not_found("上传会话不存在"))?;
-        let normalized = validate_site_file_path(path)?;
         let file = session
             .files
             .get_mut(&normalized)
@@ -358,6 +386,9 @@ impl SitesWorkspace {
         }
         if offset != file.received {
             return Err(invalid_argument("上传偏移不匹配"));
+        }
+        if data_base64.len() > MAX_ENCODED_CHUNK_BYTES {
+            return Err(SitesError::new("limit_exceeded", "上传分块超过大小限制"));
         }
         let bytes = STANDARD
             .decode(data_base64)
@@ -381,8 +412,9 @@ impl SitesWorkspace {
         path: &str,
     ) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
-        let normalized = validate_site_file_path(path)?;
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
+        let normalized = validate_site_file_path(path)?;
         let session = state
             .uploads
             .get_mut(upload_id)
@@ -404,8 +436,9 @@ impl SitesWorkspace {
         path: &str,
     ) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
-        let normalized = validate_site_file_path(path)?;
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
+        let normalized = validate_site_file_path(path)?;
         let session = state
             .uploads
             .get_mut(upload_id)
@@ -420,6 +453,7 @@ impl SitesWorkspace {
     pub(crate) fn uploads_commit(&self, upload_id: &str) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
         let (site_id, upserts, deletes) = {
             let session = state
                 .uploads
@@ -467,9 +501,7 @@ impl SitesWorkspace {
     pub(crate) fn uploads_abort(&self, upload_id: &str) -> Result<Value, SitesError> {
         let _mutation = self.lock_mutations();
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if !state.uploads.contains_key(upload_id) {
-            return Err(not_found("上传会话不存在"));
-        }
+        ensure_session_fresh(&self.data_dir, &mut state, upload_id)?;
         remove_staging_dir(&self.data_dir, upload_id)?;
         state.uploads.remove(upload_id);
         Ok(json!({}))
@@ -480,7 +512,7 @@ impl SitesWorkspace {
 mod tests {
     use super::*;
     use crate::sites::SitesWorkspace;
-    use crate::sites::{MAX_FILE_BYTES, UPLOAD_CHUNK_BYTES};
+    use crate::sites::{MAX_FILE_BYTES, MAX_SITE_FILES, UPLOAD_CHUNK_BYTES};
     use base64::engine::general_purpose::STANDARD;
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -773,5 +805,113 @@ mod tests {
             INDEX_JS
         );
         workspace.uploads_abort(upload_id).unwrap();
+    }
+
+    #[test]
+    fn upload_enforces_file_count_and_encoded_chunk_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "a", "a.example.com");
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir.clone());
+
+        let begin = workspace.uploads_begin("a").unwrap();
+        let upload_id = begin["upload_id"].as_str().unwrap();
+        for index in 0..MAX_SITE_FILES {
+            let added = workspace
+                .uploads_add_file(upload_id, &format!("public/f{index}.bin"), 0)
+                .unwrap();
+            assert_eq!(added["offset"].as_u64(), Some(0));
+        }
+        let over_count = workspace
+            .uploads_add_file(upload_id, "public/over.bin", 0)
+            .unwrap_err();
+        assert_eq!(over_count.code, "limit_exceeded");
+        workspace.uploads_abort(upload_id).unwrap();
+        assert!(!data_dir.join("admin/uploads").join(upload_id).exists());
+
+        let begin = workspace.uploads_begin("a").unwrap();
+        let upload_id = begin["upload_id"].as_str().unwrap();
+        workspace
+            .uploads_add_file(upload_id, "public/chunk.bin", 10)
+            .unwrap();
+        let max_encoded = 4 * ((UPLOAD_CHUNK_BYTES + 2) / 3);
+        let oversized_encoded = "!".repeat(max_encoded + 1);
+        let rejected = workspace
+            .uploads_chunk(upload_id, "public/chunk.bin", 0, &oversized_encoded)
+            .unwrap_err();
+        assert_eq!(rejected.code, "limit_exceeded");
+
+        let valid = STANDARD.encode([7u8; 10]);
+        let accepted = workspace
+            .uploads_chunk(upload_id, "public/chunk.bin", 0, &valid)
+            .unwrap();
+        assert_eq!(accepted["offset"].as_u64(), Some(10));
+        workspace.uploads_abort(upload_id).unwrap();
+    }
+
+    fn expire_session(workspace: &SitesWorkspace, upload_id: &str) {
+        let mut state = workspace
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let session = state.uploads.get_mut(upload_id).unwrap();
+        session.created_at = std::time::Instant::now() - Duration::from_secs(2 * 3600);
+    }
+
+    #[test]
+    fn expired_sessions_are_cleaned_and_return_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "a", "a.example.com");
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir.clone());
+
+        for operation in [
+            "add_file",
+            "chunk",
+            "finish",
+            "delete_path",
+            "commit",
+            "abort",
+        ] {
+            let begin = workspace.uploads_begin("a").unwrap();
+            let upload_id = begin["upload_id"].as_str().unwrap().to_string();
+            workspace
+                .uploads_add_file(&upload_id, "public/expired.bin", 1)
+                .unwrap();
+            expire_session(&workspace, &upload_id);
+
+            let err = match operation {
+                "add_file" => workspace
+                    .uploads_add_file(&upload_id, "public/other.bin", 1)
+                    .unwrap_err(),
+                "chunk" => workspace
+                    .uploads_chunk(&upload_id, "public/expired.bin", 0, "AQ==")
+                    .unwrap_err(),
+                "finish" => workspace
+                    .uploads_finish_file(&upload_id, "public/expired.bin")
+                    .unwrap_err(),
+                "delete_path" => workspace
+                    .uploads_delete_path(&upload_id, "public/expired.bin")
+                    .unwrap_err(),
+                "commit" => workspace.uploads_commit(&upload_id).unwrap_err(),
+                "abort" => workspace.uploads_abort(&upload_id).unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert_eq!(err.code, "not_found", "{operation}");
+            assert!(
+                !data_dir.join("admin/uploads").join(&upload_id).exists(),
+                "staging cleanup for {operation}"
+            );
+            let state = workspace
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            assert!(
+                !state.uploads.contains_key(&upload_id),
+                "session removed for {operation}"
+            );
+        }
     }
 }
