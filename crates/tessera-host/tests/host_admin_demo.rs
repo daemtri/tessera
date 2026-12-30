@@ -1013,3 +1013,190 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
 
     host.shutdown();
 }
+
+#[tokio::test]
+async fn admin_file_manager_assets_cover_upload_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let _site_dir = copy_demo_site(root.path(), ADMIN_SITE_ID, ADMIN_HOST, ADMIN_PASSWORD);
+    let sites = root.path().join("sites");
+    let host = tessera_host::build_host(host_config(
+        root.path(),
+        sites.clone(),
+        [(ADMIN_SITE_ID, grant(&["*"], true, false))],
+    ))
+    .unwrap();
+    let app = host.router();
+
+    let files_js = get(&app, ADMIN_HOST, "/assets/files.js", &[]).await;
+    assert_eq!(files_js.status, StatusCode::OK);
+    let files_source = files_js.text();
+    for needle in [
+        "/api/files",
+        "/api/file/save",
+        "/api/upload/begin",
+        "/api/upload/chunk",
+        "/api/upload/commit",
+        "512 * 1024",
+        "file.slice",
+        "btoa",
+    ] {
+        assert!(
+            files_source.contains(needle),
+            "files.js missing {needle}: {files_source}"
+        );
+    }
+
+    let admin_js = get(&app, ADMIN_HOST, "/assets/admin.js", &[]).await;
+    assert_eq!(admin_js.status, StatusCode::OK);
+    let admin_source = admin_js.text();
+    assert!(
+        admin_source.contains("TesseraAdminFiles.render")
+            && admin_source.contains("files")
+            && admin_source.contains("#\\/sites\\/"),
+        "admin.js must route #/sites/<id>/files to TesseraAdminFiles.render: {admin_source}"
+    );
+
+    let cookie = login(&app, ADMIN_HOST, ADMIN_PASSWORD).await;
+    let headers = [("cookie", cookie.as_str()), ("x-tessera-admin", "1")];
+
+    let create_body = json!({
+        "id": "managed",
+        "draft": {
+            "base_url": "https://managed.example.com",
+            "default": false,
+            "runtime_timeout": "2s",
+            "domains": [{ "host": "managed.example.com", "certificate": null }],
+            "settings": {},
+        },
+    });
+    let created = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/sites/create",
+        &headers,
+        &create_body,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "body={}", created.text());
+    assert_eq!(created.json()["ok"], json!(true));
+
+    let begin = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/upload/begin",
+        &headers,
+        &json!({ "site_id": "managed" }),
+    )
+    .await;
+    assert_eq!(begin.status, StatusCode::OK, "body={}", begin.text());
+    let begin_json = begin.json();
+    assert_eq!(begin_json["ok"], json!(true));
+    let upload_id = begin_json["data"]["upload_id"]
+        .as_str()
+        .expect("upload_id")
+        .to_string();
+
+    let add_file = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/upload/add-file",
+        &headers,
+        &json!({
+            "upload_id": upload_id,
+            "path": "public/a.bin",
+            "size": 3,
+        }),
+    )
+    .await;
+    assert_eq!(add_file.status, StatusCode::OK, "body={}", add_file.text());
+    assert_eq!(add_file.json()["ok"], json!(true));
+
+    let chunk = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/upload/chunk",
+        &headers,
+        &json!({
+            "upload_id": upload_id,
+            "path": "public/a.bin",
+            "offset": 0,
+            "data_base64": "AP8v",
+        }),
+    )
+    .await;
+    assert_eq!(chunk.status, StatusCode::OK, "body={}", chunk.text());
+    assert_eq!(chunk.json()["data"]["offset"], json!(3));
+
+    let finish = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/upload/finish-file",
+        &headers,
+        &json!({
+            "upload_id": upload_id,
+            "path": "public/a.bin",
+        }),
+    )
+    .await;
+    assert_eq!(finish.status, StatusCode::OK, "body={}", finish.text());
+    assert_eq!(finish.json()["ok"], json!(true));
+
+    let commit = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/upload/commit",
+        &headers,
+        &json!({ "upload_id": upload_id }),
+    )
+    .await;
+    assert_eq!(commit.status, StatusCode::OK, "body={}", commit.text());
+    let commit_json = commit.json();
+    assert_eq!(commit_json["data"]["id"], json!("managed"));
+    assert_eq!(
+        commit_json["data"]["revision"].as_str().map(str::len),
+        Some(64)
+    );
+
+    let uploaded = std::fs::read(sites.join("managed/public/a.bin")).unwrap();
+    assert_eq!(uploaded, vec![0u8, 255u8, 47u8]);
+
+    let listed = get(
+        &app,
+        ADMIN_HOST,
+        "/api/files?site_id=managed",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "body={}", listed.text());
+    let listed_json = listed.json();
+    let files = listed_json["data"]["files"]
+        .as_array()
+        .expect("files array");
+    let uploaded_entry = files
+        .iter()
+        .find(|entry| entry["path"] == json!("public/a.bin"))
+        .expect("uploaded file listed");
+    assert_eq!(uploaded_entry["editable"], json!(false));
+
+    let index = get(
+        &app,
+        ADMIN_HOST,
+        "/api/file?site_id=managed&path=index.js",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(index.status, StatusCode::OK, "body={}", index.text());
+    let index_json = index.json();
+    assert_eq!(index_json["ok"], json!(true));
+    assert!(
+        index_json["data"]["content"].is_string(),
+        "index.js content missing: {:?}",
+        index_json["data"]
+    );
+    assert_eq!(
+        index_json["data"]["sha256"].as_str().map(str::len),
+        Some(64)
+    );
+
+    host.shutdown();
+}

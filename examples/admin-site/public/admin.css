@@ -435,6 +435,219 @@ button.danger {
   overflow-wrap: anywhere;
 }
 
+.file-manager-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.file-tree-card h2,
+.editor-card h2,
+.upload-card h2 {
+  overflow-wrap: anywhere;
+}
+
+.upload-card h3 {
+  margin: 18px 0 8px;
+  font-size: 0.95rem;
+}
+
+.file-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 520px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+
+.tree-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tree-dir {
+  padding: 3px 6px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tree-files {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tree-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  text-align: left;
+  font-size: 0.84rem;
+}
+
+.tree-item:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.tree-item.active {
+  border-color: var(--accent);
+  background: rgba(9, 105, 218, 0.1);
+}
+
+.tree-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tree-item-meta {
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+}
+
+.new-file-row,
+.upload-delete-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.new-file-row input,
+.upload-delete-row input {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.editor-path {
+  margin: 0 0 4px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.editor-meta {
+  margin: 0 0 10px;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.editor-notice {
+  margin: 0 0 10px;
+}
+
+.editor-textarea {
+  min-height: 360px;
+  margin-bottom: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+  overflow: auto;
+}
+
+.editor-actions {
+  gap: 8px;
+}
+
+.upload-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 14px;
+  align-items: end;
+  margin-bottom: 10px;
+}
+
+.upload-controls .field-label {
+  grid-column: 1 / -1;
+  margin-bottom: -8px;
+}
+
+.upload-queue,
+.delete-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.upload-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.2fr) minmax(140px, 1.4fr) minmax(90px, 0.8fr) minmax(110px, 0.9fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.delete-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.upload-row-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.upload-file-name {
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.upload-file-size {
+  font-size: 0.75rem;
+}
+
+.upload-progress {
+  width: 100%;
+  height: 8px;
+}
+
+.upload-status {
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.upload-status.ok {
+  color: var(--ok);
+}
+
+.upload-status.error {
+  color: var(--danger);
+}
+
+.upload-actions {
+  margin-top: 12px;
+}
+
+@media (max-width: 840px) {
+  .file-manager-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .upload-controls {
+    grid-template-columns: 1fr;
+  }
+
+  .upload-row {
+    grid-template-columns: 1fr;
+  }
+
+  .delete-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 720px) {
   #app {
     padding: 0 12px 28px;
