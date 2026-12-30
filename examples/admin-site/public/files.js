@@ -155,6 +155,7 @@
       selectedPath: null,
       currentSha: null,
       editorEditable: false,
+      deleteEnabled: false,
       loadToken: 0
     };
 
@@ -302,7 +303,7 @@
       var editable = state.editorEditable && state.selectedPath !== null;
       saveButton.disabled = !editable || uploading;
       textarea.disabled = !editable;
-      deleteButton.disabled = state.selectedPath === null || state.currentSha === null;
+      deleteButton.disabled = state.selectedPath === null || !state.deleteEnabled;
     }
 
     function renderTree() {
@@ -358,9 +359,11 @@
     }
 
     function resetEditor() {
+      state.loadToken += 1;
       state.selectedPath = null;
       state.currentSha = null;
       state.editorEditable = false;
+      state.deleteEnabled = false;
       editorPath.textContent = "请选择左侧文件";
       editorMeta.textContent = "";
       editorNotice.hidden = true;
@@ -378,6 +381,7 @@
       state.selectedPath = file.path;
       state.currentSha = null;
       state.editorEditable = false;
+      state.deleteEnabled = false;
       renderTree();
       editorPath.textContent = file.path;
       editorMeta.textContent = "大小：" + formatBytes(file.size);
@@ -392,6 +396,7 @@
         editorNotice.textContent = "仅支持上传替换/删除";
         editorNotice.hidden = false;
         editorMeta.textContent = "大小：" + formatBytes(file.size) + "（二进制文件）";
+        state.deleteEnabled = true;
         deleteButton.disabled = false;
         return;
       }
@@ -409,6 +414,7 @@
           state.selectedPath = typeof data.path === "string" ? data.path : file.path;
           state.currentSha = typeof data.sha256 === "string" ? data.sha256 : null;
           state.editorEditable = true;
+          state.deleteEnabled = true;
           textarea.value = typeof data.content === "string" ? data.content : "";
           textarea.disabled = false;
           editorPath.textContent = state.selectedPath;
@@ -484,13 +490,29 @@
         })
         .catch(function (err) {
           messages.show("error", "删除失败：" + formatError(err));
-          deleteButton.disabled = state.selectedPath === null || state.currentSha === null;
+          deleteButton.disabled = state.selectedPath === null || !state.deleteEnabled;
         });
     });
 
     refreshButton.addEventListener("click", function () {
       messages.clear();
-      refreshFiles();
+      var openPath = state.selectedPath;
+      var reloadOpen = openPath !== null && state.editorEditable;
+      refreshFiles().then(function () {
+        if (!reloadOpen || state.selectedPath !== openPath) {
+          return;
+        }
+        for (var i = 0; i < state.files.length; i++) {
+          if (state.files[i].path === openPath) {
+            selectFile(state.files[i]);
+            return;
+          }
+        }
+        if (state.selectedPath === openPath) {
+          resetEditor();
+          messages.show("error", "文件已不存在：" + openPath);
+        }
+      });
     });
 
     newFileButton.addEventListener("click", function () {
@@ -503,6 +525,7 @@
       state.selectedPath = path;
       state.currentSha = null;
       state.editorEditable = true;
+      state.deleteEnabled = false;
       renderTree();
       editorPath.textContent = path;
       editorMeta.textContent = "新文本文件（尚未保存）";
@@ -663,6 +686,17 @@
             ? file.webkitRelativePath
             : file.name;
         var path = targetDir ? targetDir + "/" + relative : relative;
+        var inDeleteQueue = false;
+        for (var d = 0; d < deleteItems.length; d++) {
+          if (deleteItems[d].path === path) {
+            inDeleteQueue = true;
+            break;
+          }
+        }
+        if (inDeleteQueue) {
+          messages.show("error", "路径已在删除队列中，不能同时上传：" + path);
+          continue;
+        }
         uploadItems.push({
           file: file,
           path: path,
@@ -701,14 +735,20 @@
         messages.show("error", "请输入待删除文件路径");
         return;
       }
-      if (!window.confirm("确认将删除 " + path + " 加入队列？将在提交上传时一起生效。")) {
-        return;
-      }
       for (var i = 0; i < deleteItems.length; i++) {
         if (deleteItems[i].path === path) {
           messages.show("error", "该路径已在删除队列中");
           return;
         }
+      }
+      for (var u = 0; u < uploadItems.length; u++) {
+        if (String(uploadItems[u].path || "").trim() === path) {
+          messages.show("error", "该路径在上传队列中，不能同时删除");
+          return;
+        }
+      }
+      if (!window.confirm("确认将删除 " + path + " 加入队列？将在提交上传时一起生效。")) {
+        return;
       }
       deleteItems.push({ path: path, status: "pending", message: "" });
       deletePathInput.value = "";
@@ -828,6 +868,12 @@
           messages.show("error", "请为每个文件填写目标站点路径");
           return;
         }
+        for (var d = 0; d < deleteItems.length; d++) {
+          if (deleteItems[d].path === uploadItems[i].path) {
+            messages.show("error", "同一路径不能同时上传和删除：" + uploadItems[i].path);
+            return;
+          }
+        }
       }
       uploading = true;
       updateUploadControls();
@@ -880,6 +926,23 @@
         });
     });
 
+    function clearLocalUploadSession(message) {
+      uploadId = null;
+      messages.show("success", message);
+      for (var i = 0; i < uploadItems.length; i++) {
+        uploadItems[i].status = "pending";
+        uploadItems[i].statusText = "";
+        uploadItems[i].message = "";
+        uploadItems[i].progress = 0;
+      }
+      for (var d = 0; d < deleteItems.length; d++) {
+        deleteItems[d].status = "pending";
+        deleteItems[d].message = "";
+      }
+      renderQueue();
+      renderDeleteQueue();
+    }
+
     abortButton.addEventListener("click", function () {
       if (uploadId === null || uploading) {
         return;
@@ -888,22 +951,13 @@
       abortButton.disabled = true;
       apiPost("/api/upload/abort", { upload_id: id })
         .then(function () {
-          uploadId = null;
-          messages.show("success", "已中止上传会话");
-          for (var i = 0; i < uploadItems.length; i++) {
-            uploadItems[i].status = "pending";
-            uploadItems[i].statusText = "";
-            uploadItems[i].message = "";
-            uploadItems[i].progress = 0;
-          }
-          for (var d = 0; d < deleteItems.length; d++) {
-            deleteItems[d].status = "pending";
-            deleteItems[d].message = "";
-          }
-          renderQueue();
-          renderDeleteQueue();
+          clearLocalUploadSession("已中止上传会话");
         })
         .catch(function (err) {
+          if (err && err.code === "not_found") {
+            clearLocalUploadSession("上传会话已失效，已清理本地队列状态");
+            return;
+          }
           messages.show("error", "中止失败：" + formatError(err));
           updateUploadControls();
         });

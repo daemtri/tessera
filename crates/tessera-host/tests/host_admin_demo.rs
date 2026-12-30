@@ -1045,6 +1045,13 @@ async fn admin_file_manager_assets_cover_upload_contract() {
             "files.js missing {needle}: {files_source}"
         );
     }
+    assert!(
+        files_source.contains("deleteEnabled")
+            && !files_source.contains(
+                "deleteButton.disabled = state.selectedPath === null || state.currentSha === null"
+            ),
+        "files.js must gate delete on explicit deletability, not currentSha, so binary files stay deletable"
+    );
 
     let admin_js = get(&app, ADMIN_HOST, "/assets/admin.js", &[]).await;
     assert_eq!(admin_js.status, StatusCode::OK);
