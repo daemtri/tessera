@@ -138,15 +138,19 @@
     var messages = createMessages();
 
     var head = el("div", "page-head");
+    var headCopy = el("div", "page-head-main");
+    headCopy.appendChild(el("p", "eyebrow", "03 / SOURCE WORKBENCH"));
+    headCopy.appendChild(el("h1", null, "源码管理：" + siteId));
+    headCopy.appendChild(
+      el("p", "page-sub", "浏览并编辑站点文本文件，或以分块上传替换源码与二进制入口。")
+    );
     var back = el("a", "back-link", "← 返回站点列表");
     back.href = "#/sites";
-    var heading = el("h1", null, "源码管理：" + siteId);
     var configLink = el("a", "button-link secondary", "站点配置");
     configLink.href = "#/sites/" + encodedSite + "/config";
-    heading.appendChild(document.createTextNode(" "));
-    heading.appendChild(configLink);
+    head.appendChild(headCopy);
     head.appendChild(back);
-    head.appendChild(heading);
+    head.appendChild(configLink);
     root.appendChild(head);
     root.appendChild(messages.element);
 
@@ -322,7 +326,8 @@
       var groups = groupFiles(state.files);
       for (var g = 0; g < groups.length; g++) {
         var group = el("div", "tree-group");
-        group.appendChild(el("div", "tree-dir mono", group.dir === "" ? "/" : group.dir));
+        var groupDir = groups[g].dir;
+        group.appendChild(el("div", "tree-dir mono", groupDir === "" ? "/" : groupDir));
         var list = el("div", "tree-files");
         for (var i = 0; i < groups[g].files.length; i++) {
           (function (file) {

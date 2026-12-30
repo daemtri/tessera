@@ -206,9 +206,15 @@
     return parts.length > 0 ? parts.join(", ") : "—";
   }
 
-  function createPageHeading(title) {
+  function createPageHeading(eyebrow, title, subtitle) {
     var head = el("div", "page-head");
-    head.appendChild(el("h1", null, title));
+    var copy = el("div", "page-head-main");
+    copy.appendChild(el("p", "eyebrow", eyebrow));
+    copy.appendChild(el("h1", null, title));
+    if (subtitle) {
+      copy.appendChild(el("p", "page-sub", subtitle));
+    }
+    head.appendChild(copy);
     return head;
   }
 
@@ -229,17 +235,46 @@
     var api = window.TesseraAdmin.api;
     var messages = createMessages();
 
-    var head = createPageHeading("站点管理");
-    var refresh = el("button", "secondary small", "刷新");
+    var head = createPageHeading(
+      "01 / SITE REGISTRY",
+      "站点管理",
+      "管理授权站点的域名、运行时与配置。每次保存都会先校验完整站点快照。"
+    );
+    var refresh = el("button", "secondary small", "刷新列表");
     refresh.type = "button";
     refresh.addEventListener("click", loadList);
     head.appendChild(refresh);
     root.appendChild(head);
     root.appendChild(messages.element);
 
+    var stats = el("div", "stat-strip");
+    var totalValue = el("span", "stat-value", "—");
+    var validValue = el("span", "stat-value", "—");
+    var invalidValue = el("span", "stat-value", "—");
+    function makeStat(label, valueNode) {
+      var card = el("div", "stat-card");
+      card.appendChild(el("span", "stat-label", label));
+      card.appendChild(valueNode);
+      return card;
+    }
+    stats.appendChild(makeStat("TOTAL SITES", totalValue));
+    stats.appendChild(makeStat("HEALTHY", validValue));
+    stats.appendChild(makeStat("NEEDS ATTENTION", invalidValue));
+    root.appendChild(stats);
+
+    // Site table
+    var listCard = el("section", "card");
+    listCard.appendChild(el("h2", null, "授权站点"));
+    var listBody = el("div", "table-wrap");
+    listCard.appendChild(listBody);
+    root.appendChild(listCard);
+
     // Create form
     var createCard = el("section", "card");
     createCard.appendChild(el("h2", null, "新建站点"));
+    createCard.appendChild(
+      el("p", "card-sub", "创建一个新的 JS 站点并生成 starter index.js；创建后可直接进入配置页。")
+    );
     var createForm = el("form", "form-grid");
     createForm.setAttribute("novalidate", "novalidate");
 
@@ -312,23 +347,26 @@
     createCard.appendChild(createForm);
     root.appendChild(createCard);
 
-    // Site table
-    var listCard = el("section", "card");
-    listCard.appendChild(el("h2", null, "授权站点"));
-    var listBody = el("div", "table-wrap");
-    listCard.appendChild(listBody);
-    root.appendChild(listCard);
-
     function renderTable(sites) {
       clear(listBody);
-      if (!Array.isArray(sites) || sites.length === 0) {
-        listBody.appendChild(el("p", "muted", "暂无授权站点。"));
+      var list = Array.isArray(sites) ? sites : [];
+      var healthy = 0;
+      for (var s = 0; s < list.length; s++) {
+        if (list[s] && list[s].valid === true) {
+          healthy += 1;
+        }
+      }
+      totalValue.textContent = String(list.length).padStart(2, "0");
+      validValue.textContent = String(healthy).padStart(2, "0");
+      invalidValue.textContent = String(list.length - healthy).padStart(2, "0");
+      if (list.length === 0) {
+        listBody.appendChild(el("p", "empty-state", "暂无授权站点。从下方表单创建第一个站点。"));
         return;
       }
       var table = el("table", "sites-table");
       var thead = el("thead");
       var headerRow = el("tr");
-      var columns = ["ID", "base_url", "domains", "入口", "状态", "操作"];
+      var columns = ["No.", "ID", "base_url", "domains", "入口", "状态", "操作"];
       for (var c = 0; c < columns.length; c++) {
         headerRow.appendChild(el("th", null, columns[c]));
       }
@@ -336,23 +374,24 @@
       table.appendChild(thead);
 
       var tbody = el("tbody");
-      for (var i = 0; i < sites.length; i++) {
-        var site = sites[i] || {};
+      for (var i = 0; i < list.length; i++) {
+        var site = list[i] || {};
         var row = el("tr");
+        row.appendChild(el("td", "index-cell mono", String(i + 1).padStart(2, "0")));
         var idText = typeof site.id === "string" ? site.id : "";
-        row.appendChild(el("td", "mono", idText));
+        row.appendChild(el("td", "site-id-cell", idText));
         row.appendChild(
           el(
             "td",
-            null,
+            "url-cell mono",
             typeof site.base_url === "string" ? site.base_url : "—"
           )
         );
-        row.appendChild(el("td", null, formatDomains(site.domains)));
+        row.appendChild(el("td", "domains-cell", formatDomains(site.domains)));
         row.appendChild(
           el(
             "td",
-            null,
+            "entry-cell",
             typeof site.entry_kind === "string" ? site.entry_kind : "—"
           )
         );
@@ -381,9 +420,7 @@
             filesLink.href = "#/sites/" + encoded + "/files";
             actionsCell.appendChild(filesLink);
           } else {
-            actionsCell.appendChild(
-              el("span", "muted", "源码不可用")
-            );
+            actionsCell.appendChild(el("span", "muted", "源码不可用"));
           }
         }
         row.appendChild(actionsCell);
@@ -424,7 +461,11 @@
         },
         function (err) {
           clear(root);
-          var head = createPageHeading("站点配置");
+          var head = createPageHeading(
+            "02 / CONFIGURATION",
+            "站点配置：" + id,
+            "读取站点配置失败。"
+          );
           var back = el("a", "back-link", "← 返回站点列表");
           back.href = "#/sites";
           head.appendChild(back);
@@ -445,7 +486,11 @@
       var draft =
         data.draft && typeof data.draft === "object" ? data.draft : {};
 
-      var head = createPageHeading("站点配置：" + siteId);
+      var head = createPageHeading(
+        "02 / CONFIGURATION",
+        "站点配置：" + siteId,
+        "可视化修改基础字段，或在下方直接维护完整 site.toml。"
+      );
       var back = el("a", "back-link", "← 返回站点列表");
       back.href = "#/sites";
       var filesLink = el("a", "button-link secondary", "源码管理");

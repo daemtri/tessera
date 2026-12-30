@@ -3,6 +3,18 @@
 
   var appRoot = document.getElementById("app");
   var viewRoot = null;
+  var sitesLink = null;
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
 
   function parseRoute(hash) {
     var raw = typeof hash === "string" && hash.length > 0 ? hash : "#/sites";
@@ -46,40 +58,51 @@
     }
     appRoot.textContent = "";
 
-    var header = document.createElement("header");
-    header.className = "topbar";
+    var shell = el("div", "shell");
 
-    var brand = document.createElement("a");
-    brand.className = "brand";
+    var sidebar = el("aside", "topbar");
+    var brand = el("a", "brand");
     brand.href = "#/sites";
-    brand.textContent = "Tessera 站点管理";
+    brand.appendChild(el("span", "brand-mark", "T"));
+    var wordmark = el("span", "brand-wordmark");
+    wordmark.appendChild(el("span", "brand-name", "TESSERA"));
+    wordmark.appendChild(el("span", "brand-sub", "SITE ATELIER"));
+    brand.appendChild(wordmark);
 
-    var nav = document.createElement("nav");
-    nav.className = "nav";
-
-    var sitesLink = document.createElement("a");
+    var nav = el("nav", "nav");
+    sitesLink = el("a", "nav-link");
     sitesLink.href = "#/sites";
-    sitesLink.textContent = "站点列表";
-
-    var logoutButton = document.createElement("button");
-    logoutButton.type = "button";
-    logoutButton.className = "secondary";
-    logoutButton.textContent = "退出登录";
-    logoutButton.addEventListener("click", logout);
-
+    sitesLink.appendChild(el("span", "nav-index", "01"));
+    sitesLink.appendChild(el("span", "nav-label", "站点列表"));
     nav.appendChild(sitesLink);
-    nav.appendChild(logoutButton);
-    header.appendChild(brand);
-    header.appendChild(nav);
 
-    var main = document.createElement("main");
-    main.className = "content";
+    var railFooter = el("div", "rail-footer");
+    railFooter.appendChild(el("p", "rail-tag", "PRIVATE CONSOLE"));
+    var logoutButton = el("button", "secondary rail-logout", "退出登录");
+    logoutButton.type = "button";
+    logoutButton.addEventListener("click", logout);
+    railFooter.appendChild(logoutButton);
+
+    sidebar.appendChild(brand);
+    sidebar.appendChild(nav);
+    sidebar.appendChild(railFooter);
+
+    var main = el("main", "content");
     main.id = "view";
 
-    appRoot.appendChild(header);
-    appRoot.appendChild(main);
+    shell.appendChild(sidebar);
+    shell.appendChild(main);
+    appRoot.appendChild(shell);
     viewRoot = main;
     return viewRoot;
+  }
+
+  function updateNav() {
+    if (!sitesLink) {
+      return;
+    }
+    sitesLink.className = "nav-link active";
+    sitesLink.setAttribute("aria-current", "page");
   }
 
   function render() {
@@ -89,6 +112,7 @@
     var route = parseRoute(window.location.hash);
     var view = ensureShell();
     view.textContent = "";
+    updateNav();
 
     if (route.name === "config") {
       if (window.TesseraAdminSites && typeof window.TesseraAdminSites.renderConfig === "function") {
@@ -114,13 +138,15 @@
   }
 
   function renderUnavailable(root, message) {
-    var heading = document.createElement("h1");
-    heading.textContent = "Tessera 站点管理";
-    var notice = document.createElement("p");
-    notice.className = "notice notice-error";
+    var head = el("div", "page-head");
+    var copy = el("div", "page-head-main");
+    copy.appendChild(el("p", "eyebrow", "SYSTEM NOTICE"));
+    copy.appendChild(el("h1", null, "界面暂不可用"));
+    copy.appendChild(el("p", "page-sub", "管理界面资源未能正常加载，请刷新页面重试。"));
+    head.appendChild(copy);
+    root.appendChild(head);
+    var notice = el("p", "notice notice-error", message);
     notice.setAttribute("role", "alert");
-    notice.textContent = message;
-    root.appendChild(heading);
     root.appendChild(notice);
   }
 

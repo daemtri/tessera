@@ -1,22 +1,53 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>站点管理登录</title>
-  <link rel="stylesheet" href="/assets/admin.css">
+  <meta name="theme-color" content="#18332b">
+  <title>登录 · Tessera 站点管理</title>
+  <link rel="stylesheet" href="/assets/admin.css?v=5">
 </head>
 <body class="login-page">
-  <main class="login-card">
-    <h1>站点管理登录</h1>
-    {% if error %}<p class="error" role="alert">用户名或密码错误</p>{% endif %}
-    <form method="post" action="/login">
-      <label for="username">用户名</label>
-      <input id="username" type="text" name="username" autocomplete="username" required>
-      <label for="password">密码</label>
-      <input id="password" type="password" name="password" autocomplete="current-password" required>
-      <button type="submit">登录</button>
-    </form>
+  <main class="login-shell">
+    <section class="login-panel" aria-label="Tessera">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">T</span>
+        <span class="brand-wordmark">
+          <span class="brand-name">TESSERA</span>
+          <span class="brand-sub">SITE ATELIER</span>
+        </span>
+      </div>
+      <div class="login-panel-copy">
+        <p class="login-index">EST. 2026 · MULTI-SITE HOST</p>
+        <h1 class="login-display">Tessera<span class="login-display-dot">.</span></h1>
+        <p class="login-lead">站点管理台</p>
+        <p class="login-note">管理站点配置、域名与源码。<br>所有变更经过快照校验与事务提交。</p>
+      </div>
+      <div class="login-panel-foot">
+        <span>PRIVATE CONSOLE</span>
+        <span>01 / 01</span>
+      </div>
+    </section>
+    <section class="login-form-panel">
+      <div class="login-card">
+        <p class="eyebrow">ACCESS CONTROL</p>
+        <h2 class="login-title">登录管理后台</h2>
+        <p class="login-sub">请输入管理员凭据以继续。</p>
+        {% if error %}<p class="error" role="alert">用户名或密码错误</p>{% endif %}
+        <form class="login-form" method="post" action="/login">
+          <div class="field">
+            <label class="field-label" for="username">用户名</label>
+            <input id="username" type="text" name="username" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label class="field-label" for="password">密码</label>
+            <input id="password" type="password" name="password" autocomplete="current-password" required>
+          </div>
+          <button class="login-submit" type="submit">进入管理台 <span aria-hidden="true">→</span></button>
+        </form>
+        <p class="login-footnote">Tessera · 自托管多站点 Web 宿主</p>
+      </div>
+    </section>
   </main>
 </body>
 </html>
