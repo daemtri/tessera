@@ -1,6 +1,6 @@
 # JS 站点管理能力与示例站点设计（配置授权版）
 
-**状态：** 设计已修正，待实施
+**状态：** 已实施
 **日期：** 2026-12-30
 **前置设计：** `2026-12-28-rust-rewrite-phase1-core-host-design.md`、`2026-12-29-js-builtin-modules-design.md`
 

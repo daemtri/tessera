@@ -629,6 +629,73 @@ app.get("/api/items", async function (ctx) {
 - 日志只记录只读副本全部失败回退主库的安全 WARN（含 `site`、`connection`、`driver`、安全错误分类）以及现有请求/定时任务错误处理中的安全摘要；不记录 SQL、参数、行数据、DSN 或结果内容。
 - 热重载/配置变更成功时新请求使用新 runtime 与新数据库配置/连接池；旧 runtime 仅为在途请求/事务保留，最后引用释放后关闭其连接池；失败的热重载保留旧 runtime、旧数据库配置与旧连接池。显式 `shutdown` 立即取消所有在途数据库操作与活动事务、释放名额并丢弃 pending Promise 与迟到结果，连接池随 runtime 释放关闭。
 
+## 站点管理能力（`sites`）与示例管理站点
+
+Tessera 提供一个配置授权的通用 JS 宿主能力 `sites`，并在仓库 `examples/admin-site/` 提供普通 JS 示例管理站点（demo），用于可视化查看/新建站点、编辑 `site.toml`、编辑/删除源码、分块上传文件以及删除站点。
+
+### 授权配置（仅来自 `config.toml`）
+
+只有全局 `config.toml` 中被显式授权的站点才能通过 `require("sites")` 加载该能力；`site.toml` 不承载任何授权字段，也不会被解析用于授权。未配置授权的站点 `require("sites")` 失败（`unknown builtin module`），普通站点仍无 `fs`、`process` 或其他通用文件能力。
+
+```toml
+# config.toml：只有被显式授权的站点才能加载 sites 模块
+[capabilities.sites.tessera_admin]
+allowed_sites = ["*"]
+allow_create = true
+allow_delete = false
+```
+
+- `allowed_sites` 必填：`["*"]` 表示除授权站点自身外的所有站点；也可写显式站点 ID 列表（不能含 `"*"`、不能重复、不能包含授权站点自身），列表中可预授权尚未创建的站点 ID。
+- `allow_create` / `allow_delete` 默认 `false`；`sites.create`、`sites.delete` 分别需要对应开关为 `true`。
+- 授权在启动时读取，修改 `config.toml` 后需重启 `tessera` 生效；JS 运行时不能修改授权。
+- 授权站点自身永远不能作为管理目标，`config.toml` 也永不由该能力访问或修改。
+
+### 使用示例站点
+
+示例站点只是普通 JS 站点，不内置安装流程、不编译进 `tessera` 二进制，也不存在 `tessera install-admin` 命令或宿主管理路由/管理 Host/管理 Cookie。使用步骤：
+
+1. 把仓库 `examples/admin-site/` 复制/上传为 `sites/tessera_admin/`（或任意合法站点 ID），将 `site.toml.example` 改名为 `site.toml`，修改 `base_url`、`[[domains]]` 以及 `[settings]` 中的 `admin_username`、`admin_password`、`session_secret`（使用长随机值）。
+2. 在 `config.toml` 写入上面的授权片段（站点 ID 与目录名一致），并重启 `tessera`。
+3. 访问 `https://<domain>/login` 登录后使用。修改示例的 `site.toml` 等服务端文件后，由现有 watcher 自动重载。
+
+示例 `[settings]` 中的 `admin_username` / `admin_password` / `session_secret` 仅是该示例站点自己的登录凭据与会话签名密钥，不是 `sites` 能力授权；删掉或修改它们不会赋予任何站点 `sites` 能力。
+
+### 访问控制说明
+
+- 管理界面只是示例普通 JS 站点；示例自带登录页、签名会话 Cookie（`tessera_admin_session`，`HttpOnly`、`SameSite=Strict`、12 小时）和写操作 CSRF 校验（`X-Tessera-Admin: 1`），均由示例 JS 使用现有 `hash` / `crypto` / `url` 内置模块实现，**不是宿主内置认证**。
+- 修改示例密码或 `session_secret` 会使旧会话失效；API 响应带 `Cache-Control: no-store`，日志不记录密码、Cookie、令牌或配置内容。
+- 生产使用前应审查或替换示例访问控制，并启用 HTTPS（HTTPS 请求下会话 Cookie 追加 `Secure`）；也可在示例前增加反向代理认证。Tessera 不提供内置认证兜底。
+
+### 权限边界与可写范围
+
+- 所有操作先校验目标站点在授权范围内；`sites` 能力只可写授权目标站点 `sites_root/<id>/` 下的白名单路径：`index.js`、`index.wasm`、`lib/**/*.js`、`templates/*.html`、`public/**`。
+- `site.toml` 只能经配置 API 修改（可视化草稿或原始 TOML，带 revision 校验）；源码文件 API 拒绝读写 `site.toml`。授权站点自身与 `config.toml` 不可由管理界面修改。
+- 路径校验拒绝绝对路径、`..`/`.` 段、反斜杠、NUL/控制字符、隐藏段、Windows 保留设备名与符号链接，并经由 `cap-std` 目录句柄操作；`sites_root` 之外永不可写。
+- 每次写入/删除/创建/上传提交前先构建完整快照并校验（配置、入口互斥、模板、JS/Wasm、跨站点域名/default 冲突）；校验失败不修改真实站点文件。成功提交由现有 watcher 触发热重载；事务失败自动回滚。
+
+### 配额与内部目录
+
+| 限制 | 值 |
+| --- | --- |
+| 单文件 | 8 MiB |
+| 文本编辑读写 | 512 KiB |
+| 站点文件数 | 512 个文件 |
+| 站点总大小（允许路径快照之和） | 64 MiB |
+| 单个上传会话声明总量 | 32 MiB |
+| 单个上传分块（解码后） | 512 KiB |
+| 上传会话暂存过期 | 1 小时（启动及新上传时清理） |
+| 示例登录会话有效期 | 12 小时 |
+
+- `<data_dir>/admin/uploads/`：上传暂存，仅宿主工作区访问，提交/中止/过期清理。
+- `<data_dir>/admin/transactions/`：事务备份与临时文件，提交或回滚后清理。
+- `<sites_root>/.tessera-admin/trash/`：删除站点时的同文件系统移入位置（`<UTC时间戳>-<site_id>/`），**不自动清理**，需要时由运维手动清理；以 `.` 开头的顶层隐藏目录不会被站点扫描和 watcher 处理。
+- 二进制文件只能通过分块上传会话（JSON + 标准 Base64，512 KiB 分块）写入；文本文件可直接通过文件 API 保存（≤512 KiB）。
+
+### 安全建议
+
+- 包含密钥的 `site.toml` 与 `config.toml` 建议设为 `0600`。
+- 示例只作 demo，生产环境请更换默认凭据与长随机 `session_secret`、启用 HTTPS，并按需增加更强访问控制或反向代理认证。
+
 ## Wasm 站点运行时
 
 站点入口 `index.wasm` 必须是 WebAssembly Component，并实现 WASI 0.3 异步 HTTP 服务世界 `wasi:http/service@0.3.0`（导出异步接口 `wasi:http/handler@0.3.0` 的 `handle: async func`）；核心模块、旧同步 `wasi:http/incoming-handler@0.2.x` 组件或缺少该导出的组件会被拒绝。组件在站点 worker 实例中运行（默认 1 个 worker，可配置多个并行 HTTP worker，见下），同一实例请求间状态保留；trap、失败、超时只销毁并重建对应实例，热重载后由新实例替换。
