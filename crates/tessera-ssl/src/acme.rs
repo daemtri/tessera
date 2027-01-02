@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::Http01ChallengeStore;
+use crate::{Http01ChallengeStore, TlsAlpn01ChallengeStore};
 use crate::SslError;
 use crate::deploy::IssuedCertificate;
 use crate::dns::DnsProvider;
@@ -356,6 +356,7 @@ pub(crate) struct AcmeIssuerConfig {
     pub order_timeout: Duration,
     pub cleanup_timeout: Duration,
     pub http01_challenges: Arc<Http01ChallengeStore>,
+    pub tls_alpn01_challenges: Arc<TlsAlpn01ChallengeStore>,
 }
 
 impl AcmeIssuerConfig {
@@ -369,11 +370,17 @@ impl AcmeIssuerConfig {
             order_timeout: Duration::from_secs(180),
             cleanup_timeout: Duration::from_secs(15),
             http01_challenges: Arc::new(Http01ChallengeStore::new()),
+            tls_alpn01_challenges: Arc::new(TlsAlpn01ChallengeStore::new()),
         }
     }
 
     pub fn with_http01_challenges(mut self, store: Arc<Http01ChallengeStore>) -> Self {
         self.http01_challenges = store;
+        self
+    }
+
+    pub fn with_tls_alpn01_challenges(mut self, store: Arc<TlsAlpn01ChallengeStore>) -> Self {
+        self.tls_alpn01_challenges = store;
         self
     }
 }
@@ -851,9 +858,69 @@ impl CertificateIssuer for AcmeIssuer {
                 }
                 result
             }
-            IssueChallenge::TlsAlpn01 => Err(SslError::Acme(
-                "tls-alpn-01 issuance is not implemented".to_string(),
-            )),
+            IssueChallenge::TlsAlpn01 => {
+                // First pass: collect TLS-ALPN-01 digests for pending authorizations.
+                let mut entries: Vec<(String, [u8; 32])> = Vec::new();
+                {
+                    let mut authzs = order.authorizations();
+                    loop {
+                        let next = tokio::select! {
+                            _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                            next = authzs.next() => next,
+                        };
+                        let Some(authz) = next else {
+                            break;
+                        };
+                        let mut authz = authz.map_err(acme_error)?;
+                        match authz.status {
+                            AuthorizationStatus::Valid => continue,
+                            AuthorizationStatus::Pending => {}
+                            other => {
+                                return Err(SslError::Acme(format!(
+                                    "unexpected ACME authorization status: {other:?}"
+                                )));
+                            }
+                        }
+                        let identifier = authz.identifier().to_string();
+                        let challenge =
+                            authz.challenge(ChallengeType::TlsAlpn01).ok_or_else(|| {
+                                SslError::Acme(format!(
+                                    "no tls-alpn-01 challenge offered for identifier {identifier}"
+                                ))
+                            })?;
+                        let key_authorization = challenge.key_authorization();
+                        let digest = key_authorization.digest();
+                        let digest: [u8; 32] = digest.as_ref().try_into().map_err(|_| {
+                            SslError::Acme(format!(
+                                "invalid tls-alpn-01 digest length for identifier {identifier}"
+                            ))
+                        })?;
+                        entries.push((identifier, digest));
+                    }
+                }
+                for (domain, digest) in &entries {
+                    self.cfg.tls_alpn01_challenges.insert(domain, *digest);
+                }
+
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => Err(SslError::Cancelled),
+                    issued = tokio::time::timeout(
+                        self.cfg.order_timeout,
+                        self.verify_finalize(&mut order, ChallengeType::TlsAlpn01, cancel),
+                    ) => match issued {
+                        Ok(result) => result,
+                        Err(_elapsed) => Err(SslError::Acme(format!(
+                            "ACME order processing timed out after {:?}",
+                            self.cfg.order_timeout
+                        ))),
+                    },
+                };
+
+                for (domain, _) in &entries {
+                    self.cfg.tls_alpn01_challenges.remove(domain);
+                }
+                result
+            }
         }
     }
 }
@@ -932,7 +999,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::Http01ChallengeStore;
+    use crate::{Http01ChallengeStore, TlsAlpn01ChallengeStore};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct AddCall {
@@ -1196,6 +1263,8 @@ mod tests {
         state: Arc<Mutex<FakeAcmeState>>,
         http01_store: Option<Arc<Http01ChallengeStore>>,
         http01_observed: Arc<Mutex<Vec<(String, String)>>>,
+        tls_alpn01_store: Option<Arc<TlsAlpn01ChallengeStore>>,
+        tls_alpn01_observed: Arc<Mutex<Vec<(String, [u8; 32])>>>,
     }
 
     fn test_cert_pem(domains: &[String]) -> String {
@@ -1235,16 +1304,24 @@ mod tests {
 
     impl FakeAcmeHttp {
         fn new(config: FakeAcmeConfig) -> Self {
-            Self::new_inner(config, None)
+            Self::new_inner(config, None, None)
         }
 
         fn new_with_http01_store(config: FakeAcmeConfig, store: Arc<Http01ChallengeStore>) -> Self {
-            Self::new_inner(config, Some(store))
+            Self::new_inner(config, Some(store), None)
+        }
+
+        fn new_with_tls_alpn01_store(
+            config: FakeAcmeConfig,
+            store: Arc<TlsAlpn01ChallengeStore>,
+        ) -> Self {
+            Self::new_inner(config, None, Some(store))
         }
 
         fn new_inner(
             config: FakeAcmeConfig,
             http01_store: Option<Arc<Http01ChallengeStore>>,
+            tls_alpn01_store: Option<Arc<TlsAlpn01ChallengeStore>>,
         ) -> Self {
             let authzs = config
                 .authz
@@ -1267,6 +1344,8 @@ mod tests {
                 })),
                 http01_store,
                 http01_observed: Arc::new(Mutex::new(Vec::new())),
+                tls_alpn01_store,
+                tls_alpn01_observed: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -1274,6 +1353,13 @@ mod tests {
             self.http01_observed
                 .lock()
                 .expect("http01 observed lock")
+                .clone()
+        }
+
+        fn tls_alpn01_observed(&self) -> Vec<(String, [u8; 32])> {
+            self.tls_alpn01_observed
+                .lock()
+                .expect("tls alpn01 observed lock")
                 .clone()
         }
 
@@ -1357,6 +1443,8 @@ mod tests {
             let state = self.state.clone();
             let http01_store = self.http01_store.clone();
             let http01_observed = self.http01_observed.clone();
+            let tls_alpn01_store = self.tls_alpn01_store.clone();
+            let tls_alpn01_observed = self.tls_alpn01_observed.clone();
             Box::pin(async move {
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
@@ -1493,6 +1581,30 @@ mod tests {
                                         return Ok(problem_response(
                                             400,
                                             "http-01 token not served",
+                                            &nonce,
+                                        ));
+                                    }
+                                }
+                            }
+                            if guard.config.challenge_type == "tls-alpn-01" {
+                                let identifier = guard.authzs[index - 1]
+                                    .spec
+                                    .identifier
+                                    .strip_prefix("*.")
+                                    .unwrap_or(&guard.authzs[index - 1].spec.identifier)
+                                    .to_ascii_lowercase();
+                                let stored = tls_alpn01_store
+                                    .as_ref()
+                                    .and_then(|store| store.lookup(&identifier));
+                                match stored {
+                                    Some(digest) => tls_alpn01_observed
+                                        .lock()
+                                        .expect("tls alpn01 observed lock")
+                                        .push((identifier, digest)),
+                                    None => {
+                                        return Ok(problem_response(
+                                            400,
+                                            "tls-alpn-01 token not served",
                                             &nonce,
                                         ));
                                     }
@@ -2035,6 +2147,7 @@ mod tests {
         assert_eq!(cfg.order_timeout, Duration::from_secs(180));
         assert_eq!(cfg.cleanup_timeout, Duration::from_secs(15));
         assert_eq!(cfg.http01_challenges.lookup("missing"), None);
+        assert_eq!(cfg.tls_alpn01_challenges.lookup("missing"), None);
         assert_eq!(resolved_directory(&cfg), DEFAULT_ACME_DIRECTORY.to_string());
 
         let empty = AcmeIssuerConfig::new(
@@ -2214,6 +2327,167 @@ mod tests {
         let result = task.await.expect("issue task join");
         assert!(matches!(result, Err(SslError::Cancelled)));
         assert_eq!(store.lookup("token-1"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_tls_alpn01_completes_order_and_cleans_tokens() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+        let store = Arc::new(TlsAlpn01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "tls-alpn-01";
+        let fake = FakeAcmeHttp::new_with_tls_alpn01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_tls_alpn01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let issued = issuer
+            .issue(IssueChallenge::TlsAlpn01, &domains, &cancel)
+            .await
+            .expect("tls-alpn-01 issuance should succeed");
+
+        assert!(!issued.cert_pem.is_empty());
+        assert!(fake.finalize_called());
+        assert_eq!(fake.challenge_ready_calls(), 2);
+        let observed = fake.tls_alpn01_observed();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].0, "example.com");
+        assert_eq!(observed[1].0, "www.example.com");
+        assert_ne!(observed[0].1, [0u8; 32]);
+        assert_ne!(observed[0].1, observed[1].1);
+        assert_eq!(store.lookup("example.com"), None);
+        assert_eq!(store.lookup("www.example.com"), None);
+        assert!(dns.add_calls().is_empty(), "tls-alpn-01 must not add TXT");
+    }
+
+    #[tokio::test]
+    async fn issue_tls_alpn01_rejects_wildcard_domains() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["*.example.com".to_string()];
+        let store = Arc::new(TlsAlpn01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "tls-alpn-01";
+        let fake = FakeAcmeHttp::new_with_tls_alpn01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_tls_alpn01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::TlsAlpn01, &domains, &cancel)
+            .await;
+        let err = expect_issue_error(result, "wildcard tls-alpn-01 must fail");
+        assert!(err.to_string().contains("wildcard"), "{err}");
+        assert_eq!(store.lookup("example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_tls_alpn01_errors_when_dns01_only_offered() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string()];
+        let store = Arc::new(TlsAlpn01ChallengeStore::new());
+        let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_tls_alpn01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::TlsAlpn01, &domains, &cancel)
+            .await;
+        let err = expect_issue_error(result, "missing tls-alpn-01 challenge must fail");
+        assert!(
+            err.to_string()
+                .contains("no tls-alpn-01 challenge offered"),
+            "{err}"
+        );
+        assert_eq!(store.lookup("example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_tls_alpn01_cleans_tokens_when_challenge_ready_fails() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+        let store = Arc::new(TlsAlpn01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "tls-alpn-01";
+        fake_cfg.challenge_ready_fails = true;
+        let fake = FakeAcmeHttp::new_with_tls_alpn01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_tls_alpn01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::TlsAlpn01, &domains, &cancel)
+            .await;
+        expect_issue_error(result, "challenge ready failure must fail issuance");
+        assert_eq!(store.lookup("example.com"), None);
+        assert_eq!(store.lookup("www.example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_tls_alpn01_cleans_tokens_on_order_timeout() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+        let store = Arc::new(TlsAlpn01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "tls-alpn-01";
+        fake_cfg.order_never_ready = true;
+        let fake = FakeAcmeHttp::new_with_tls_alpn01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let mut cfg = acme_test_config(dir.path()).with_tls_alpn01_challenges(store.clone());
+        cfg.order_timeout = Duration::from_millis(80);
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::TlsAlpn01, &domains, &cancel)
+            .await;
+        let err = expect_issue_error(result, "never-ready order must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(store.lookup("example.com"), None);
+        assert_eq!(store.lookup("www.example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_tls_alpn01_cleans_tokens_on_cancel() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string()];
+        let store = Arc::new(TlsAlpn01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "tls-alpn-01";
+        fake_cfg.stall_path = Some("/chal/1".to_string());
+        let fake = FakeAcmeHttp::new_with_tls_alpn01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_tls_alpn01_challenges(store.clone());
+        let issuer = Arc::new(test_issuer(cfg, &lookup, &fake));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task_issuer = issuer.clone();
+        let task_domains = domains.clone();
+        let task = tokio::spawn(async move {
+            task_issuer
+                .issue(IssueChallenge::TlsAlpn01, &task_domains, &task_cancel)
+                .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while store.lookup("example.com").is_none() {
+            assert!(Instant::now() < deadline, "digest was never registered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        let result = task.await.expect("issue task join");
+        assert!(matches!(result, Err(SslError::Cancelled)));
+        assert_eq!(store.lookup("example.com"), None);
     }
 
     #[tokio::test]

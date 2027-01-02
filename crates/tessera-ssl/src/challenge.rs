@@ -28,9 +28,75 @@ impl Http01ChallengeStore {
     }
 }
 
+fn normalize_challenge_domain(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// In-memory store for active ACME TLS-ALPN-01 challenge digests.
+#[derive(Clone, Debug, Default)]
+pub struct TlsAlpn01ChallengeStore {
+    inner: Arc<Mutex<HashMap<String, [u8; 32]>>>,
+}
+
+impl TlsAlpn01ChallengeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, domain: &str, digest: [u8; 32]) {
+        let key = normalize_challenge_domain(domain);
+        if key.is_empty() {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        map.insert(key, digest);
+    }
+
+    pub fn remove(&self, domain: &str) {
+        let key = normalize_challenge_domain(domain);
+        let mut map = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        map.remove(&key);
+    }
+
+    pub fn lookup(&self, domain: &str) -> Option<[u8; 32]> {
+        let key = normalize_challenge_domain(domain);
+        let map = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        map.get(&key).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Http01ChallengeStore;
+    use super::{Http01ChallengeStore, TlsAlpn01ChallengeStore};
+
+    #[test]
+    fn tls_alpn01_store_normalizes_and_overwrites() {
+        let store = TlsAlpn01ChallengeStore::new();
+        let digest = [7u8; 32];
+        assert_eq!(store.lookup("Example.COM."), None);
+        store.insert(" Example.COM. ", digest);
+        assert_eq!(store.lookup("example.com"), Some(digest));
+        let other = [9u8; 32];
+        store.insert("example.com", other);
+        assert_eq!(store.lookup("EXAMPLE.com."), Some(other));
+        store.remove("example.com");
+        assert_eq!(store.lookup("example.com"), None);
+        store.remove("example.com");
+    }
+
+    #[test]
+    fn tls_alpn01_store_clone_shares_state() {
+        let a = TlsAlpn01ChallengeStore::new();
+        let b = a.clone();
+        let digest = [3u8; 32];
+        a.insert("example.com", digest);
+        assert_eq!(b.lookup("example.com"), Some(digest));
+        b.remove("example.com");
+        assert_eq!(a.lookup("example.com"), None);
+    }
 
     #[test]
     fn insert_lookup_remove_roundtrip() {

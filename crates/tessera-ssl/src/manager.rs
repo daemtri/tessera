@@ -12,7 +12,7 @@ use crate::acme::{AcmeIssuer, AcmeIssuerConfig, CertificateIssuer, IssueChalleng
 use crate::deploy::{DefaultDeployerFactory, DeployerFactory};
 use crate::dns::{DefaultDnsProviderFactory, DnsProviderFactory};
 use crate::state::{SslCertState, SslStateFile, load_state, save_state};
-use crate::{Http01ChallengeStore, SslError, SslTarget};
+use crate::{Http01ChallengeStore, SslError, SslTarget, TlsAlpn01ChallengeStore};
 
 pub const DEFAULT_RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -25,6 +25,7 @@ pub struct SslManagerConfig {
     pub renew_before: Duration,
     pub check_interval: Duration,
     pub http01_challenges: Arc<Http01ChallengeStore>,
+    pub tls_alpn01_challenges: Arc<TlsAlpn01ChallengeStore>,
 }
 
 impl SslManagerConfig {
@@ -40,11 +41,17 @@ impl SslManagerConfig {
             renew_before: DEFAULT_RENEW_BEFORE,
             check_interval: DEFAULT_CHECK_INTERVAL,
             http01_challenges: Arc::new(Http01ChallengeStore::new()),
+            tls_alpn01_challenges: Arc::new(TlsAlpn01ChallengeStore::new()),
         }
     }
 
     pub fn with_http01_challenges(mut self, store: Arc<Http01ChallengeStore>) -> Self {
         self.http01_challenges = store;
+        self
+    }
+
+    pub fn with_tls_alpn01_challenges(mut self, store: Arc<TlsAlpn01ChallengeStore>) -> Self {
+        self.tls_alpn01_challenges = store;
         self
     }
 }
@@ -98,7 +105,8 @@ impl SslManager {
                 config.acme_email.clone(),
                 config.acme_directory.clone(),
             )
-            .with_http01_challenges(config.http01_challenges.clone()),
+            .with_http01_challenges(config.http01_challenges.clone())
+            .with_tls_alpn01_challenges(config.tls_alpn01_challenges.clone()),
         ));
         let dns_factory = Arc::new(DefaultDnsProviderFactory);
         let deploy_factory = Arc::new(DefaultDeployerFactory {
@@ -982,6 +990,14 @@ mod tests {
         let cfg = SslManagerConfig::new(PathBuf::from("/tmp/data"), None, None)
             .with_http01_challenges(store.clone());
         assert!(Arc::ptr_eq(&cfg.http01_challenges, &store));
+    }
+
+    #[test]
+    fn manager_config_carries_tls_alpn01_challenge_store() {
+        let store = Arc::new(crate::TlsAlpn01ChallengeStore::new());
+        let cfg = SslManagerConfig::new(PathBuf::from("/tmp/data"), None, None)
+            .with_tls_alpn01_challenges(store.clone());
+        assert!(Arc::ptr_eq(&cfg.tls_alpn01_challenges, &store));
     }
 
     #[tokio::test]

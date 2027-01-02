@@ -9,7 +9,7 @@ mod targets;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use challenge::Http01ChallengeStore;
+pub use challenge::{Http01ChallengeStore, TlsAlpn01ChallengeStore};
 pub use manager::{
     DEFAULT_CHECK_INTERVAL, DEFAULT_RENEW_BEFORE, SslManager, SslManagerConfig, TargetError,
 };
