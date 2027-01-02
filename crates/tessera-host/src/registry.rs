@@ -121,11 +121,25 @@ fn parse_domain_entry(raw: &str) -> Option<DomainEntry> {
     }
 }
 
+struct PathRoute {
+    path: String,
+    slot: Arc<SiteSlot>,
+}
+
+type RouteMap = HashMap<String, Vec<PathRoute>>;
+
+#[allow(dead_code)]
+pub(crate) struct RouteMatch {
+    pub slot: Arc<SiteSlot>,
+    pub mount_path: String,
+    pub needs_trailing_slash: bool,
+}
+
 #[derive(Default)]
 struct RegistryState {
     slots: BTreeMap<String, Arc<SiteSlot>>,
-    hosts: HashMap<String, Arc<SiteSlot>>,
-    wildcards: HashMap<String, Arc<SiteSlot>>,
+    hosts: RouteMap,
+    wildcards: RouteMap,
     default_slot: Option<Arc<SiteSlot>>,
     /// Retired runtimes still draining in-flight requests while their lease is
     /// kept alive by router tasks; tracked so host shutdown can cancel them.
@@ -141,8 +155,8 @@ impl RegistryState {
 
 struct Assignment {
     slots: BTreeMap<String, Arc<SiteSlot>>,
-    hosts: HashMap<String, Arc<SiteSlot>>,
-    wildcards: HashMap<String, Arc<SiteSlot>>,
+    hosts: RouteMap,
+    wildcards: RouteMap,
     default_slot: Option<Arc<SiteSlot>>,
     rejected: HashMap<String, String>,
 }
@@ -222,8 +236,8 @@ impl SiteRegistry {
         };
 
         let mut slots = BTreeMap::new();
-        let mut hosts: HashMap<String, Arc<SiteSlot>> = HashMap::new();
-        let mut wildcards: HashMap<String, Arc<SiteSlot>> = HashMap::new();
+        let mut hosts: RouteMap = HashMap::new();
+        let mut wildcards: RouteMap = HashMap::new();
         let mut default_slot: Option<Arc<SiteSlot>> = None;
         let mut seen_ids = HashSet::new();
 
@@ -257,33 +271,32 @@ impl SiteRegistry {
             }
 
             let mut domain_entries = Vec::with_capacity(loaded.config.domains.len());
-            let mut conflicting_host = None;
+            let mut conflict: Option<(String, String)> = None;
             for domain in &loaded.config.domains {
                 let Some(entry) = parse_domain_entry(&domain.host) else {
-                    conflicting_host = Some(String::new());
+                    conflict = Some((String::new(), "invalid host".to_string()));
                     break;
                 };
-                let conflict = match &entry {
-                    DomainEntry::Exact(host) => hosts.contains_key(host),
-                    DomainEntry::Wildcard(base) => wildcards.contains_key(base),
+                let path = domain.path.as_str();
+                let duplicate = match &entry {
+                    DomainEntry::Exact(host) => route_exists(&hosts, host, path),
+                    DomainEntry::Wildcard(base) => route_exists(&wildcards, base, path),
                 };
-                if conflict {
-                    conflicting_host = Some(entry.display());
+                if duplicate {
+                    let host = entry.display();
+                    let summary = format!("duplicate host {host} path {path}");
+                    conflict = Some((host, summary));
                     break;
                 }
-                domain_entries.push(entry);
+                domain_entries.push((entry, domain.path.clone()));
             }
-            if let Some(host) = conflicting_host {
-                let summary = if host.is_empty() {
-                    "invalid host".to_string()
-                } else {
-                    format!("duplicate host {host}")
-                };
+            if let Some((host, summary)) = conflict {
                 if registry.record_failure(&dir_name, &format!("conflict:{summary}")) {
                     tracing::error!(
                         site = %id,
                         site_dir = %dir_name,
                         host = %host,
+                        error = %summary,
                         "skipping site with duplicate or invalid host"
                     );
                 }
@@ -326,14 +339,14 @@ impl SiteRegistry {
             let default_site = slot.config.default;
 
             seen_ids.insert(id);
-            for entry in domain_entries {
+            for (entry, path) in domain_entries {
+                let route = PathRoute {
+                    path,
+                    slot: slot.clone(),
+                };
                 match entry {
-                    DomainEntry::Exact(host) => {
-                        hosts.insert(host, slot.clone());
-                    }
-                    DomainEntry::Wildcard(base) => {
-                        wildcards.insert(base, slot.clone());
-                    }
+                    DomainEntry::Exact(host) => hosts.entry(host).or_default().push(route),
+                    DomainEntry::Wildcard(base) => wildcards.entry(base).or_default().push(route),
                 }
             }
             if default_site {
@@ -341,6 +354,8 @@ impl SiteRegistry {
             }
             slots.insert(dir_name, slot);
         }
+        sort_routes(&mut hosts);
+        sort_routes(&mut wildcards);
 
         *write_lock(&registry.state) = RegistryState {
             slots,
@@ -380,17 +395,38 @@ impl SiteRegistry {
     pub(crate) fn resolve(&self, host: &str) -> Option<Arc<SiteSlot>> {
         let state = read_lock(&self.state);
         if !host.is_empty() {
-            if let Some(slot) = state.hosts.get(host) {
-                return Some(slot.clone());
+            if let Some(routes) = state.hosts.get(host) {
+                return select_host_slot(routes);
             }
             if let Some((label, base)) = host.split_once('.')
                 && !label.is_empty()
-                && let Some(slot) = state.wildcards.get(base)
+                && let Some(routes) = state.wildcards.get(base)
             {
-                return Some(slot.clone());
+                return select_host_slot(routes);
             }
         }
         state.default_slot.clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn resolve_request(&self, host: &str, path: &str) -> Option<RouteMatch> {
+        let state = read_lock(&self.state);
+        if !host.is_empty() {
+            if let Some(routes) = state.hosts.get(host) {
+                return find_route(routes, path);
+            }
+            if let Some((label, base)) = host.split_once('.')
+                && !label.is_empty()
+                && let Some(routes) = state.wildcards.get(base)
+            {
+                return find_route(routes, path);
+            }
+        }
+        state.default_slot.as_ref().map(|slot| RouteMatch {
+            slot: slot.clone(),
+            mount_path: "/".to_string(),
+            needs_trailing_slash: false,
+        })
     }
 
     pub(crate) fn local_certificate_dir_for(&self, host: &str) -> Option<PathBuf> {
@@ -903,8 +939,8 @@ fn apply_slot(
     key: String,
     slot: Arc<SiteSlot>,
     slots: &mut BTreeMap<String, Arc<SiteSlot>>,
-    hosts: &mut HashMap<String, Arc<SiteSlot>>,
-    wildcards: &mut HashMap<String, Arc<SiteSlot>>,
+    hosts: &mut RouteMap,
+    wildcards: &mut RouteMap,
     default_slot: &mut Option<Arc<SiteSlot>>,
     seen_ids: &mut HashSet<String>,
 ) -> Result<(), String> {
@@ -917,32 +953,28 @@ fn apply_slot(
         let Some(entry) = parse_domain_entry(&domain.host) else {
             return Err("invalid host".to_string());
         };
-        match &entry {
-            DomainEntry::Exact(host) => {
-                if hosts.contains_key(host) {
-                    return Err(format!("duplicate host {host}"));
-                }
-            }
-            DomainEntry::Wildcard(base) => {
-                if wildcards.contains_key(base) {
-                    return Err(format!("duplicate host *.{base}"));
-                }
-            }
+        let path = domain.path.as_str();
+        let duplicate = match &entry {
+            DomainEntry::Exact(host) => route_exists(hosts, host, path),
+            DomainEntry::Wildcard(base) => route_exists(wildcards, base, path),
+        };
+        if duplicate {
+            return Err(format!("duplicate host {} path {path}", entry.display()));
         }
-        domain_entries.push(entry);
+        domain_entries.push((entry, domain.path.clone()));
     }
     if slot.config.default && default_slot.is_some() {
         return Err("extra default=true".to_string());
     }
     seen_ids.insert(id);
-    for entry in domain_entries {
+    for (entry, path) in domain_entries {
+        let route = PathRoute {
+            path,
+            slot: slot.clone(),
+        };
         match entry {
-            DomainEntry::Exact(host) => {
-                hosts.insert(host, slot.clone());
-            }
-            DomainEntry::Wildcard(base) => {
-                wildcards.insert(base, slot.clone());
-            }
+            DomainEntry::Exact(host) => hosts.entry(host).or_default().push(route),
+            DomainEntry::Wildcard(base) => wildcards.entry(base).or_default().push(route),
         }
     }
     if slot.config.default {
@@ -959,8 +991,8 @@ fn assign_with_precedence(
     newcomers: BTreeMap<String, Arc<SiteSlot>>,
 ) -> Assignment {
     let mut slots = BTreeMap::new();
-    let mut hosts: HashMap<String, Arc<SiteSlot>> = HashMap::new();
-    let mut wildcards: HashMap<String, Arc<SiteSlot>> = HashMap::new();
+    let mut hosts: RouteMap = HashMap::new();
+    let mut wildcards: RouteMap = HashMap::new();
     let mut default_slot: Option<Arc<SiteSlot>> = None;
     let mut rejected = HashMap::new();
     let mut seen_ids = HashSet::new();
@@ -991,6 +1023,8 @@ fn assign_with_precedence(
             rejected.insert(key, reason);
         }
     }
+    sort_routes(&mut hosts);
+    sort_routes(&mut wildcards);
 
     Assignment {
         slots,
@@ -1011,22 +1045,14 @@ fn conflict_reason(
     existing: &BTreeMap<String, Arc<SiteSlot>>,
     config: &SiteConfig,
 ) -> Option<String> {
-    let mut hosts: HashSet<String> = HashSet::new();
-    let mut wildcard_bases: HashSet<String> = HashSet::new();
+    let mut routes: HashSet<(String, String)> = HashSet::new();
     let mut ids: HashSet<String> = HashSet::new();
     let mut default_taken = false;
     for slot in existing.values() {
         ids.insert(slot.config.id.clone());
         for domain in &slot.config.domains {
             if let Some(entry) = parse_domain_entry(&domain.host) {
-                match entry {
-                    DomainEntry::Exact(host) => {
-                        hosts.insert(host);
-                    }
-                    DomainEntry::Wildcard(base) => {
-                        wildcard_bases.insert(base);
-                    }
-                }
+                routes.insert((entry.display(), domain.path.clone()));
             }
         }
         if slot.config.default {
@@ -1040,17 +1066,9 @@ fn conflict_reason(
         let Some(entry) = parse_domain_entry(&domain.host) else {
             return Some("invalid host".to_string());
         };
-        match entry {
-            DomainEntry::Exact(host) => {
-                if hosts.contains(&host) {
-                    return Some(format!("duplicate host {host}"));
-                }
-            }
-            DomainEntry::Wildcard(base) => {
-                if wildcard_bases.contains(&base) {
-                    return Some(format!("duplicate host *.{base}"));
-                }
-            }
+        let host = entry.display();
+        if routes.contains(&(host.clone(), domain.path.clone())) {
+            return Some(format!("duplicate host {host} path {}", domain.path));
         }
     }
     if config.default && default_taken {
@@ -1079,31 +1097,72 @@ fn sanitize_runtime_error(message: &str) -> String {
 
 fn build_routing(
     slots: &BTreeMap<String, Arc<SiteSlot>>,
-) -> (
-    HashMap<String, Arc<SiteSlot>>,
-    HashMap<String, Arc<SiteSlot>>,
-    Option<Arc<SiteSlot>>,
-) {
-    let mut hosts = HashMap::new();
-    let mut wildcards = HashMap::new();
+) -> (RouteMap, RouteMap, Option<Arc<SiteSlot>>) {
+    let mut hosts: RouteMap = HashMap::new();
+    let mut wildcards: RouteMap = HashMap::new();
     let mut default_slot = None;
     for slot in slots.values() {
         for domain in &slot.config.domains {
-            match parse_domain_entry(&domain.host) {
-                Some(DomainEntry::Exact(host)) => {
-                    hosts.insert(host, slot.clone());
-                }
-                Some(DomainEntry::Wildcard(base)) => {
-                    wildcards.insert(base, slot.clone());
-                }
-                None => {}
+            let routes = match parse_domain_entry(&domain.host) {
+                Some(DomainEntry::Exact(host)) => hosts.entry(host).or_default(),
+                Some(DomainEntry::Wildcard(base)) => wildcards.entry(base).or_default(),
+                None => continue,
+            };
+            if !routes.iter().any(|route| route.path == domain.path) {
+                routes.push(PathRoute {
+                    path: domain.path.clone(),
+                    slot: slot.clone(),
+                });
             }
         }
         if slot.config.default {
             default_slot = Some(slot.clone());
         }
     }
+    sort_routes(&mut hosts);
+    sort_routes(&mut wildcards);
     (hosts, wildcards, default_slot)
+}
+
+fn route_exists(routes: &RouteMap, host: &str, path: &str) -> bool {
+    routes
+        .get(host)
+        .is_some_and(|entries| entries.iter().any(|route| route.path == path))
+}
+
+fn sort_routes(routes: &mut RouteMap) {
+    for entries in routes.values_mut() {
+        entries.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+    }
+}
+
+#[allow(dead_code)]
+fn find_route(routes: &[PathRoute], path: &str) -> Option<RouteMatch> {
+    routes.iter().find_map(|route| {
+        let matches = route.path == "/"
+            || path == route.path
+            || path
+                .strip_prefix(&route.path)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if !matches {
+            return None;
+        }
+        Some(RouteMatch {
+            slot: route.slot.clone(),
+            mount_path: route.path.clone(),
+            needs_trailing_slash: route.path != "/" && path == route.path,
+        })
+    })
+}
+
+/// Backward-compatible `resolve(host)` selection within a host group: prefer
+/// the root route when present, otherwise the deterministic longest route.
+fn select_host_slot(routes: &[PathRoute]) -> Option<Arc<SiteSlot>> {
+    routes
+        .iter()
+        .find(|route| route.path == "/")
+        .or_else(|| routes.first())
+        .map(|route| route.slot.clone())
 }
 
 fn list_site_dirs(sites_root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
@@ -1736,6 +1795,40 @@ default = true
         std::fs::write(dir.join("index.js"), js).unwrap();
     }
 
+    fn write_path_site(dir: &Path, host: &str, path: &str, default: bool, js: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let default_line = if default { "default=true\n" } else { "" };
+        let base_url = if path == "/" {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}{path}")
+        };
+        std::fs::write(
+            dir.join("site.toml"),
+            format!(
+                "base_url=\"{base_url}\"\n{default_line}[[domains]]\nhost=\"{host}\"\npath=\"{path}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.js"), js).unwrap();
+    }
+
+    fn slot_with_domain(
+        id: &str,
+        base_url: &str,
+        domain: &str,
+        path: &str,
+        default: bool,
+    ) -> Arc<SiteSlot> {
+        let default_line = if default { "default=true\n" } else { "" };
+        slot_with_toml(
+            id,
+            &format!(
+                "base_url=\"{base_url}\"\n{default_line}[[domains]]\nhost=\"{domain}\"\npath=\"{path}\"\n"
+            ),
+        )
+    }
+
     fn sample_request(host: &str) -> RuntimeRequest {
         RuntimeRequest {
             method: http::Method::GET,
@@ -1794,6 +1887,350 @@ default = true
             shutdown: AtomicBool::new(false),
             shutdown_tx,
         }
+    }
+
+    #[test]
+    fn path_routes_same_host_longest_prefix_and_boundaries() {
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "root".to_string(),
+            slot_with_domain("root", "https://example.com", "example.com", "/", false),
+        );
+        slots.insert(
+            "inkos".to_string(),
+            slot_with_domain(
+                "inkos",
+                "https://example.com/inkos",
+                "example.com",
+                "/inkos",
+                false,
+            ),
+        );
+        slots.insert(
+            "admin".to_string(),
+            slot_with_domain(
+                "admin",
+                "https://example.com/admin",
+                "example.com",
+                "/admin",
+                false,
+            ),
+        );
+        slots.insert(
+            "api".to_string(),
+            slot_with_domain(
+                "api",
+                "https://example.com/inkos/api",
+                "example.com",
+                "/inkos/api",
+                false,
+            ),
+        );
+        let registry = registry_from_slots(slots);
+
+        let matched = registry.resolve_request("example.com", "/inkos/x").unwrap();
+        assert_eq!(matched.slot.config.id, "inkos");
+        assert_eq!(matched.mount_path, "/inkos");
+        assert!(!matched.needs_trailing_slash);
+
+        let matched = registry.resolve_request("example.com", "/inkos").unwrap();
+        assert_eq!(matched.slot.config.id, "inkos");
+        assert_eq!(matched.mount_path, "/inkos");
+        assert!(matched.needs_trailing_slash);
+
+        let matched = registry.resolve_request("example.com", "/inkos/").unwrap();
+        assert_eq!(matched.slot.config.id, "inkos");
+        assert!(!matched.needs_trailing_slash);
+
+        let matched = registry
+            .resolve_request("example.com", "/inkos/api/v1")
+            .unwrap();
+        assert_eq!(matched.slot.config.id, "api");
+        assert_eq!(matched.mount_path, "/inkos/api");
+        assert!(!matched.needs_trailing_slash);
+
+        let matched = registry
+            .resolve_request("example.com", "/inkos/api")
+            .unwrap();
+        assert_eq!(matched.slot.config.id, "api");
+        assert_eq!(matched.mount_path, "/inkos/api");
+        assert!(matched.needs_trailing_slash);
+
+        let matched = registry.resolve_request("example.com", "/inkos2").unwrap();
+        assert_eq!(matched.slot.config.id, "root");
+        assert_eq!(matched.mount_path, "/");
+        assert!(!matched.needs_trailing_slash);
+
+        // Callers pass only the URI path component, so query strings cannot
+        // affect route selection.
+        let matched = registry.resolve_request("example.com", "/other").unwrap();
+        assert_eq!(matched.slot.config.id, "root");
+        assert_eq!(matched.mount_path, "/");
+        assert!(!matched.needs_trailing_slash);
+
+        let matched = registry.resolve_request("example.com", "/admin/x").unwrap();
+        assert_eq!(matched.slot.config.id, "admin");
+        assert_eq!(matched.mount_path, "/admin");
+        assert!(!matched.needs_trailing_slash);
+
+        // resolve(host) is backward compatible: prefer the root route when a
+        // host group has one, even if longer mounted routes also exist.
+        assert_eq!(registry.resolve("example.com").unwrap().config.id, "root");
+    }
+
+    #[test]
+    fn path_routes_conflict_and_host_priority() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        write_path_site(
+            &sites.join("aaa"),
+            "example.com",
+            "/",
+            false,
+            br#"app.get("/", function(){ return "aaa"; });"#,
+        );
+        write_path_site(
+            &sites.join("mid"),
+            "example.com",
+            "/inkos",
+            false,
+            br#"app.get("/", function(){ return "mid"; });"#,
+        );
+        write_path_site(
+            &sites.join("zzz"),
+            "example.com",
+            "/inkos",
+            false,
+            br#"app.get("/", function(){ return "zzz"; });"#,
+        );
+        let config = test_config(root.path(), sites);
+        let (registry, logs) = capture_logs(|| SiteRegistry::scan(&config).unwrap());
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/inkos/x")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "mid",
+            "first site in directory order keeps the (host,path) route"
+        );
+        assert!(!read_lock(&registry.state).slots.contains_key("zzz"));
+        assert!(logs.contains("duplicate host example.com"), "logs: {logs}");
+        assert!(logs.contains("site_dir=zzz"), "logs: {logs}");
+        registry.shutdown();
+
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "wild".to_string(),
+            slot_with_domain(
+                "wild",
+                "https://s.example.com/wild",
+                "*.example.com",
+                "/wild",
+                false,
+            ),
+        );
+        slots.insert(
+            "exact".to_string(),
+            slot_with_domain(
+                "exact",
+                "https://exact.example.com/only",
+                "exact.example.com",
+                "/only",
+                false,
+            ),
+        );
+        slots.insert(
+            "fallback".to_string(),
+            slot_with_domain(
+                "fallback",
+                "https://fallback.test",
+                "fallback.test",
+                "/",
+                true,
+            ),
+        );
+        let registry = registry_from_slots(slots);
+
+        let matched = registry
+            .resolve_request("exact.example.com", "/only/x")
+            .unwrap();
+        assert_eq!(matched.slot.config.id, "exact");
+        assert_eq!(matched.mount_path, "/only");
+        assert!(!matched.needs_trailing_slash);
+
+        // An exact host whose routes exist but none match must not fall
+        // through to wildcard or default routes.
+        assert!(
+            registry
+                .resolve_request("exact.example.com", "/wild/x")
+                .is_none()
+        );
+        assert!(registry.resolve_request("exact.example.com", "/").is_none());
+
+        // Missing exact host falls to a single-label wildcard route.
+        let matched = registry
+            .resolve_request("x.example.com", "/wild/a")
+            .unwrap();
+        assert_eq!(matched.slot.config.id, "wild");
+        assert_eq!(matched.mount_path, "/wild");
+        assert!(!matched.needs_trailing_slash);
+
+        // A wildcard host with no matching path also refuses to fall through.
+        assert!(
+            registry
+                .resolve_request("x.example.com", "/other")
+                .is_none()
+        );
+
+        // Multi-label hosts do not match the single-label wildcard.
+        let matched = registry
+            .resolve_request("a.b.example.com", "/anything")
+            .unwrap();
+        assert_eq!(matched.slot.config.id, "fallback");
+        assert_eq!(matched.mount_path, "/");
+        assert!(!matched.needs_trailing_slash);
+
+        // No matching host/path falls back to the default site root.
+        let matched = registry
+            .resolve_request("unknown.test", "/anything")
+            .unwrap();
+        assert_eq!(matched.slot.config.id, "fallback");
+        assert_eq!(matched.mount_path, "/");
+        assert!(!matched.needs_trailing_slash);
+
+        assert!(registry.has_host("exact.example.com"));
+        assert!(registry.has_host("x.example.com"));
+        assert!(!registry.has_host("unknown.test"));
+
+        // Without a root route, "/" must not invent a match.
+        let mut only_mounted = BTreeMap::new();
+        only_mounted.insert(
+            "inkos".to_string(),
+            slot_with_domain(
+                "inkos",
+                "https://example.com/inkos",
+                "example.com",
+                "/inkos",
+                false,
+            ),
+        );
+        let mounted = registry_from_slots(only_mounted);
+        assert!(mounted.resolve_request("example.com", "/").is_none());
+        assert!(mounted.resolve_request("example.com", "/other").is_none());
+        let matched = mounted.resolve_request("example.com", "/inkos").unwrap();
+        assert_eq!(matched.slot.config.id, "inkos");
+        assert!(matched.needs_trailing_slash);
+        assert!(mounted.has_host("example.com"));
+        assert_eq!(mounted.resolve("example.com").unwrap().config.id, "inkos");
+    }
+
+    #[test]
+    fn path_routes_survive_rescan_and_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        write_path_site(
+            &sites.join("root-site"),
+            "example.com",
+            "/",
+            false,
+            br#"app.get("/", function(){ return "root"; });"#,
+        );
+        write_path_site(
+            &sites.join("inkos"),
+            "example.com",
+            "/inkos",
+            false,
+            br#"app.get("/", function(){ return "inkos"; });"#,
+        );
+        let config = test_config(root.path(), sites.clone());
+        let registry = SiteRegistry::scan(&config).unwrap();
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/inkos/x")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "inkos"
+        );
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/other")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "root-site"
+        );
+
+        // Rescan picks up a newly added path route.
+        write_path_site(
+            &sites.join("admin"),
+            "example.com",
+            "/admin",
+            false,
+            br#"app.get("/", function(){ return "admin"; });"#,
+        );
+        registry.rescan();
+        let matched = registry.resolve_request("example.com", "/admin/x").unwrap();
+        assert_eq!(matched.slot.config.id, "admin");
+        assert_eq!(matched.mount_path, "/admin");
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/inkos/x")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "inkos"
+        );
+
+        // Reload moves the site's route to a new path and removes the old one.
+        write_path_site(
+            &sites.join("inkos"),
+            "example.com",
+            "/docs",
+            false,
+            br#"app.get("/", function(){ return "inkos2"; });"#,
+        );
+        registry.reload_site("inkos");
+        let matched = registry.resolve_request("example.com", "/docs/x").unwrap();
+        assert_eq!(matched.slot.config.id, "inkos");
+        assert_eq!(matched.mount_path, "/docs");
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/inkos/x")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "root-site"
+        );
+
+        // Removing a site removes its route.
+        std::fs::remove_file(sites.join("admin").join("site.toml")).unwrap();
+        registry.reload_site("admin");
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/admin/x")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "root-site"
+        );
+        assert_eq!(
+            registry
+                .resolve_request("example.com", "/docs/x")
+                .unwrap()
+                .slot
+                .config
+                .id,
+            "inkos"
+        );
+        registry.shutdown();
     }
 
     #[test]
