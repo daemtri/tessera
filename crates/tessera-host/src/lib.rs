@@ -5,6 +5,7 @@ mod registry;
 mod reload;
 mod router;
 pub(crate) mod sites;
+mod tls;
 
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;

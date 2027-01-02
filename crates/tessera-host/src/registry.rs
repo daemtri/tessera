@@ -393,6 +393,56 @@ impl SiteRegistry {
         state.default_slot.clone()
     }
 
+    pub(crate) fn local_certificate_dir_for(&self, host: &str) -> Option<PathBuf> {
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return None;
+        }
+        let state = read_lock(&self.state);
+        let mut exact = None;
+        let mut wildcard = None;
+        for (site_id, slot) in &state.slots {
+            for (cert_name, cert) in &slot.config.certificates {
+                if !matches!(cert.deploy, tessera_config::DeployConfig::Local) {
+                    continue;
+                }
+                let patterns = slot
+                    .config
+                    .domains
+                    .iter()
+                    .filter(|domain| domain.certificate.as_deref() == Some(cert_name.as_str()))
+                    .map(|domain| domain.host.as_str())
+                    .chain(cert.extra_domains.iter().map(String::as_str));
+                for pattern in patterns {
+                    let (matched, is_wildcard) = if let Some(base) = pattern.strip_prefix("*.") {
+                        let matched = host
+                            .strip_suffix(base)
+                            .and_then(|prefix| prefix.strip_suffix('.'))
+                            .is_some_and(|label| !label.is_empty() && !label.contains('.'));
+                        (matched, true)
+                    } else {
+                        (pattern == host, false)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    let dir = self
+                        .config
+                        .data_dir
+                        .join("certs")
+                        .join(site_id)
+                        .join(cert_name);
+                    if is_wildcard {
+                        wildcard.get_or_insert(dir);
+                    } else {
+                        exact.get_or_insert(dir);
+                    }
+                }
+            }
+        }
+        exact.or(wildcard)
+    }
+
     pub(crate) fn has_host(&self, host: &str) -> bool {
         if host.is_empty() {
             return false;
@@ -1378,6 +1428,77 @@ mod tests {
             .header("host", "app.example.com")
             .body(axum::body::Body::empty())
             .unwrap()
+    }
+
+    #[test]
+    fn local_certificate_dir_prefers_exact_and_matches_single_label_wildcard() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let write = |id: &str, toml: &str| {
+            let dir = sites.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("site.toml"), toml).unwrap();
+            std::fs::write(
+                dir.join("index.js"),
+                "app.get(\"/\", function(){ return \"ok\"; });",
+            )
+            .unwrap();
+        };
+        write(
+            "alpha",
+            r#"base_url = "https://a.example.com"
+[[domains]]
+host = "a.example.com"
+certificate = "exact"
+[[domains]]
+host = "wild.example.com"
+certificate = "wild"
+[certificates.exact]
+zone = "example.com"
+[certificates.exact.dns]
+type = "aliyun"
+[certificates.exact.deploy]
+driver = "local"
+[certificates.wild]
+zone = "example.com"
+extra_domains = ["*.example.com"]
+[certificates.wild.dns]
+type = "aliyun"
+[certificates.wild.deploy]
+driver = "local"
+"#,
+        );
+        write(
+            "beta",
+            r#"base_url = "https://alb.other.test"
+[[domains]]
+host = "alb.other.test"
+certificate = "web"
+[certificates.web]
+zone = "other.test"
+[certificates.web.dns]
+type = "aliyun"
+[certificates.web.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-1"
+default = true
+"#,
+        );
+        let config = test_config(root.path(), sites);
+        let registry = SiteRegistry::scan(&config).unwrap();
+        let certs = root.path().join("data").join("certs");
+        assert_eq!(
+            registry.local_certificate_dir_for("A.EXAMPLE.COM."),
+            Some(certs.join("alpha").join("exact"))
+        );
+        assert_eq!(
+            registry.local_certificate_dir_for("b.example.com"),
+            Some(certs.join("alpha").join("wild"))
+        );
+        assert_eq!(registry.local_certificate_dir_for("a.b.example.com"), None);
+        assert_eq!(registry.local_certificate_dir_for("alb.other.test"), None);
+        assert_eq!(registry.local_certificate_dir_for("unknown.test"), None);
+        registry.shutdown();
     }
 
     #[tokio::test]
