@@ -107,11 +107,16 @@
       var row = el("div", "domain-row");
       var host = createInput("text", "domain-host", "域名 host，例如 example.com");
       host.setAttribute("aria-label", "域名 host");
+      var path = createInput("text", "domain-path", "/");
+      path.setAttribute("aria-label", "挂载路径 path，例如 /inkos，默认 /");
       var certificate = createInput("text", "domain-cert", "证书路径（可选）");
       certificate.setAttribute("aria-label", "证书路径");
       if (domain && typeof domain === "object") {
         if (typeof domain.host === "string") {
           host.value = domain.host;
+        }
+        if (typeof domain.path === "string") {
+          path.value = domain.path;
         }
         if (typeof domain.certificate === "string") {
           certificate.value = domain.certificate;
@@ -123,6 +128,7 @@
         rows.removeChild(row);
       });
       row.appendChild(host);
+      row.appendChild(path);
       row.appendChild(certificate);
       row.appendChild(remove);
       rows.appendChild(row);
@@ -154,13 +160,18 @@
         for (var index = 0; index < rowNodes.length; index++) {
           var row = rowNodes[index];
           var hostInput = row.querySelector(".domain-host");
+          var pathInput = row.querySelector(".domain-path");
           var certInput = row.querySelector(".domain-cert");
           var host = hostInput ? hostInput.value.trim() : "";
+          var path = pathInput ? pathInput.value.trim() : "";
+          if (!path) {
+            path = "/";
+          }
           var certificate = certInput ? certInput.value.trim() : "";
           if (!host && !certificate) {
             continue;
           }
-          out.push({ host: host, certificate: certificate || null });
+          out.push({ host: host, path: path, certificate: certificate || null });
         }
         return out;
       }
@@ -195,12 +206,17 @@
         continue;
       }
       var host = typeof domain.host === "string" ? domain.host : "";
+      var path = typeof domain.path === "string" ? domain.path.trim() : "";
       var certificate =
         typeof domain.certificate === "string" ? domain.certificate : "";
+      var label = host;
+      if (path && path !== "/") {
+        label += path.charAt(0) === "/" ? path : "/" + path;
+      }
       if (certificate) {
-        parts.push(host + " (" + certificate + ")");
-      } else if (host) {
-        parts.push(host);
+        parts.push(label + " (" + certificate + ")");
+      } else if (label) {
+        parts.push(label);
       }
     }
     return parts.length > 0 ? parts.join(", ") : "—";
@@ -316,7 +332,7 @@
     createForm.appendChild(createField("runtime_timeout", timeoutInput));
     createForm.appendChild(createField("默认站点", defaultBox.element));
     createForm.appendChild(
-      createField("domains（host / certificate）", domains.element, true)
+      createField("domains（host / path / certificate）", domains.element, true)
     );
     createForm.appendChild(
       createField("settings（JSON 对象）", settingsArea, true)
@@ -619,7 +635,7 @@
       visualForm.appendChild(createField("runtime_timeout", timeoutInput));
       visualForm.appendChild(createField("默认站点", defaultBox.element));
       visualForm.appendChild(
-        createField("domains（host / certificate）", domains.element, true)
+        createField("domains（host / path / certificate）", domains.element, true)
       );
       visualForm.appendChild(
         createField("settings（JSON 对象）", settingsArea, true)

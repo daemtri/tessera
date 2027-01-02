@@ -611,7 +611,7 @@ form {
 
 .domain-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr) auto;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.8fr) minmax(0, 0.9fr) auto;
   gap: 8px;
   align-items: center;
 }

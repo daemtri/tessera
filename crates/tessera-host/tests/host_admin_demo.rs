@@ -928,6 +928,10 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
     ] {
         assert!(html.contains(asset), "index page missing {asset}: {html}");
     }
+    assert!(
+        html.contains("/assets/admin.css?v=8") && html.contains("/assets/sites.js?v=8"),
+        "index page must cache-bust updated admin.css and sites.js: {html}"
+    );
     assert_no_inline_scripts(&html);
     assert!(
         !html.contains("<style") && !html.contains("style="),
@@ -950,6 +954,10 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
         "/api/site/config",
         "/api/site/config/raw",
         "/api/site/delete",
+        "domain-path",
+        "host / path / certificate",
+        "path: path",
+        "path !== \"/\"",
     ] {
         assert!(
             sites_source.contains(needle),
