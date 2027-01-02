@@ -35,6 +35,13 @@ fn write_site(root: &Path, dir: &str, name: &str, cert_toml: &str) {
     fs::write(site_dir.join("site.toml"), source).expect("write site.toml");
 }
 
+fn write_site_source(root: &Path, dir: &str, source: &str) {
+    let site_dir = root.join(dir);
+    fs::create_dir_all(&site_dir).expect("create site dir");
+    fs::write(site_dir.join("index.js"), "export default {};\n").expect("write index.js");
+    fs::write(site_dir.join("site.toml"), source).expect("write site.toml");
+}
+
 fn alb_site_body(site: &str, cert: &str, listener: &str, default: bool) -> String {
     format!(
         r#"[[domains]]
@@ -193,6 +200,87 @@ access_key_secret = "alb-sk"
         }
     );
     assert_eq!(alpha.deploy, DeployConfig::Local);
+}
+
+#[test]
+fn rejects_duplicate_certificate_domain_across_targets() {
+    // Two sites both claim certificates for the same host (different paths).
+    let ws = workspace();
+    for (dir, path) in [("alpha", "/a"), ("beta", "/b")] {
+        write_site_source(
+            &ws.sites_root,
+            dir,
+            &format!(
+                r#"base_url = "https://example.com{path}"
+[[domains]]
+host = "example.com"
+path = "{path}"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+[certificates.web.deploy]
+driver = "local"
+"#
+            ),
+        );
+    }
+    let err = expect_targets_err(
+        collect_targets(&app_for(&ws)),
+        "duplicate certificate domain across targets must fail",
+    );
+    assert_eq!(
+        err,
+        SslTargetsError::DuplicateCertificateDomain {
+            domain: "example.com".to_string(),
+            first: "alpha/web".to_string(),
+            second: "beta/web".to_string(),
+        }
+    );
+    let text = err.to_string();
+    assert!(text.contains("example.com"), "{text}");
+    assert!(text.contains("alpha/web"), "{text}");
+    assert!(text.contains("beta/web"), "{text}");
+
+    // Only one site configures a certificate; the other same-host path site has none.
+    let ws = workspace();
+    write_site_source(
+        &ws.sites_root,
+        "admin",
+        r#"base_url = "https://example.com/admin"
+[[domains]]
+host = "example.com"
+path = "/admin"
+certificate = "main"
+
+[certificates.main]
+zone = "example.com"
+[certificates.main.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+[certificates.main.deploy]
+driver = "local"
+"#,
+    );
+    write_site_source(
+        &ws.sites_root,
+        "inkos",
+        r#"base_url = "https://example.com/inkos"
+[[domains]]
+host = "example.com"
+path = "/inkos"
+"#,
+    );
+    let targets = collect_targets(&app_for(&ws))
+        .expect("path-mounted site without certificate shares same-host certificate");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].id, "admin/main");
+    assert_eq!(targets[0].domains, vec!["example.com"]);
 }
 
 #[test]

@@ -513,6 +513,109 @@ host = "*.example.com"
 }
 
 #[test]
+fn site_domain_path_defaults_and_validation() {
+    // Missing path defaults to "/".
+    let src = "base_url = \"https://example.com\"\n[[domains]]\nhost = \"example.com\"\n";
+    let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.domains[0].path, "/");
+
+    // Path is trimmed; nested paths are allowed.
+    let src = "base_url = \"https://example.com/inkos\"\n[[domains]]\nhost = \"example.com\"\npath = ' /inkos '\n";
+    let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.domains[0].path, "/inkos");
+
+    let src = "base_url = \"https://example.com/a/b\"\n[[domains]]\nhost = \"example.com\"\npath = '/a/b'\n";
+    let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.domains[0].path, "/a/b");
+
+    // Invalid paths report domains[i].path.
+    for bad in [
+        "",
+        "inkos",
+        "/inkos/",
+        " /inkos/ ",
+        "//a",
+        "/a//b",
+        "/.",
+        "/a/../b",
+        "/a?b",
+        "/a#b",
+        "/a*",
+        "/a b",
+        "\\a",
+    ] {
+        let src = format!(
+            "base_url = \"https://example.com\"\n[[domains]]\nhost = \"example.com\"\npath = '{bad}'\n"
+        );
+        let err = parse_site_config("demo", &src, SiteEntryKind::Js).unwrap_err();
+        assert!(
+            err.to_string().contains("domains[0].path"),
+            "path {bad:?}: {err}"
+        );
+    }
+
+    // Duplicate (host, path) in one site is rejected; same host with different path is allowed.
+    let dup = "base_url = \"https://example.com/a\"\n[[domains]]\nhost = \"example.com\"\npath = \"/a\"\n[[domains]]\nhost = \"example.com\"\npath = \"/a\"\n";
+    assert!(parse_site_config("demo", dup, SiteEntryKind::Js).is_err());
+
+    let same_host_diff_path = r#"
+base_url = "https://example.com/a"
+[[domains]]
+host = "example.com"
+path = "/"
+[[domains]]
+host = "example.com"
+path = "/a"
+"#;
+    let cfg = parse_site_config("demo", same_host_diff_path, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.domains.len(), 2);
+    assert_eq!(cfg.domains[0].path, "/");
+    assert_eq!(cfg.domains[1].path, "/a");
+
+    // base_url host + path must match a domain entry.
+    let matching = "base_url = \"https://example.com/inkos\"\n[[domains]]\nhost = \"example.com\"\npath = \"/inkos\"\n";
+    assert!(parse_site_config("demo", matching, SiteEntryKind::Js).is_ok());
+
+    let mismatched = "base_url = \"https://example.com/other\"\n[[domains]]\nhost = \"example.com\"\npath = \"/inkos\"\n";
+    let err = parse_site_config("demo", mismatched, SiteEntryKind::Js).unwrap_err();
+    assert!(err.to_string().contains("base_url"), "{err}");
+
+    let root = "base_url = \"https://example.com\"\n[[domains]]\nhost = \"example.com\"\npath = \"/\"\n";
+    assert!(parse_site_config("demo", root, SiteEntryKind::Js).is_ok());
+
+    let wildcard = "base_url = \"https://wild.example.com/a\"\n[[domains]]\nhost = \"*.example.com\"\npath = \"/a\"\n";
+    assert!(parse_site_config("demo", wildcard, SiteEntryKind::Js).is_ok());
+}
+
+#[test]
+fn site_certificate_domains_ignore_path() {
+    let src = r#"
+base_url = "https://example.com/admin"
+[[domains]]
+host = "example.com"
+path = "/admin"
+certificate = "main"
+
+[certificates.main]
+zone = "example.com"
+[certificates.main.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+[certificates.main.deploy]
+driver = "local"
+"#;
+    let cfg = parse_site_config("site", src, SiteEntryKind::Js).unwrap();
+    assert_eq!(cfg.domains.len(), 1);
+    assert_eq!(cfg.domains[0].host, "example.com");
+    assert_eq!(cfg.domains[0].path, "/admin");
+    assert_eq!(cfg.domains[0].certificate.as_deref(), Some("main"));
+    let cert = &cfg.certificates["main"];
+    assert!(cert.extra_domains.is_empty());
+    assert_eq!(cert.challenge.method(), "dns-01");
+}
+
+#[test]
 fn wasm_schedule_interval_validation() {
     let base =
         "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";

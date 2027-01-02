@@ -48,6 +48,7 @@ pub struct SiteConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainConfig {
     pub host: String,
+    pub path: String,
     pub certificate: Option<String>,
 }
 
@@ -234,6 +235,7 @@ struct RawSiteConfig {
 #[serde(deny_unknown_fields)]
 struct RawDomain {
     host: Option<String>,
+    path: Option<String>,
     certificate: Option<String>,
 }
 
@@ -404,6 +406,14 @@ pub fn parse_site_config(
         .host_str()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
         .unwrap_or_default();
+    let base_path = {
+        let path = parsed_base.path().trim_end_matches('/');
+        if path.is_empty() {
+            "/".to_string()
+        } else {
+            path.to_string()
+        }
+    };
 
     let default = raw.default.unwrap_or(false);
     let runtime_timeout = match raw.runtime_timeout.as_deref() {
@@ -427,7 +437,7 @@ pub fn parse_site_config(
         ));
     }
     let mut domains = Vec::with_capacity(raw.domains.len());
-    let mut seen_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut seen_domains: BTreeSet<(String, String)> = BTreeSet::new();
     for (index, raw_domain) in raw.domains.iter().enumerate() {
         let host_field = format!("domains[{index}].host");
         let host_raw = raw_domain
@@ -435,10 +445,14 @@ pub fn parse_site_config(
             .as_deref()
             .ok_or_else(|| ConfigError::invalid(&host_field, "缺少必填字段 host"))?;
         let host = normalize_domain(host_raw, &host_field, true)?;
-        if !seen_hosts.insert(host.clone()) {
+        let path = normalize_mount_path(
+            raw_domain.path.as_deref(),
+            &format!("domains[{index}].path"),
+        )?;
+        if !seen_domains.insert((host.clone(), path.clone())) {
             return Err(ConfigError::invalid(
                 host_field,
-                format!("域名 {host:?} 在 domains 中重复"),
+                format!("域名 {host:?} 与路径 {path:?} 在 domains 中重复"),
             ));
         }
         let certificate = match raw_domain.certificate.as_deref() {
@@ -454,15 +468,18 @@ pub fn parse_site_config(
                 Some(trimmed.to_string())
             }
         };
-        domains.push(DomainConfig { host, certificate });
+        domains.push(DomainConfig {
+            host,
+            path,
+            certificate,
+        });
     }
-    if !domains
-        .iter()
-        .any(|domain| domain_covers_host(&domain.host, &base_host))
-    {
+    if !domains.iter().any(|domain| {
+        domain_covers_host(&domain.host, &base_host) && domain.path == base_path
+    }) {
         return Err(ConfigError::invalid(
             "base_url",
-            format!("base_url 的主机 {base_host:?} 不在 domains 中"),
+            "base_url 的主机或路径不在 domains 中",
         ));
     }
 
@@ -1178,6 +1195,40 @@ fn parse_shared_kv(raw: Option<RawSharedKv>) -> Result<Option<SharedKvConfig>, C
         max_key_bytes,
         max_value_bytes,
     }))
+}
+
+fn normalize_mount_path(raw: Option<&str>, field: &str) -> Result<String, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok("/".to_string());
+    };
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return Err(ConfigError::invalid(field, "挂载路径必须以 / 开头"));
+    }
+    if trimmed.len() > 1 && trimmed.ends_with('/') {
+        return Err(ConfigError::invalid(field, "挂载路径不能以 / 结尾"));
+    }
+    if trimmed == "/" {
+        return Ok("/".to_string());
+    }
+    for segment in trimmed.split('/').skip(1) {
+        if segment.is_empty() {
+            return Err(ConfigError::invalid(field, "挂载路径不能包含空路径段"));
+        }
+        if segment == "." || segment == ".." {
+            return Err(ConfigError::invalid(
+                field,
+                "挂载路径不能包含 . 或 .. 路径段",
+            ));
+        }
+        if segment
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '*' | '\\'))
+        {
+            return Err(ConfigError::invalid(field, "挂载路径包含非法字符"));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_mount_path(raw: &str, field: &str) -> Result<(WasmMountSource, String), ConfigError> {

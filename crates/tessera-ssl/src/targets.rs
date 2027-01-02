@@ -33,6 +33,14 @@ pub enum SslTargetsError {
         "tls-alpn-01 certificate challenge for {certificate} requires server.https_listen"
     )]
     TlsAlpnListenerMissing { certificate: String },
+    #[error(
+        "certificate domain {domain} is claimed by multiple certificate targets: {first} and {second}"
+    )]
+    DuplicateCertificateDomain {
+        domain: String,
+        first: String,
+        second: String,
+    },
 }
 
 pub fn collect_targets(app: &AppConfig) -> Result<Vec<SslTarget>, SslTargetsError> {
@@ -61,6 +69,7 @@ pub fn collect_targets(app: &AppConfig) -> Result<Vec<SslTarget>, SslTargetsErro
     target_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut targets = Vec::new();
+    let mut seen_domains: BTreeMap<String, String> = BTreeMap::new();
     for (name, dir) in target_dirs {
         let site = match load_site_config(&dir) {
             Ok(site) => site,
@@ -88,8 +97,19 @@ pub fn collect_targets(app: &AppConfig) -> Result<Vec<SslTarget>, SslTargetsErro
                     domains.push(extra.clone());
                 }
             }
+            let id = format!("{}/{}", site.config.id, cert_name);
+            for domain in &domains {
+                if let Some(first) = seen_domains.get(domain) {
+                    return Err(SslTargetsError::DuplicateCertificateDomain {
+                        domain: domain.clone(),
+                        first: first.clone(),
+                        second: id.clone(),
+                    });
+                }
+                seen_domains.insert(domain.clone(), id.clone());
+            }
             targets.push(SslTarget {
-                id: format!("{}/{}", site.config.id, cert_name),
+                id,
                 site_id: site.config.id.clone(),
                 name: cert_name.clone(),
                 domains,
