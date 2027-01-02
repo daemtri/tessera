@@ -19,6 +19,7 @@ use crate::registry::{MAX_REQUEST_BODY, MAX_RESPONSE_BODY, SiteRegistry};
 
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 
 #[derive(Clone)]
 struct HostState {
@@ -77,6 +78,10 @@ async fn handle_inner(
 ) -> (Response, String) {
     let path = uri.path();
     let is_api = is_api_path(path);
+
+    if let Some(resp) = handle_acme_challenge(&state, &req) {
+        return (resp, "host".into());
+    }
 
     if path == "/api/healthz" {
         return (
@@ -214,6 +219,55 @@ async fn handle_inner(
             )
         }
     }
+}
+
+fn handle_acme_challenge(state: &HostState, req: &Request) -> Option<Response> {
+    let lookup = state.config.acme_challenges.as_ref()?;
+    let token = req.uri().path().strip_prefix(ACME_CHALLENGE_PREFIX)?;
+    let method = req.method().as_str();
+    let is_head = method == "HEAD";
+    let is_get_or_head = method == "GET" || is_head;
+
+    let mut resp = if !is_get_or_head {
+        let mut resp = text_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        resp
+    } else {
+        let valid_token = !token.is_empty()
+            && !token.contains('/')
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        let value = if valid_token {
+            lookup.lookup(token)
+        } else {
+            None
+        };
+        match value {
+            Some(value) => {
+                let body = if is_head {
+                    Body::empty()
+                } else {
+                    Body::from(value)
+                };
+                let mut resp = Response::new(body);
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(TEXT_CONTENT_TYPE),
+                );
+                resp
+            }
+            None => text_error(StatusCode::NOT_FOUND, "Not Found"),
+        }
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if is_head {
+        *resp.body_mut() = Body::empty();
+    }
+    Some(resp)
 }
 
 fn extract_host(req: &Request) -> String {

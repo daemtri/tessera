@@ -213,6 +213,7 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
         version: version.clone(),
         watch_debounce: Duration::from_millis(200),
         capabilities: app.capabilities.clone(),
+        acme_challenges: None,
     };
     let host = build_host(config).map_err(|err| err.to_string())?;
     tracing::info!(

@@ -1308,6 +1308,7 @@ mod tests {
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
+            acme_challenges: None,
         })
     }
 

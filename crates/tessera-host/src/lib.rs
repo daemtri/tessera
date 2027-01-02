@@ -21,6 +21,11 @@ pub use tessera_config::CapabilitiesConfig;
 /// handlers (the default `runtime_timeout` is 2s) while keeping exit prompt.
 pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Read-only lookup for active ACME HTTP-01 challenge tokens.
+pub trait AcmeChallengeLookup: Send + Sync + std::fmt::Debug {
+    fn lookup(&self, token: &str) -> Option<String>;
+}
+
 /// Host-level configuration assembled from `config.toml` and CLI overrides.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -32,6 +37,7 @@ pub struct HostConfig {
     pub version: String,
     pub watch_debounce: Duration,
     pub capabilities: CapabilitiesConfig,
+    pub acme_challenges: Option<Arc<dyn AcmeChallengeLookup>>,
 }
 
 /// Errors returned while building or running the host.
@@ -203,6 +209,7 @@ mod tests {
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
+            acme_challenges: None,
         })
         .unwrap();
         assert!(host.watcher.lock().unwrap().is_some());
@@ -244,6 +251,7 @@ mod tests {
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
+            acme_challenges: None,
         })
         .unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -302,6 +310,7 @@ mod tests {
             version: "2.0.0".into(),
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
+            acme_challenges: None,
         })
         .unwrap();
         let registry = host.registry.clone();
