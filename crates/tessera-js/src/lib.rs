@@ -4,8 +4,6 @@ mod builtins;
 mod check;
 mod context;
 mod db;
-mod esm;
-mod frontend;
 mod module;
 mod response;
 mod runtime;

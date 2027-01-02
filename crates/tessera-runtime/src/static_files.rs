@@ -393,16 +393,9 @@ fn is_server_directory(site_canon: &Path, dir_canon: &Path) -> bool {
         return false;
     };
     let name = name.trim_end_matches(['.', ' ']);
-    [
-        "site.toml",
-        "index.js",
-        "index.wasm",
-        "lib",
-        "templates",
-        "frontend",
-    ]
-    .iter()
-    .any(|protected| name.eq_ignore_ascii_case(protected))
+    ["site.toml", "index.js", "index.wasm", "lib", "templates"]
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
 }
 
 /// Walk every component without following symlinks. Any symlink (whether it

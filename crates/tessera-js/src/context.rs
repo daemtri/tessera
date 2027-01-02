@@ -1,9 +1,8 @@
 //! Boa context setup, JS prelude, request dispatch, and runtime limits.
 
 use boa_engine::{
-    Context, EngineError, JsError, JsNativeError, JsNativeErrorKind, JsResult, JsValue, Module,
-    Script, Source,
-    builtins::promise::PromiseState,
+    Context, EngineError, JsError, JsNativeError, JsNativeErrorKind, JsResult, JsValue, Script,
+    Source,
     context::{ContextBuilder, HostHooks},
     job::{JobCallback, SimpleJobExecutor},
     js_string,
@@ -31,13 +30,11 @@ use crate::JsConfig;
 use crate::JsError as LoadError;
 use crate::builtins::http as builtins_http;
 use crate::db::{DbCompletion, bridge};
-use crate::esm::{SiteModuleLoader, SourceKind};
-use crate::frontend::{FrontendBundle, FrontendLoader};
+use tessera_db::DatabaseManager;
 use crate::module::{self, HostState, Phase};
 use crate::response::{self, Outcome, ResponseKind, truncate_chars};
 use crate::timer::CronSchedule;
 use crate::worker::{HttpCompletion, WorkerEvent};
-use tessera_db::DatabaseManager;
 
 #[derive(Debug)]
 struct OpAwareHostHooks {
@@ -119,7 +116,6 @@ const PRELUDE_JS: &str = r###"
   var moduleCache = Object.create(null);
   var builtinCache = Object.create(null);
   var app = null;
-  var appBasePath = "";
 
   function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
@@ -236,19 +232,6 @@ const PRELUDE_JS: &str = r###"
     table[path] = handler;
   }
 
-  function loadBuiltinModule(spec) {
-    if (hasOwn(builtinCache, spec)) {
-      return builtinCache[spec];
-    }
-    var builtin = nativeLoadBuiltin(spec);
-    if (builtin === null || (typeof builtin !== "object" && typeof builtin !== "function")) {
-      throw new Error("invalid builtin module");
-    }
-    deepFreeze(builtin);
-    builtinCache[spec] = builtin;
-    return builtin;
-  }
-
   function makeRequire(baseDir) {
     return function (spec) {
       if (!loading) {
@@ -258,7 +241,16 @@ const PRELUDE_JS: &str = r###"
         throw new TypeError("require path must be a non-empty string");
       }
       if (spec.indexOf("./") !== 0 && spec.indexOf("../") !== 0) {
-        return loadBuiltinModule(spec);
+        if (hasOwn(builtinCache, spec)) {
+          return builtinCache[spec];
+        }
+        var builtin = nativeLoadBuiltin(spec);
+        if (builtin === null || (typeof builtin !== "object" && typeof builtin !== "function")) {
+          throw new Error("invalid builtin module");
+        }
+        deepFreeze(builtin);
+        builtinCache[spec] = builtin;
+        return builtin;
       }
       if (spec.indexOf("\\") !== -1 || spec.indexOf("\0") !== -1 ||
           spec.indexOf("?") !== -1 || spec.indexOf("#") !== -1) {
@@ -352,116 +344,6 @@ const PRELUDE_JS: &str = r###"
         { template: template, data: serialized },
         null
       );
-    };
-    ctx.page = function (props, options) {
-      if (typeof globalThis.__tessera_frontend_render !== "function") {
-        throw new Error("frontend is not configured");
-      }
-      var pageProps = props;
-      if (pageProps === undefined || pageProps === null) {
-        pageProps = {};
-      }
-      if (!isPlainObject(pageProps)) {
-        throw new TypeError("page props must be an object");
-      }
-      var opts = options;
-      if (opts === undefined || opts === null) {
-        opts = {};
-      }
-      if (!isPlainObject(opts)) {
-        throw new TypeError("page options must be an object");
-      }
-      var optionKeys = Object.keys(opts);
-      for (var oi = 0; oi < optionKeys.length; oi++) {
-        var optionName = optionKeys[oi];
-        if (optionName !== "ssr" && optionName !== "status" &&
-            optionName !== "title" && optionName !== "lang") {
-          throw new TypeError("unknown page option: " + optionName);
-        }
-      }
-      var useSSR = true;
-      if (hasOwn(opts, "ssr")) {
-        if (typeof opts.ssr !== "boolean") {
-          throw new TypeError("page option ssr must be a boolean");
-        }
-        useSSR = opts.ssr;
-      }
-      var status = 200;
-      if (hasOwn(opts, "status")) {
-        status = checkStatus(opts.status);
-      }
-      var title = null;
-      if (hasOwn(opts, "title")) {
-        if (typeof opts.title !== "string") {
-          throw new TypeError("page option title must be a string");
-        }
-        title = opts.title;
-      } else if (typeof pageProps.title === "string") {
-        title = pageProps.title;
-      }
-      var lang = null;
-      if (hasOwn(opts, "lang")) {
-        if (typeof opts.lang !== "string") {
-          throw new TypeError("page option lang must be a string");
-        }
-        lang = opts.lang;
-      }
-      var serializedProps;
-      try {
-        serializedProps = JSON.stringify(pageProps);
-      } catch (ignored) {
-        throw new Error("failed to serialize page props");
-      }
-      if (serializedProps === undefined) {
-        throw new Error("failed to serialize page props");
-      }
-      var html = "";
-      var stateJson = "null";
-      var mode = "csr";
-      if (useSSR) {
-        var renderedRaw;
-        try {
-          renderedRaw = globalThis.__tessera_frontend_render(
-            serializedProps,
-            String(ctx.path || "/"),
-            JSON.stringify(ctx.query || {}),
-            appBasePath
-          );
-        } catch (err) {
-          var detail = (err && typeof err.message === "string")
-            ? err.message
-            : String(err);
-          throw new Error("frontend render failed: " + detail);
-        }
-        var rendered;
-        try {
-          rendered = JSON.parse(renderedRaw);
-        } catch (ignored) {
-          throw new Error("frontend render returned invalid result");
-        }
-        if (rendered === null || typeof rendered !== "object" ||
-            typeof rendered.html !== "string") {
-          throw new Error("frontend render returned invalid result");
-        }
-        try {
-          stateJson = JSON.stringify(rendered.state);
-        } catch (ignored) {
-          throw new Error("failed to serialize frontend state");
-        }
-        if (typeof stateJson !== "string") {
-          throw new Error("failed to serialize frontend state");
-        }
-        html = rendered.html;
-        mode = "ssr";
-      }
-      return makeMarker(responseTag, "page", status, {
-        mode: mode,
-        html: html,
-        state: stateJson,
-        props: serializedProps,
-        title: title,
-        lang: lang
-      }, null);
     };
   }
 
@@ -1301,30 +1183,6 @@ const PRELUDE_JS: &str = r###"
           data: renderValue.data
         };
       }
-      if (kind === "page") {
-        var pageValue = value.value;
-        if (pageValue === null || typeof pageValue !== "object" ||
-            (pageValue.mode !== "ssr" && pageValue.mode !== "csr") ||
-            typeof pageValue.html !== "string" ||
-            typeof pageValue.state !== "string" ||
-            typeof pageValue.props !== "string" ||
-            !(pageValue.title === null || typeof pageValue.title === "string") ||
-            !(pageValue.lang === null || typeof pageValue.lang === "string")) {
-          throw new Error("invalid page response");
-        }
-        return {
-          ok: true,
-          kind: "page",
-          status: status,
-          headers: headers,
-          mode: pageValue.mode,
-          html: pageValue.html,
-          state: pageValue.state,
-          props: pageValue.props,
-          title: pageValue.title,
-          lang: pageValue.lang
-        };
-      }
       throw new Error("invalid response kind");
     }
     var valueType = typeof value;
@@ -1676,7 +1534,6 @@ const PRELUDE_JS: &str = r###"
   function boot(configJson) {
     var config = JSON.parse(configJson);
     app = {};
-    appBasePath = (typeof config.basePath === "string") ? config.basePath : "";
     defineReadOnly(app, "baseURL", config.baseURL);
     defineReadOnly(app, "assetVersion", config.assetVersion);
     var settings = config.settings;
@@ -1795,7 +1652,6 @@ const PRELUDE_JS: &str = r###"
     global.__tessera_dispatch = dispatch;
     global.__tessera_dispatch_not_found = dispatchNotFound;
     global.__tessera_make_require = makeRequire;
-    global.__tessera_esm_builtin = loadBuiltinModule;
     global.__tessera_static_mounts = function () {
       return JSON.stringify(staticMounts);
     };
@@ -1815,9 +1671,6 @@ const PRELUDE_JS: &str = r###"
     global.__tessera_finish_load = function () {
       loading = false;
       global.__tessera_loading = false;
-      try {
-        delete global.__tessera_esm_builtin;
-      } catch (ignored) {}
     };
     global.__tessera_loading = true;
     try {
@@ -1872,7 +1725,6 @@ pub(crate) struct JsEngine {
     executor: Rc<SimpleJobExecutor>,
     config: JsConfig,
     templates: TemplateSet,
-    frontend: Option<FrontendBundle>,
     static_files: Option<StaticFiles>,
     timers: Vec<Timer>,
     proxy_builder: Rc<RefCell<Option<ProxyTableBuilder>>>,
@@ -1974,9 +1826,6 @@ impl JsEngine {
         timers_stopped: Arc<AtomicBool>,
     ) -> Result<Self, LoadError> {
         let (root, entry_path, source) = module::load_entry(&config.site_dir)?;
-        let frontend = FrontendBundle::load(&config.site_dir).map_err(LoadError::from)?;
-        let frontend_loader = frontend.as_ref().map(FrontendBundle::loader);
-        let site_loader = Rc::new(SiteModuleLoader::new(root.clone(), frontend_loader.clone()));
         let template_deadline = Instant::now() + config.runtime_timeout;
         let templates = TemplateSet::load(&config.site_dir)
             .map_err(|err| LoadError::Load(format!("failed to load templates: {err}")))?;
@@ -1986,8 +1835,9 @@ impl JsEngine {
         let db_manager = if config.databases.is_empty() {
             None
         } else {
-            let runtime = crate::runtime::shared()
-                .map_err(|_| LoadError::Runtime("failed to create async runtime".to_string()))?;
+            let runtime = crate::runtime::shared().map_err(|_| {
+                LoadError::Runtime("failed to create async runtime".to_string())
+            })?;
             Some(Arc::new(DatabaseManager::new(
                 config.site_id.clone(),
                 config.databases.clone(),
@@ -1999,7 +1849,6 @@ impl JsEngine {
         let context = ContextBuilder::new()
             .job_executor(executor.clone())
             .host_hooks(Rc::new(OpAwareHostHooks::new(active_ops.clone())))
-            .module_loader(site_loader.clone())
             .build()
             .map_err(|err| {
                 LoadError::Load(format!("failed to create js context: {}", error_text(&err)))
@@ -2012,7 +1861,6 @@ impl JsEngine {
             executor,
             config,
             templates,
-            frontend,
             static_files: None,
             timers: Vec::new(),
             proxy_builder,
@@ -2042,28 +1890,7 @@ impl JsEngine {
         // Site load budget covers entry evaluation, registration collection and
         // the final post-load job drain (host prelude/boot are fixed overhead).
         let deadline = Instant::now() + engine.config.runtime_timeout;
-        if let Some(loader) = &frontend_loader {
-            engine.install_frontend(loader, deadline)?;
-        }
-        let entry_kind = crate::esm::classify_source(&source, &entry_path, &mut engine.context)
-            .map_err(|err| {
-                if deadline_passed(deadline) {
-                    load_timeout_error(&engine.config.site_id)
-                } else {
-                    engine.classify_load_error(&err)
-                }
-            })?;
-        match entry_kind {
-            SourceKind::CommonJs => {
-                engine.run_entry(&source, &entry_path, &root, deadline)?;
-            }
-            SourceKind::Esm(module) => {
-                site_loader
-                    .server()
-                    .insert_module(&entry_path, module.clone());
-                engine.run_entry_esm(&module, deadline)?;
-            }
-        }
+        engine.run_entry(&source, &entry_path, &root, deadline)?;
         engine.static_files = match engine.collect_static_mounts() {
             Ok(files) => files,
             Err(err) => {
@@ -2114,126 +1941,6 @@ impl JsEngine {
         builder.finish()
     }
 
-    fn install_frontend(
-        &mut self,
-        loader: &Rc<FrontendLoader>,
-        deadline: Instant,
-    ) -> Result<(), LoadError> {
-        let runtime_module = crate::frontend::parse_runtime_module(loader, &mut self.context)
-            .map_err(|err| self.classify_load_error(&err))?;
-        self.eval_frontend_module(&runtime_module, deadline)?;
-        let entry_module = crate::frontend::parse_entry_module(loader, &mut self.context)
-            .map_err(|err| self.classify_load_error(&err))?;
-        self.eval_frontend_module(&entry_module, deadline)?;
-
-        let runtime_namespace = runtime_module.namespace(&mut self.context);
-        let entry_default = crate::frontend::entry_default_export(&entry_module, &mut self.context)
-            .map_err(|err| self.classify_load_error(&err))?;
-        if !entry_default.is_callable() {
-            return Err(LoadError::Load(
-                "frontend/index.js must default export a component function".to_string(),
-            ));
-        }
-        let global = self.context.global_object();
-        global
-            .set(
-                js_string!("__tessera_frontend_runtime"),
-                runtime_namespace,
-                false,
-                &mut self.context,
-            )
-            .map_err(|err| self.classify_load_error(&err))?;
-        global
-            .set(
-                js_string!("__tessera_frontend_entry"),
-                entry_default,
-                false,
-                &mut self.context,
-            )
-            .map_err(|err| self.classify_load_error(&err))?;
-        let script = Script::parse(
-            Source::from_bytes(crate::frontend::SSR_GLUE),
-            None,
-            &mut self.context,
-        )
-        .map_err(|err| self.classify_load_error(&err))?;
-        script
-            .evaluate(&mut self.context)
-            .map_err(|err| self.classify_load_error(&err))?;
-        if deadline_passed(deadline) {
-            return Err(load_timeout_error(&self.config.site_id));
-        }
-        Ok(())
-    }
-
-    fn run_entry_esm(&mut self, module: &Module, deadline: Instant) -> Result<(), LoadError> {
-        let promise = module.load_link_evaluate(&mut self.context);
-        match self.run_jobs_until(deadline) {
-            Ok(JobRunOutcome::Completed) => {}
-            Ok(JobRunOutcome::TimedOut) => {
-                return Err(load_timeout_error(&self.config.site_id));
-            }
-            Err(err) => {
-                if deadline_passed(deadline) {
-                    return Err(load_timeout_error(&self.config.site_id));
-                }
-                return Err(self.classify_load_error(&err));
-            }
-        }
-        if deadline_passed(deadline) {
-            return Err(load_timeout_error(&self.config.site_id));
-        }
-        match promise.state() {
-            PromiseState::Fulfilled(_) => Ok(()),
-            PromiseState::Rejected(value) => {
-                let err = JsError::from_opaque(value);
-                let summary = truncate_chars(&err.to_string(), 400);
-                Err(LoadError::Load(format!(
-                    "ES module entry evaluation failed: {summary}"
-                )))
-            }
-            PromiseState::Pending => Err(LoadError::Load(
-                "ES module entry evaluation is pending".to_string(),
-            )),
-        }
-    }
-
-    fn eval_frontend_module(
-        &mut self,
-        module: &Module,
-        deadline: Instant,
-    ) -> Result<(), LoadError> {
-        let promise = module.load_link_evaluate(&mut self.context);
-        match self.run_jobs_until(deadline) {
-            Ok(JobRunOutcome::Completed) => {}
-            Ok(JobRunOutcome::TimedOut) => {
-                return Err(load_timeout_error(&self.config.site_id));
-            }
-            Err(err) => {
-                if deadline_passed(deadline) {
-                    return Err(load_timeout_error(&self.config.site_id));
-                }
-                return Err(self.classify_load_error(&err));
-            }
-        }
-        if deadline_passed(deadline) {
-            return Err(load_timeout_error(&self.config.site_id));
-        }
-        match promise.state() {
-            PromiseState::Fulfilled(_) => Ok(()),
-            PromiseState::Rejected(value) => {
-                let err = JsError::from_opaque(value);
-                let summary = truncate_chars(&err.to_string(), 400);
-                Err(LoadError::Load(format!(
-                    "frontend module evaluation failed: {summary}"
-                )))
-            }
-            PromiseState::Pending => Err(LoadError::Load(
-                "frontend module evaluation is pending".to_string(),
-            )),
-        }
-    }
-
     fn eval_prelude(&mut self) -> Result<(), LoadError> {
         self.eval_raw(PRELUDE_JS)
             .map(|_| ())
@@ -2245,7 +1952,6 @@ impl JsEngine {
         let root_path = module::path_to_string(entry_path).map_err(LoadError::Load)?;
         let mut boot_config = serde_json::json!({
             "baseURL": self.config.base_url,
-            "basePath": base_path_from_url(&self.config.base_url),
             "assetVersion": self.config.asset_version,
             "settings": self.config.settings,
             "rootDir": root_dir,
@@ -2768,12 +2474,6 @@ impl JsEngine {
         reply: oneshot::Sender<Result<RuntimeResponse, RuntimeError>>,
         ops: &mut BTreeMap<u64, Operation>,
     ) {
-        if let Some(frontend) = &self.frontend
-            && let Some(response) = frontend.serve_asset(&req)
-        {
-            let _ = reply.send(Ok(response));
-            return;
-        }
         let deadline = Instant::now() + self.config.runtime_timeout;
         let method = req.method.as_str().to_ascii_uppercase();
         let path = req.uri.path().to_string();
@@ -3518,38 +3218,6 @@ impl JsEngine {
                 Ok(response::handler_error_response(is_api))
             }
             Outcome::Success(mut parsed) => {
-                if parsed.kind == ResponseKind::Page {
-                    let Some(page) = parsed.page.take() else {
-                        tracing::error!(
-                            site = %self.config.site_id,
-                            route = %route,
-                            "js page response is missing a payload"
-                        );
-                        return Ok(response::handler_error_response(is_api));
-                    };
-                    let Some(frontend) = &self.frontend else {
-                        tracing::error!(
-                            site = %self.config.site_id,
-                            route = %route,
-                            "js page response requires a frontend bundle"
-                        );
-                        return Ok(response::handler_error_response(is_api));
-                    };
-                    let html =
-                        crate::frontend::render_page_shell(&self.config.base_url, frontend, &page);
-                    if deadline_passed(deadline) {
-                        return Err(self.timeout_failure(route));
-                    }
-                    if html.len() > self.config.max_response_body {
-                        tracing::error!(
-                            site = %self.config.site_id,
-                            route = %route,
-                            "js page response body exceeded limit"
-                        );
-                        return Ok(response::handler_error_response(is_api));
-                    }
-                    return Ok(response::html_response(parsed.status, html));
-                }
                 if parsed.kind == ResponseKind::Render {
                     let Some(payload) = parsed.render.take() else {
                         tracing::error!(
@@ -3687,20 +3355,6 @@ fn js_string_literal(value: &str) -> String {
             .replace('\u{2029}', "\\u2029");
     }
     out
-}
-
-fn base_path_from_url(base_url: &str) -> String {
-    match url::Url::parse(base_url) {
-        Ok(parsed) => {
-            let path = parsed.path().trim_end_matches('/');
-            if path.is_empty() {
-                String::new()
-            } else {
-                path.to_string()
-            }
-        }
-        Err(_) => String::new(),
-    }
 }
 
 fn normalize_host(host: &str) -> String {

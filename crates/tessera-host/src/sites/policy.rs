@@ -107,16 +107,6 @@ pub(crate) fn validate_site_file_path(path: &str) -> Result<String, SitesError> 
                 return Err(invalid_path("public 路径必须包含文件名"));
             }
         }
-        "frontend" => {
-            if segments.len() < 2 {
-                return Err(invalid_path("frontend 路径必须包含文件名"));
-            }
-            let last = segments[segments.len() - 1];
-            let is_css = last == "index.css" && segments.len() == 2;
-            if (!last.ends_with(".js") || last.len() <= ".js".len()) && !is_css {
-                return Err(invalid_path("frontend 路径只允许 .js 文件或 index.css"));
-            }
-        }
         _ => return Err(invalid_path("路径不在允许的站点文件白名单内")),
     }
     Ok(path.to_string())
@@ -151,7 +141,6 @@ pub(crate) fn is_editable_file(path: &str) -> bool {
         "lib" => extension == "js",
         "templates" => extension == "html" || extension == "htm",
         "public" => path.split('/').count() >= 2,
-        "frontend" => extension == "js" || path == "frontend/index.css",
         _ => false,
     }
 }
@@ -170,9 +159,6 @@ mod tests {
             "templates/home.html",
             "public/app.css",
             "public/a/b/c.bin",
-            "frontend/index.js",
-            "frontend/index.css",
-            "frontend/lib/util.js",
         ] {
             assert!(validate_site_file_path(ok).is_ok(), "{ok}");
         }
@@ -195,9 +181,6 @@ mod tests {
             "index.js/x",
             "other.txt",
             "public/1/2/3/4/5/6/7/8/9",
-            "frontend/style.css",
-            "frontend/.env",
-            "frontend/a.txt",
         ] {
             assert!(validate_site_file_path(bad).is_err(), "{bad:?}");
         }
@@ -232,20 +215,10 @@ mod tests {
             "templates/home.html",
             "public/app.css",
             "public/a/b.txt",
-            "frontend/index.js",
-            "frontend/index.css",
-            "frontend/components/card.js",
         ] {
             assert!(is_editable_file(ok), "{ok}");
         }
-        for bad in [
-            "index.wasm",
-            "lib/a.css",
-            "public/logo.bin",
-            "public/noext",
-            "frontend/other.css",
-            "frontend/noext",
-        ] {
+        for bad in ["index.wasm", "lib/a.css", "public/logo.bin", "public/noext"] {
             assert!(!is_editable_file(bad), "{bad}");
         }
     }

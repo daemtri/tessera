@@ -10,10 +10,10 @@
 // This access control is plain site JS, not host authentication. Replace the
 // default credentials and session_secret, and serve it over HTTPS.
 
-import sites from "sites";
-import hash from "hash";
-import crypto from "crypto";
-import url from "url";
+var sites = require("sites");
+var hash = require("hash");
+var crypto = require("crypto");
+var url = require("url");
 
 var adminUsername = app.settings.admin_username;
 var adminPassword = app.settings.admin_password;
@@ -365,10 +365,8 @@ function handleLoginPage(ctx) {
     return redirect(ctx, "/");
   }
   var error = queryParam(ctx, "error") === "1";
-  return ctx.page(
-    { error: error },
-    { title: "登录 · Tessera 站点管理" }
-  );
+  var data = { error: error };
+  return ctx.render("login.html", data);
 }
 
 function handleLoginSubmit(ctx) {
@@ -432,15 +430,7 @@ function handleIndex(ctx) {
   if (blocked) {
     return blocked;
   }
-  return ctx.page({ title: "Tessera 站点管理" });
-}
-
-function handlePageFallback(ctx) {
-  var blocked = requirePageSession(ctx);
-  if (blocked) {
-    return blocked;
-  }
-  return ctx.page({ title: "Tessera 站点管理" });
+  return ctx.render("index.html", {});
 }
 
 function apiSitesList(ctx) {
@@ -580,11 +570,12 @@ function apiUploadAbort(ctx, body) {
   return sendApiResult(ctx, result);
 }
 
+app.static("/assets", "public");
+
 app.get("/login", handleLoginPage);
 app.post("/login", handleLoginSubmit);
 app.post("/logout", handleLogout);
 app.get("/", handleIndex);
-app.notFound(handlePageFallback);
 
 app.get("/api/sites", apiGet(apiSitesList));
 app.get("/api/site", apiGet(apiSiteGet));

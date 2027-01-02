@@ -277,7 +277,7 @@ impl SitesWorkspace {
             }
         }
 
-        for root_name in ["lib", "templates", "public", "frontend"] {
+        for root_name in ["lib", "templates", "public"] {
             match site.symlink_metadata(root_name) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -584,7 +584,7 @@ fn collect_confined_site_files(site: &Dir) -> Result<BTreeMap<String, Vec<u8>>, 
             continue;
         }
     }
-    for root_name in ["lib", "templates", "public", "frontend"] {
+    for root_name in ["lib", "templates", "public"] {
         match site.symlink_metadata(root_name) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -697,10 +697,9 @@ fn collect_confined_dir_files(
         }
         let rel = format!("{prefix}/{name}");
         if file_type.is_dir() {
-            let descend = matches!(prefix, "lib" | "public" | "frontend")
+            let descend = matches!(prefix, "lib" | "public")
                 || prefix.starts_with("lib/")
-                || prefix.starts_with("public/")
-                || prefix.starts_with("frontend/");
+                || prefix.starts_with("public/");
             if descend {
                 let segments: Vec<&str> = rel.split('/').collect();
                 if segments.len() < MAX_PATH_SEGMENTS
@@ -883,10 +882,9 @@ fn walk_site_dir(
         };
         let rel = format!("{prefix}/{name}");
         if file_type.is_dir() {
-            let descend = matches!(prefix, "lib" | "public" | "frontend")
+            let descend = matches!(prefix, "lib" | "public")
                 || prefix.starts_with("lib/")
-                || prefix.starts_with("public/")
-                || prefix.starts_with("frontend/");
+                || prefix.starts_with("public/");
             if descend {
                 let segments: Vec<&str> = rel.split('/').collect();
                 if segments.len() < MAX_PATH_SEGMENTS
