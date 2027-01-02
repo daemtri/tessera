@@ -40,6 +40,15 @@ struct ServeArgs {
     trust_proxy: bool,
 }
 
+#[derive(Debug)]
+struct StoreLookup(std::sync::Arc<tessera_ssl::Http01ChallengeStore>);
+
+impl tessera_host::AcmeChallengeLookup for StoreLookup {
+    fn lookup(&self, token: &str) -> Option<String> {
+        self.0.lookup(token)
+    }
+}
+
 #[derive(Debug, Args)]
 struct CheckArgs {
     /// Path to config.toml (defaults to `<exe dir>/config.toml`).
@@ -199,11 +208,16 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
             Vec::new()
         }
     };
+    let has_http01 = ssl_targets
+        .iter()
+        .any(|target| matches!(target.challenge, tessera_config::CertificateChallenge::Http01));
+    let http01_challenges = std::sync::Arc::new(tessera_ssl::Http01ChallengeStore::new());
     let ssl_config = tessera_ssl::SslManagerConfig::new(
         data_dir.clone(),
         app.acme.email.clone(),
         app.acme.directory.clone(),
-    );
+    )
+    .with_http01_challenges(http01_challenges.clone());
     let config = HostConfig {
         listen,
         base_url: app.server.base_url,
@@ -213,7 +227,10 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
         version: version.clone(),
         watch_debounce: Duration::from_millis(200),
         capabilities: app.capabilities.clone(),
-        acme_challenges: None,
+        acme_challenges: has_http01.then(|| {
+            std::sync::Arc::new(StoreLookup(http01_challenges.clone()))
+                as std::sync::Arc<dyn tessera_host::AcmeChallengeLookup>
+        }),
     };
     let host = build_host(config).map_err(|err| err.to_string())?;
     tracing::info!(

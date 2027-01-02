@@ -610,6 +610,63 @@ fn check_validates_global_alb_listener_defaults() {
 }
 
 #[test]
+fn check_accepts_http01_certificate_and_rejects_wildcard_http01() {
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("http01");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.js"),
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        r#"base_url = "https://http01.example.com"
+[[domains]]
+host = "http01.example.com"
+certificate = "web"
+[certificates.web]
+challenge = "http-01"
+[certificates.web.deploy]
+driver = "local"
+"#,
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "check ok: 1 site(s)"
+    );
+
+    std::fs::write(
+        site.join("site.toml"),
+        r#"base_url = "https://http01.example.com"
+[[domains]]
+host = "http01.example.com"
+certificate = "web"
+[certificates.web]
+challenge = "http-01"
+extra_domains = ["*.http01.example.com"]
+[certificates.web.deploy]
+driver = "local"
+"#,
+    )
+    .unwrap();
+    let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("HTTP-01 不支持通配符域名"),
+        "stderr={err}"
+    );
+}
+
+#[test]
 fn install_admin_command_is_not_provided() {
     let out = bin().arg("install-admin").output().unwrap();
     assert!(!out.status.success(), "install-admin must not be a command");
