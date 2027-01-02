@@ -2089,7 +2089,29 @@ function updateElementProps(mount, oldProps, newProps) {
     if (key === "key" || key === "model" || key === "children" || /^on[a-zA-Z]/.test(key)) {
       continue;
     }
-    if (key === "style" || key === "class" || key === "className") {
+    if (key === "style") {
+      if (
+        !Object.prototype.hasOwnProperty.call(newProps, "style") ||
+        newProps.style === undefined ||
+        newProps.style === null
+      ) {
+        if (el.style) {
+          el.style.cssText = "";
+        }
+      }
+      continue;
+    }
+    if (key === "class" || key === "className") {
+      if (
+        !Object.prototype.hasOwnProperty.call(newProps, "class") &&
+        !Object.prototype.hasOwnProperty.call(newProps, "className")
+      ) {
+        if (typeof el.className === "string") {
+          el.className = "";
+        } else if (el.removeAttribute) {
+          el.removeAttribute("class");
+        }
+      }
       continue;
     }
     if (!Object.prototype.hasOwnProperty.call(newProps, key)) {

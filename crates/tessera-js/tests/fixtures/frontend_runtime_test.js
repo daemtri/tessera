@@ -437,6 +437,37 @@ function assertHydrationMismatchFallsBackToMount() {
   eq(textOf("num"), "6", "fallback mount remains interactive");
 }
 
+function assertConditionalSiblingPropsCleanup() {
+  resetApp();
+  const showNotice = signal(false);
+  const App = () => html.div({ id: "host" }, () => {
+    if (showNotice()) {
+      html.div(
+        { class: "alert alert-ok", style: { color: "red", marginTop: 4 } },
+        "notice"
+      );
+    }
+    html.div({ id: "view" }, "view");
+  });
+  const root = createRoot("#app").render(App);
+  const initialView = document.getElementById("view");
+  eq(initialView.className, "", "initial view has no stale class");
+  eq(initialView.getAttribute("style") === null || initialView.getAttribute("style") === "", true, "initial view has no stale style");
+
+  showNotice.set(true);
+  flushSync();
+  eq(document.getElementById("view").className, "", "view created after notice has no stale class");
+  eq(document.querySelector(".alert-ok") !== null, true, "notice rendered");
+
+  showNotice.set(false);
+  flushSync();
+  const viewAfter = document.getElementById("view");
+  eq(viewAfter.className, "", "reused conditional sibling class cleared");
+  eq(viewAfter.getAttribute("style") === null || viewAfter.getAttribute("style") === "", true, "reused conditional sibling style cleared");
+  eq(viewAfter.textContent, "view");
+  root.unmount();
+}
+
 function assertCsrMount() {
   document.__reset("/", "", "");
   const app = document.createElement("div");
@@ -471,6 +502,7 @@ try {
   assertRouterAndNavigation();
   assertHydrationReusesDomAndState();
   assertHydrationMismatchFallsBackToMount();
+  assertConditionalSiblingPropsCleanup();
   assertCsrMount();
   globalThis.__tessera_test_result = "ok";
 } catch (err) {
