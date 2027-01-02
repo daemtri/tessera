@@ -91,7 +91,7 @@ async fn handle_inner(
     }
 
     if wants_https_redirect(&req)
-        && let Some(base) = resolve_https_base(&state, &host)
+        && let Some(base) = resolve_https_base(&state, &host, path)
     {
         let status = if matches!(method, Method::GET | Method::HEAD) {
             StatusCode::MOVED_PERMANENTLY
@@ -105,8 +105,14 @@ async fn handle_inner(
         }
         let site = state
             .registry
-            .resolve(&host)
-            .map(|slot| slot.config.id.clone())
+            .resolve_request(&host, path)
+            .map(|matched| matched.slot.config.id.clone())
+            .or_else(|| {
+                state
+                    .registry
+                    .resolve(&host)
+                    .map(|slot| slot.config.id.clone())
+            })
             .unwrap_or_else(|| "-".into());
         return (resp, site);
     }
@@ -116,7 +122,7 @@ async fn handle_inner(
         let _ = tokio::task::spawn_blocking(move || registry.maybe_rescan()).await;
     }
 
-    let Some(slot) = state.registry.resolve(&host) else {
+    let Some(route) = state.registry.resolve_request(&host, path) else {
         let resp = if is_api {
             api_error(StatusCode::NOT_FOUND, "接口不存在")
         } else {
@@ -124,8 +130,30 @@ async fn handle_inner(
         };
         return (resp, "-".into());
     };
-    let site = slot.config.id.clone();
-    let Some(runtime) = slot.runtime.clone() else {
+    let site = route.slot.config.id.clone();
+    if route.needs_trailing_slash {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::PERMANENT_REDIRECT;
+        if let Ok(location) = HeaderValue::from_str(&trailing_slash_target(&route.mount_path, &uri))
+        {
+            resp.headers_mut().insert(header::LOCATION, location);
+        }
+        return (resp, site);
+    }
+    let internal_path = if route.mount_path == "/" {
+        path.to_string()
+    } else {
+        path[route.mount_path.len()..].to_string()
+    };
+    let Some(internal_uri) = internal_uri(&uri, &internal_path) else {
+        let resp = if is_api {
+            api_error(StatusCode::BAD_REQUEST, "请求无效")
+        } else {
+            text_error(StatusCode::BAD_REQUEST, "Bad Request")
+        };
+        return (resp, site);
+    };
+    let Some(runtime) = route.slot.runtime.clone() else {
         let resp = if is_api {
             api_error(StatusCode::SERVICE_UNAVAILABLE, "服务不可用")
         } else {
@@ -138,9 +166,11 @@ async fn handle_inner(
         return (unavailable(is_api), site);
     }
     if let Some(table) = runtime.proxy_table()
-        && let Some(route) = table.match_request(&method, uri.path())
+        && let Some(route) = table.match_request(&method, &internal_path)
     {
-        return (route.handle(req, peer_ip).await, site);
+        let mut proxy_req = req;
+        *proxy_req.uri_mut() = internal_uri.clone();
+        return (route.handle(proxy_req, peer_ip).await, site);
     }
     if let Some(length) = content_length(&req)
         && length > MAX_REQUEST_BODY as u64
@@ -165,7 +195,7 @@ async fn handle_inner(
 
     let runtime_req = RuntimeRequest {
         method: parts.method,
-        uri: parts.uri,
+        uri: internal_uri,
         host,
         headers: parts.headers,
         body,
@@ -302,19 +332,48 @@ fn wants_https_redirect(req: &Request) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_https_base(state: &HostState, host: &str) -> Option<String> {
+fn resolve_https_base(state: &HostState, host: &str, path: &str) -> Option<String> {
     if let Some(base) = state.config.base_url.as_deref() {
         let base = base.trim();
         if base.to_ascii_lowercase().starts_with("https://") {
             return Some(base.trim_end_matches('/').to_string());
         }
     }
-    let slot = state.registry.resolve(host)?;
-    let base = slot.config.base_url.trim();
-    if base.to_ascii_lowercase().starts_with("https://") {
-        Some(base.trim_end_matches('/').to_string())
-    } else {
-        None
+    let slot = state
+        .registry
+        .resolve_request(host, path)
+        .map(|matched| matched.slot)
+        .or_else(|| state.registry.resolve(host))?;
+    https_origin(&slot.config.base_url)
+}
+
+fn https_origin(base: &str) -> Option<String> {
+    let trimmed = base.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("https://") {
+        return None;
+    }
+    let rest = &trimmed["https://".len()..];
+    let end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(trimmed[.."https://".len() + end].to_string())
+}
+
+fn internal_uri(uri: &Uri, internal_path: &str) -> Option<Uri> {
+    let target = match uri.query() {
+        Some(query) => format!("{internal_path}?{query}"),
+        None => internal_path.to_string(),
+    };
+    target.parse().ok()
+}
+
+fn trailing_slash_target(mount_path: &str, uri: &Uri) -> String {
+    match uri.query() {
+        Some(query) if !query.is_empty() => format!("{mount_path}/?{query}"),
+        _ => format!("{mount_path}/"),
     }
 }
 

@@ -128,7 +128,6 @@ struct PathRoute {
 
 type RouteMap = HashMap<String, Vec<PathRoute>>;
 
-#[allow(dead_code)]
 pub(crate) struct RouteMatch {
     pub slot: Arc<SiteSlot>,
     pub mount_path: String,
@@ -408,7 +407,6 @@ impl SiteRegistry {
         state.default_slot.clone()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn resolve_request(&self, host: &str, path: &str) -> Option<RouteMatch> {
         let state = read_lock(&self.state);
         if !host.is_empty() {
@@ -1136,7 +1134,6 @@ fn sort_routes(routes: &mut RouteMap) {
     }
 }
 
-#[allow(dead_code)]
 fn find_route(routes: &[PathRoute], path: &str) -> Option<RouteMatch> {
     routes.iter().find_map(|route| {
         let matches = route.path == "/"
