@@ -55,6 +55,7 @@ impl Drop for ReloadWatcher {
     }
 }
 
+#[derive(Debug)]
 enum ReloadMessage {
     Site(String),
     Rescan,
@@ -192,7 +193,13 @@ fn classify_event(sites_root: &Path, event: &Event) -> Vec<ReloadMessage> {
                 let second = second.as_os_str().to_string_lossy();
                 let relevant = matches!(
                     second.as_ref(),
-                    "site.toml" | "index.js" | "index.wasm" | "lib" | "templates" | "public"
+                    "site.toml"
+                        | "index.js"
+                        | "index.wasm"
+                        | "lib"
+                        | "templates"
+                        | "public"
+                        | "frontend"
                 );
                 if relevant {
                     messages.push(ReloadMessage::Site(site_name.to_string()));
@@ -201,4 +208,33 @@ fn classify_event(sites_root: &Path, event: &Event) -> Vec<ReloadMessage> {
         }
     }
     messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{ModifyKind, RemoveKind};
+
+    #[test]
+    fn frontend_changes_trigger_site_reload() {
+        let root = Path::new("/sites");
+        let event = Event {
+            kind: EventKind::Modify(ModifyKind::Any),
+            paths: vec![root.join("demo/frontend/components/card.js")],
+            attrs: Default::default(),
+        };
+        let messages = classify_event(root, &event);
+        assert!(
+            matches!(messages.as_slice(), [ReloadMessage::Site(site)] if site == "demo"),
+            "{messages:?}"
+        );
+
+        let removed = Event {
+            kind: EventKind::Remove(RemoveKind::Any),
+            paths: vec![root.join("demo/frontend/index.js")],
+            attrs: Default::default(),
+        };
+        let messages = classify_event(root, &removed);
+        assert!(matches!(messages.as_slice(), [ReloadMessage::Site(site)] if site == "demo"));
+    }
 }

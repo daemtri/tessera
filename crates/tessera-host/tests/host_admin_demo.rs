@@ -318,17 +318,37 @@ async fn demo_admin_site_files_are_normal_site_assets() {
     for relative in [
         "site.toml.example",
         "index.js",
-        "templates/login.html",
-        "templates/index.html",
-        "public/admin.css",
-        "public/api.js",
-        "public/sites.js",
-        "public/files.js",
-        "public/admin.js",
+        "frontend/index.js",
+        "frontend/index.css",
+        "frontend/lib/api.js",
+        "frontend/lib/icons.js",
+        "frontend/lib/highlight.js",
+        "frontend/lib/login.js",
+        "frontend/lib/shell.js",
+        "frontend/lib/sites.js",
+        "frontend/lib/config.js",
+        "frontend/lib/files.js",
     ] {
         let path = source.join(relative);
         assert!(path.is_file(), "missing example file: {}", path.display());
     }
+    let server_source = std::fs::read_to_string(source.join("index.js")).unwrap();
+    assert!(
+        server_source.contains("import sites from \"sites\";")
+            && server_source.contains("import crypto from \"crypto\";")
+            && server_source.contains("ctx.page(")
+            && !server_source.contains("ctx.render("),
+        "admin example server entry must use ESM modules and the frontend ctx.page pipeline"
+    );
+    let frontend_source = std::fs::read_to_string(source.join("frontend/index.js")).unwrap();
+    assert!(
+        frontend_source.contains("from \"tessera\"")
+            && frontend_source.contains("router(routes")
+            && frontend_source.contains("./lib/files.js"),
+        "admin example frontend must use the declarative tessera UI runtime"
+    );
+    assert!(!source.join("templates").exists());
+    assert!(!source.join("public").exists());
 
     let example_toml = std::fs::read_to_string(source.join("site.toml.example")).unwrap();
     let config = tessera_config::parse_site_config(
@@ -373,7 +393,7 @@ async fn demo_admin_site_without_grant_fails_to_load() {
     assert_eq!(snapshot_tree(&site_dir), before);
 
     // Static validation (`tessera check --site` equivalent) still passes: it
-    // does not execute `require("sites")`.
+    // validates the ESM module graph and frontend sources without executing site code.
     let loaded = tessera_config::load_site_config(&site_dir).expect("static config check");
     assert_eq!(loaded.entry, tessera_config::SiteEntryKind::Js);
     tessera_template::TemplateSet::load(&site_dir).expect("static template check");
@@ -940,13 +960,28 @@ fn assert_no_inline_scripts(html: &str) {
             .find('>')
             .unwrap_or_else(|| panic!("unterminated script tag in: {html}"));
         let tag = &after[..end];
+        let non_executable =
+            tag.contains("type=\"importmap\"") || tag.contains("type=\"application/json\"");
         assert!(
-            tag.contains("src="),
-            "script tag must have src= (no inline scripts): {tag}"
+            tag.contains("src=") || non_executable,
+            "script tag must have src= or be non-executable data: {tag}"
         );
         rest = &after[end + 1..];
     }
     assert!(count > 0, "page must load its scripts: {html}");
+}
+
+fn extract_frontend_prefix(html: &str) -> String {
+    let marker = "/_tessera/frontend/";
+    let start = html
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing frontend asset prefix in {html}"))
+        + marker.len();
+    let rest = &html[start..];
+    let end = rest
+        .find('/')
+        .unwrap_or_else(|| panic!("missing frontend asset version in {html}"));
+    format!("{marker}{}", &rest[..end])
 }
 
 #[tokio::test]
@@ -976,73 +1011,191 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
             "login page missing {needle}: {login_html}"
         );
     }
-    assert!(
-        !login_html.contains("<script"),
-        "login page must not inline scripts: {login_html}"
-    );
+    assert_no_inline_scripts(&login_html);
     assert!(
         !login_html.contains("<style") && !login_html.contains("style="),
         "login page must not inline styles: {login_html}"
     );
+    assert!(
+        login_html.contains("class=\"login-stage\""),
+        "login page must be SSR rendered by the declarative UI: {login_html}"
+    );
+    let login_prefix = extract_frontend_prefix(&login_html);
+    assert!(
+        login_html.contains(&format!("{login_prefix}/style.css"))
+            && login_html.contains(&format!("{login_prefix}/runtime.js"))
+            && login_html.contains(&format!("{login_prefix}/boot.js")),
+        "login page shell missing versioned frontend assets: {login_html}"
+    );
 
-    let css = get(&app, ADMIN_HOST, "/assets/admin.css", &[]).await;
+    let css = get(&app, ADMIN_HOST, &format!("{login_prefix}/style.css"), &[]).await;
     assert_eq!(css.status, StatusCode::OK);
     let content_type = css.header("content-type").unwrap_or_default();
     assert!(
         content_type.contains("text/css"),
-        "admin.css content-type should be text/css, got {content_type}"
+        "style.css content-type should be text/css, got {content_type}"
+    );
+    let css_source = css.text();
+    assert!(
+        css_source.contains(".login-card") && css_source.contains(".editor-textarea"),
+        "style.css missing admin UI styles"
     );
 
     let cookie = login(&app, ADMIN_HOST, ADMIN_PASSWORD).await;
     let page = get(&app, ADMIN_HOST, "/", &[("cookie", &cookie)]).await;
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
-    for asset in [
-        "/assets/admin.css",
-        "/assets/api.js",
-        "/assets/sites.js",
-        "/assets/files.js",
-        "/assets/admin.js",
-    ] {
-        assert!(html.contains(asset), "index page missing {asset}: {html}");
-    }
-    assert!(
-        html.contains("/assets/admin.css?v=12")
-            && html.contains("/assets/sites.js?v=10")
-            && html.contains("/assets/files.js?v=10")
-            && html.contains("/assets/admin.js?v=9"),
-        "index page must cache-bust updated admin assets: {html}"
+    let prefix = extract_frontend_prefix(&html);
+    assert_eq!(
+        prefix, login_prefix,
+        "frontend bundle version must be stable"
     );
+    for asset in [
+        format!("{prefix}/style.css"),
+        format!("{prefix}/runtime.js"),
+        format!("{prefix}/boot.js"),
+    ] {
+        assert!(html.contains(&asset), "index page missing {asset}: {html}");
+    }
+    for (path, needle) in [
+        ("/sites/demo/config", "站点配置：demo"),
+        ("/sites/demo/files", "源码管理"),
+    ] {
+        let deep = get(&app, ADMIN_HOST, path, &[("cookie", &cookie)]).await;
+        assert_eq!(deep.status, StatusCode::OK, "deep link {path} should SSR");
+        let deep_html = deep.text();
+        assert!(
+            deep_html.contains(needle),
+            "deep link {path} missing {needle}: {deep_html}"
+        );
+        assert_no_inline_scripts(&deep_html);
+        if path.ends_with("/files") {
+            for files_needle in [
+                "code-workbench",
+                "file-tree",
+                "editor-tabs",
+                "find-bar",
+                "code-gutter",
+                "code-highlight",
+                "editor-statusbar",
+                "drawer-backdrop",
+                "upload-files-input",
+                "upload-dir-input",
+                "upload-target-dir-input",
+                "upload-delete-path",
+                "待上传文件",
+                "随本次上传删除已有文件（可选）",
+                "加入删除队列",
+                "开始上传",
+                "中止上传",
+                "清空队列",
+                "查找 / 替换",
+                "区分大小写",
+                "全部替换",
+                "binary-panel",
+            ] {
+                assert!(
+                    deep_html.contains(files_needle),
+                    "files SSR page missing {files_needle}"
+                );
+            }
+            assert!(
+                deep_html.contains("<svg"),
+                "admin shell should render declarative SVG icons"
+            );
+        }
+    }
+    let unauth_deep = get(&app, ADMIN_HOST, "/sites/demo/files", &[]).await;
+    assert_eq!(unauth_deep.status, StatusCode::SEE_OTHER);
+    assert_eq!(unauth_deep.header("location").as_deref(), Some("/login"));
     assert_no_inline_scripts(&html);
     assert!(
         !html.contains("<style") && !html.contains("style="),
         "index page must not inline styles: {html}"
     );
+    assert!(
+        html.contains("class=\"shell\"") && html.contains("站点管理"),
+        "index page should SSR the declarative admin shell: {html}"
+    );
+    assert!(
+        !html.contains("/assets/"),
+        "legacy static admin assets must not be referenced: {html}"
+    );
 
-    let api_js = get(&app, ADMIN_HOST, "/assets/api.js", &[]).await;
+    let runtime = get(&app, ADMIN_HOST, &format!("{prefix}/runtime.js"), &[]).await;
+    assert_eq!(runtime.status, StatusCode::OK);
+    let runtime_source = runtime.text();
+    assert!(
+        runtime_source.contains("export function signal")
+            && runtime_source.contains("export const html")
+            && runtime_source.contains("export function router"),
+        "frontend runtime missing declarative APIs"
+    );
+
+    let boot = get(&app, ADMIN_HOST, &format!("{prefix}/boot.js"), &[]).await;
+    assert_eq!(boot.status, StatusCode::OK);
+    assert!(boot.text().contains("start(App)"));
+
+    let api_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/lib/api.js"), &[]).await;
     assert_eq!(api_js.status, StatusCode::OK);
     let api_source = api_js.text();
     assert!(
         api_source.contains("X-Tessera-Admin") && api_source.contains("fetch("),
-        "api.js must set admin header and call fetch: {api_source}"
+        "api module must set admin header and call fetch: {api_source}"
     );
 
-    let sites_js = get(&app, ADMIN_HOST, "/assets/sites.js", &[]).await;
+    let sites_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/lib/sites.js"), &[]).await;
     assert_eq!(sites_js.status, StatusCode::OK);
     let sites_source = sites_js.text();
     for needle in [
         "/api/sites/create",
+        "sites-page-header",
+        "sites-panel",
+        "metric-bar",
+        "list-search-input",
+        "copyText",
+        "copy-button",
+        "skeleton-table",
+        "inline-error",
+        "new-site-id",
+        "new-site-base-url",
+        "new-site-timeout",
+        "new-site-default",
+        "new-site-settings",
+        "domains（host / path / certificate）",
+        "settings（JSON 对象）",
+        "domain-path",
+        "path !== \"/\"",
+        "parseSettings",
+        "useSignal",
+        "html.table",
+    ] {
+        assert!(
+            sites_source.contains(needle),
+            "sites module missing {needle}"
+        );
+    }
+
+    let config_js = get(
+        &app,
+        ADMIN_HOST,
+        &format!("{prefix}/src/lib/config.js"),
+        &[],
+    )
+    .await;
+    assert_eq!(config_js.status, StatusCode::OK);
+    let config_source = config_js.text();
+    for needle in [
         "/api/site/config",
         "/api/site/config/raw",
         "/api/site/delete",
-        "domain-path",
-        "host / path / certificate",
-        "path: path",
-        "path !== \"/\"",
-        "sites-panel",
-        "metric-bar",
-        "copyText",
-        "list-search-input",
+        "useSignal",
+        "html.textarea",
+        "expected_revision",
+        "confirm_id",
+        "config-raw-toml",
+        "delete-confirm-id",
+        "createDomainsEditor",
         "createCertificatesEditor",
         "createDatabasesEditor",
         "createWasmEditor",
@@ -1052,19 +1205,40 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
         "schedule_interval",
         "shared_kv",
         "site:public",
+        "wasm-shared-kv-enabled",
+        "config-subsection",
+        "dns-01",
+        "aliyun-alb",
+        "tiny-lfu",
+        "config-settings",
+        "配置已保存",
+        "原始配置已保存",
     ] {
         assert!(
-            sites_source.contains(needle),
-            "sites.js missing {needle}: {sites_source}"
+            config_source.contains(needle),
+            "config module missing {needle}"
         );
     }
 
-    let admin_js = get(&app, ADMIN_HOST, "/assets/admin.js", &[]).await;
-    assert_eq!(admin_js.status, StatusCode::OK);
-    let admin_source = admin_js.text();
+    let shell_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/lib/shell.js"), &[]).await;
+    assert_eq!(shell_js.status, StatusCode::OK);
+    let shell_source = shell_js.text();
     assert!(
-        admin_source.contains("hashchange") && admin_source.contains("#/sites"),
-        "admin.js must route hash changes for #/sites: {admin_source}"
+        shell_source.contains("/logout")
+            && shell_source.contains("link(")
+            && shell_source.contains("sidebar-context"),
+        "shell module missing navigation/logout behavior: {shell_source}"
+    );
+
+    let index_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/index.js"), &[]).await;
+    assert_eq!(index_js.status, StatusCode::OK);
+    let index_source = index_js.text();
+    assert!(
+        index_source.contains("router(routes")
+            && index_source.contains("\"/login\"")
+            && index_source.contains("\"/sites/:id/config\"")
+            && index_source.contains("\"/sites/:id/files\""),
+        "frontend entry must route declarative admin pages: {index_source}"
     );
 
     let create_body = json!({
@@ -1132,15 +1306,25 @@ async fn admin_file_manager_assets_cover_upload_contract() {
     .unwrap();
     let app = host.router();
 
-    let files_js = get(&app, ADMIN_HOST, "/assets/files.js", &[]).await;
+    let login_page = get(&app, ADMIN_HOST, "/login", &[]).await;
+    assert_eq!(login_page.status, StatusCode::OK);
+    let prefix = extract_frontend_prefix(&login_page.text());
+
+    let files_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/lib/files.js"), &[]).await;
     assert_eq!(files_js.status, StatusCode::OK);
     let files_source = files_js.text();
     for needle in [
         "/api/files",
+        "/api/file?site_id=",
         "/api/file/save",
+        "/api/file/delete",
         "/api/upload/begin",
+        "/api/upload/add-file",
         "/api/upload/chunk",
+        "/api/upload/finish-file",
+        "/api/upload/delete-path",
         "/api/upload/commit",
+        "/api/upload/abort",
         "512 * 1024",
         "file.slice",
         "btoa",
@@ -1151,28 +1335,100 @@ async fn admin_file_manager_assets_cover_upload_contract() {
         "highlightCode",
         "editor-tab",
         "Ctrl+S",
+        "Ctrl+F",
+        "Ctrl+P",
+        "beforeunload",
+        "deleteEnabled",
+        "state.deleteEnabled",
+        "expected_sha256",
+        "formatBytes",
+        "useSignal",
+        "html.textarea",
+        "upload-files-input",
+        "upload-dir-input",
+        "upload-target-dir-input",
+        "upload-delete-path",
+        "delete-queue",
+        "upload-row",
+        "binary-panel",
+        "gutter-line",
+        "key-hint",
+        "editor-notice",
+        "window.TesseraAdminFiles",
+        "processDelete",
+        "abortUpload",
+        "findMatches",
     ] {
         assert!(
             files_source.contains(needle),
-            "files.js missing {needle}: {files_source}"
+            "files module missing {needle}"
         );
     }
     assert!(
-        files_source.contains("deleteEnabled")
+        files_source.contains("state.deleteEnabled")
             && !files_source.contains(
                 "deleteButton.disabled = state.selectedPath === null || state.currentSha === null"
             ),
-        "files.js must gate delete on explicit deletability, not currentSha, so binary files stay deletable"
+        "files module must gate delete on explicit deletability, not currentSha so binary files stay deletable"
     );
 
-    let admin_js = get(&app, ADMIN_HOST, "/assets/admin.js", &[]).await;
-    assert_eq!(admin_js.status, StatusCode::OK);
-    let admin_source = admin_js.text();
+    let highlight_js = get(
+        &app,
+        ADMIN_HOST,
+        &format!("{prefix}/src/lib/highlight.js"),
+        &[],
+    )
+    .await;
+    assert_eq!(highlight_js.status, StatusCode::OK);
+    let highlight_source = highlight_js.text();
+    for needle in [
+        "highlightCode",
+        "highlightJs",
+        "highlightToml",
+        "highlightHtml",
+        "highlightCss",
+        "highlightMarkdown",
+        "tok-com",
+        "tok-str",
+        "tok-num",
+        "tok-kw",
+        "tok-key",
+    ] {
+        assert!(
+            highlight_source.contains(needle),
+            "highlight module missing {needle}"
+        );
+    }
+
+    let icons_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/lib/icons.js"), &[]).await;
+    assert_eq!(icons_js.status, StatusCode::OK);
+    let icons_source = icons_js.text();
+    for needle in ["brandMark", "viewBox", "folderOpen", "keyboard", "trash"] {
+        assert!(
+            icons_source.contains(needle),
+            "icons module missing {needle}"
+        );
+    }
+
+    let shell_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/lib/shell.js"), &[]).await;
+    assert_eq!(shell_js.status, StatusCode::OK);
+    let shell_source = shell_js.text();
     assert!(
-        admin_source.contains("TesseraAdminFiles.render")
-            && admin_source.contains("files")
-            && admin_source.contains("#\\/sites\\/"),
-        "admin.js must route #/sites/<id>/files to TesseraAdminFiles.render: {admin_source}"
+        shell_source.contains("link(")
+            && shell_source.contains("/logout")
+            && shell_source.contains("/config")
+            && shell_source.contains("/files"),
+        "shell module must route to config and files pages: {shell_source}"
+    );
+
+    let index_js = get(&app, ADMIN_HOST, &format!("{prefix}/src/index.js"), &[]).await;
+    assert_eq!(index_js.status, StatusCode::OK);
+    let index_source = index_js.text();
+    assert!(
+        index_source.contains("FilesPage")
+            && index_source.contains("\"/sites/:id/files\"")
+            && index_source.contains("html(Component, props)"),
+        "frontend entry must route /sites/:id/files to the declarative FilesPage: {index_source}"
     );
 
     let cookie = login(&app, ADMIN_HOST, ADMIN_PASSWORD).await;

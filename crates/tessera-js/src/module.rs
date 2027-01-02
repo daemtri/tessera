@@ -404,6 +404,13 @@ pub(crate) fn native_resolve_module(
     }
     let (path, source) = resolve_module(&root, &base_dir, &spec)
         .map_err(|message| boa_engine::JsNativeError::error().with_message(message))?;
+    if crate::esm::is_esm_source(&source, context) {
+        return Err(boa_engine::JsNativeError::error()
+            .with_message(format!(
+                "require cannot load ES module: {spec} (use import instead)"
+            ))
+            .into());
+    }
     let dir = path
         .parent()
         .ok_or_else(|| {
