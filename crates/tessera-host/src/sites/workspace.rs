@@ -134,6 +134,7 @@ impl SitesWorkspace {
                 .iter()
                 .map(|domain| DomainDraft {
                     host: domain.host.clone(),
+                    path: Some(domain.path.clone()),
                     certificate: domain.certificate.clone(),
                 })
                 .collect(),
@@ -1023,6 +1024,7 @@ fn domains_json(domains: &[DomainConfig]) -> Value {
             .map(|domain| {
                 json!({
                     "host": &domain.host,
+                    "path": &domain.path,
                     "certificate": &domain.certificate,
                 })
             })
@@ -1084,6 +1086,7 @@ mod tests {
                 .iter()
                 .map(|host| DomainDraft {
                     host: host.to_string(),
+                    path: None,
                     certificate: None,
                 })
                 .collect(),
@@ -1507,10 +1510,12 @@ title = "before"
             domains: vec![
                 DomainDraft {
                     host: "app.example.com".to_string(),
+                    path: None,
                     certificate: Some("web".to_string()),
                 },
                 DomainDraft {
                     host: "www.app.example.com".to_string(),
+                    path: None,
                     certificate: Some("web".to_string()),
                 },
             ],
@@ -1568,6 +1573,102 @@ title = "before"
         assert_eq!(
             std::fs::read(site_dir.join("site.toml")).unwrap(),
             config_toml.as_bytes()
+        );
+    }
+
+    #[test]
+    fn workspace_preserves_domain_path_on_get_and_update() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        let site_dir = sites_root.join("inkos");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(
+            site_dir.join("site.toml"),
+            "base_url = \"https://example.com/inkos\"\n[[domains]]\nhost = \"example.com\"\npath = \"/inkos\"\n",
+        )
+        .unwrap();
+        std::fs::write(site_dir.join("index.js"), INDEX_JS).unwrap();
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        let list = workspace.list_sites().unwrap();
+        assert_eq!(list["sites"][0]["domains"][0]["path"], "/inkos");
+
+        let get = workspace.sites_get("inkos").unwrap();
+        assert_eq!(get["draft"]["domains"][0]["host"], "example.com");
+        assert_eq!(get["draft"]["domains"][0]["path"], "/inkos");
+        let revision = get["revision"].as_str().unwrap().to_string();
+
+        let update: SiteDraft = serde_json::from_value(json!({
+            "base_url": "https://example.com/inkos",
+            "default": false,
+            "domains": [{"host": "example.com", "path": "/inkos"}],
+            "settings": {"title": "kept"},
+        }))
+        .unwrap();
+        workspace
+            .sites_update_config("inkos", update, &revision)
+            .unwrap();
+
+        let config_toml = std::fs::read_to_string(site_dir.join("site.toml")).unwrap();
+        assert!(config_toml.contains("path = \"/inkos\""), "{config_toml}");
+        let loaded = load_site_config(&site_dir).unwrap();
+        assert_eq!(loaded.config.domains[0].host, "example.com");
+        assert_eq!(loaded.config.domains[0].path, "/inkos");
+        assert_eq!(
+            workspace.sites_get("inkos").unwrap()["draft"]["domains"][0]["path"],
+            "/inkos"
+        );
+
+        let root_site = sites_root.join("root");
+        std::fs::create_dir_all(&root_site).unwrap();
+        std::fs::write(
+            root_site.join("site.toml"),
+            "base_url = \"https://example.com\"\n[[domains]]\nhost = \"example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(root_site.join("index.js"), INDEX_JS).unwrap();
+        let root_get = workspace.sites_get("root").unwrap();
+        assert_eq!(root_get["draft"]["domains"][0]["path"], "/");
+        let root_revision = root_get["revision"].as_str().unwrap().to_string();
+
+        // Old clients that omit path deserialize as None (root) and omit it on write.
+        let legacy: SiteDraft = serde_json::from_value(json!({
+            "base_url": "https://example.com",
+            "default": false,
+            "domains": [{"host": "example.com"}],
+        }))
+        .unwrap();
+        assert!(
+            serde_json::to_value(&legacy).unwrap()["domains"][0]["path"].is_null(),
+            "omitted path must deserialize as None"
+        );
+        let updated = workspace
+            .sites_update_config("root", legacy, &root_revision)
+            .unwrap();
+        let root_toml = std::fs::read_to_string(root_site.join("site.toml")).unwrap();
+        assert!(!root_toml.contains("path ="), "{root_toml}");
+        assert_eq!(
+            load_site_config(&root_site).unwrap().config.domains[0].path,
+            "/"
+        );
+
+        // Explicit root path "/" is also omitted from site.toml.
+        let revision = updated["revision"].as_str().unwrap().to_string();
+        let explicit_root: SiteDraft = serde_json::from_value(json!({
+            "base_url": "https://example.com",
+            "default": false,
+            "domains": [{"host": "example.com", "path": "/"}],
+        }))
+        .unwrap();
+        workspace
+            .sites_update_config("root", explicit_root, &revision)
+            .unwrap();
+        let root_toml = std::fs::read_to_string(root_site.join("site.toml")).unwrap();
+        assert!(!root_toml.contains("path ="), "{root_toml}");
+        assert_eq!(
+            load_site_config(&root_site).unwrap().config.domains[0].path,
+            "/"
         );
     }
 
@@ -1865,6 +1966,7 @@ title = "before"
                     runtime_timeout: None,
                     domains: vec![DomainDraft {
                         host: "app.example.com".to_string(),
+                        path: None,
                         certificate: None,
                     }],
                     settings: serde_json::from_value(json!({ "title": title })).unwrap(),

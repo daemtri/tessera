@@ -22,6 +22,8 @@ pub(crate) struct SiteDraft {
 pub(crate) struct DomainDraft {
     pub(crate) host: String,
     #[serde(default)]
+    pub(crate) path: Option<String>,
+    #[serde(default)]
     pub(crate) certificate: Option<String>,
 }
 
@@ -79,6 +81,11 @@ pub(crate) fn draft_to_toml(
         .map(|domain| {
             let mut table = toml::Table::new();
             table.insert("host".to_string(), toml::Value::String(domain.host.clone()));
+            if let Some(path) = &domain.path
+                && path != "/"
+            {
+                table.insert("path".to_string(), toml::Value::String(path.clone()));
+            }
             if let Some(certificate) = &domain.certificate {
                 table.insert(
                     "certificate".to_string(),

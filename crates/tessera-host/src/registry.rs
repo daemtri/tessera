@@ -440,6 +440,8 @@ impl SiteRegistry {
                 if !matches!(cert.deploy, tessera_config::DeployConfig::Local) {
                     continue;
                 }
+                // Certificate ownership is host-level: mount paths do not
+                // participate, so path-mounted sites share one local cert.
                 let patterns = slot
                     .config
                     .domains

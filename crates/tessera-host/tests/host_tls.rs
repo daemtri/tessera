@@ -235,6 +235,154 @@ async fn https_serves_local_cert_for_dns01_and_http01_sites() {
 }
 
 #[tokio::test]
+async fn https_shares_local_certificate_across_path_sites() {
+    let root = tempfile::tempdir().unwrap();
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nadmin-tls-ok",
+            )
+            .await
+            .unwrap();
+    });
+    let admin = root.path().join("sites").join("admin");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(
+        admin.join("site.toml"),
+        r#"base_url = "https://example.com/admin"
+[[domains]]
+host = "example.com"
+path = "/admin"
+certificate = "web"
+[certificates.web]
+zone = "example.com"
+[certificates.web.dns]
+type = "aliyun"
+[certificates.web.deploy]
+driver = "local"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        admin.join("index.js"),
+        format!("app.proxy(\"/api/healthz\", {{ upstreams: [\"http://{upstream_addr}\"] }});"),
+    )
+    .unwrap();
+    let cert = write_local_cert(
+        &root
+            .path()
+            .join("data")
+            .join("certs")
+            .join("admin")
+            .join("web"),
+        &["example.com"],
+    );
+
+    let inkos = root.path().join("sites").join("inkos");
+    std::fs::create_dir_all(&inkos).unwrap();
+    std::fs::write(
+        inkos.join("site.toml"),
+        r#"base_url = "https://example.com/inkos"
+[[domains]]
+host = "example.com"
+path = "/inkos"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        inkos.join("index.js"),
+        "app.get(\"/hello\", function (ctx) { return ctx.text(200, \"inkos-tls-ok:\" + ctx.path); });",
+    )
+    .unwrap();
+
+    let https_addr = free_addr();
+    let config = host_config(root.path(), free_addr(), https_addr, None);
+    let host = tessera_host::build_host(config).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        host.serve(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    wait_ready(https_addr).await;
+
+    for (path, marker) in [
+        ("/admin/api/healthz", "admin-tls-ok"),
+        ("/inkos/hello", "inkos-tls-ok:/hello"),
+    ] {
+        let (mut tls, leaf, alpn) = connect(https_addr, "example.com", &[b"http/1.1"])
+            .await
+            .unwrap_or_else(|err| panic!("{path}: {err}"));
+        assert_eq!(leaf, cert, "{path} certificate mismatch");
+        assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
+        let response = http_get(&mut tls, "example.com", path).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        assert!(response.contains(marker), "{path}: {response}");
+    }
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    upstream_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn https_fails_handshake_for_mounted_site_without_certificate() {
+    let root = tempfile::tempdir().unwrap();
+    let inkos = root.path().join("sites").join("inkos");
+    std::fs::create_dir_all(&inkos).unwrap();
+    std::fs::write(
+        inkos.join("site.toml"),
+        r#"base_url = "https://example.com/inkos"
+[[domains]]
+host = "example.com"
+path = "/inkos"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        inkos.join("index.js"),
+        "app.get(\"/\", function () { return \"inkos\"; });",
+    )
+    .unwrap();
+
+    let https_addr = free_addr();
+    let config = host_config(root.path(), free_addr(), https_addr, None);
+    let host = tessera_host::build_host(config).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        host.serve(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    wait_ready(https_addr).await;
+
+    assert!(
+        connect(https_addr, "example.com", &[b"http/1.1"])
+            .await
+            .is_err(),
+        "mounted site without local certificate must fail handshake"
+    );
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn https_shutdown_waits_for_inflight_request() {
     let root = tempfile::tempdir().unwrap();
     let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

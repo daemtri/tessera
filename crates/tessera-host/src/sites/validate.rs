@@ -276,11 +276,9 @@ fn check_cross_site_conflicts(
             return Err(validation_failed("已有其他站点设置了 default = true"));
         }
         for domain in &candidate.domains {
-            if other
-                .domains
-                .iter()
-                .any(|existing| domain_conflict(&domain.host, &existing.host))
-            {
+            if other.domains.iter().any(|existing| {
+                domain_conflict(&domain.host, &existing.host) && domain.path == existing.path
+            }) {
                 return Err(validation_failed("站点域名与其他站点冲突"));
             }
         }
