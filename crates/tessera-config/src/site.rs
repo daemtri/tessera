@@ -474,9 +474,10 @@ pub fn parse_site_config(
             certificate,
         });
     }
-    if !domains.iter().any(|domain| {
-        domain_covers_host(&domain.host, &base_host) && domain.path == base_path
-    }) {
+    if !domains
+        .iter()
+        .any(|domain| domain_covers_host(&domain.host, &base_host) && domain.path == base_path)
+    {
         return Err(ConfigError::invalid(
             "base_url",
             "base_url 的主机或路径不在 domains 中",

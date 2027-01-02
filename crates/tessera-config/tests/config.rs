@@ -580,7 +580,8 @@ path = "/a"
     let err = parse_site_config("demo", mismatched, SiteEntryKind::Js).unwrap_err();
     assert!(err.to_string().contains("base_url"), "{err}");
 
-    let root = "base_url = \"https://example.com\"\n[[domains]]\nhost = \"example.com\"\npath = \"/\"\n";
+    let root =
+        "base_url = \"https://example.com\"\n[[domains]]\nhost = \"example.com\"\npath = \"/\"\n";
     assert!(parse_site_config("demo", root, SiteEntryKind::Js).is_ok());
 
     let wildcard = "base_url = \"https://wild.example.com/a\"\n[[domains]]\nhost = \"*.example.com\"\npath = \"/a\"\n";

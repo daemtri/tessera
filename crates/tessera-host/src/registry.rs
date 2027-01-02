@@ -1132,7 +1132,7 @@ fn route_exists(routes: &RouteMap, host: &str, path: &str) -> bool {
 
 fn sort_routes(routes: &mut RouteMap) {
     for entries in routes.values_mut() {
-        entries.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        entries.sort_by_key(|route| std::cmp::Reverse(route.path.len()));
     }
 }
 

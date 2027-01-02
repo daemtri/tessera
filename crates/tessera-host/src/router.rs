@@ -353,9 +353,7 @@ fn https_origin(base: &str) -> Option<String> {
         return None;
     }
     let rest = &trimmed["https://".len()..];
-    let end = rest
-        .find(|c| matches!(c, '/' | '?' | '#'))
-        .unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     if end == 0 {
         return None;
     }
