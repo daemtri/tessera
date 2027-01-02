@@ -235,6 +235,99 @@ async fn https_serves_local_cert_for_dns01_and_http01_sites() {
 }
 
 #[tokio::test]
+async fn https_shutdown_waits_for_inflight_request() {
+    let root = tempfile::tempdir().unwrap();
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_upstream = started.clone();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await.unwrap();
+        started_upstream.notify_one();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+            .await;
+    });
+
+    let site = root.path().join("sites").join("slow");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        r#"base_url = "https://tls.example.com"
+[[domains]]
+host = "tls.example.com"
+certificate = "web"
+[certificates.web]
+zone = "example.com"
+[certificates.web.dns]
+type = "aliyun"
+[certificates.web.deploy]
+driver = "local"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("index.js"),
+        format!(r#"app.proxy("/slow", {{ upstreams: ["http://{upstream_addr}"] }});"#),
+    )
+    .unwrap();
+    write_local_cert(
+        &root
+            .path()
+            .join("data")
+            .join("certs")
+            .join("slow")
+            .join("web"),
+        &["tls.example.com"],
+    );
+
+    let https_addr = free_addr();
+    let config = host_config(root.path(), free_addr(), https_addr, None);
+    let host = tessera_host::build_host(config).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut handle = tokio::spawn(async move {
+        host.serve(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    wait_ready(https_addr).await;
+
+    let (mut tls, _, _) = connect(https_addr, "tls.example.com", &[b"http/1.1"])
+        .await
+        .unwrap();
+    tls.write_all(b"GET /slow HTTP/1.1\r\nHost: tls.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("upstream request should start");
+    let _ = shutdown_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut handle)
+            .await
+            .is_err(),
+        "serve returned before in-flight HTTPS request finished"
+    );
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut response))
+        .await
+        .expect("response timeout")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK") && text.contains("slow"), "{text}");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("serve did not finish")
+        .unwrap()
+        .unwrap();
+    upstream_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn https_wildcard_cert_and_unknown_sni() {
     let root = tempfile::tempdir().unwrap();
     let _ = write_site(root.path(), "wild", "a.wild.example.com", "http-01");

@@ -181,13 +181,23 @@ pub(crate) fn build_tls_server_config(
     Ok(Arc::new(config))
 }
 
+fn accept_error_backoff(err: &std::io::Error) -> Duration {
+    tracing::warn!(error = %err, "https accept failed; retrying");
+    Duration::from_millis(50)
+}
+
 pub(crate) async fn serve_https(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut connections = tokio::task::JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -195,16 +205,28 @@ pub(crate) async fn serve_https(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((tcp, peer)) = accepted else {
-                    break;
-                };
-                let acceptor = acceptor.clone();
-                let router = router.clone();
-                let conn_shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    handle_tls_connection(tcp, peer, acceptor, router, conn_shutdown).await;
-                });
+                match accepted {
+                    Ok((tcp, peer)) => {
+                        let acceptor = acceptor.clone();
+                        let router = router.clone();
+                        let conn_shutdown = shutdown.clone();
+                        connections.spawn(handle_tls_connection(
+                            tcp, peer, acceptor, router, conn_shutdown,
+                        ));
+                    }
+                    Err(err) => {
+                        let delay = accept_error_backoff(&err);
+                        tokio::time::sleep(delay).await;
+                    }
+                }
             }
+        }
+    }
+    while let Some(result) = connections.join_next().await {
+        if let Err(err) = result
+            && err.is_panic()
+        {
+            tracing::warn!(error = %err, "https connection task panicked");
         }
     }
 }
@@ -216,7 +238,13 @@ async fn handle_tls_connection(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+    if *shutdown.borrow() {
+        return;
+    }
+    let tls = match tokio::select! {
+        _ = shutdown.changed() => return,
+        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)) => result,
+    } {
         Ok(Ok(tls)) => tls,
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "https tls handshake failed");
@@ -228,6 +256,9 @@ async fn handle_tls_connection(
         }
     };
     if tls.get_ref().1.alpn_protocol() == Some(b"acme-tls/1") {
+        return;
+    }
+    if *shutdown.borrow() {
         return;
     }
     let service =
@@ -255,8 +286,17 @@ async fn handle_tls_connection(
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
 
-    use super::LocalCertCache;
+    use super::{LocalCertCache, accept_error_backoff};
+
+    #[test]
+    fn accept_errors_are_transient_with_backoff() {
+        let err = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "transient");
+        let delay = accept_error_backoff(&err);
+        assert!(delay >= Duration::from_millis(10));
+        assert!(delay <= Duration::from_secs(1));
+    }
 
     fn write_cert(dir: &Path, names: &[&str]) {
         let key_pair = rcgen::KeyPair::generate().unwrap();
