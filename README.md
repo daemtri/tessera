@@ -1,16 +1,16 @@
 # Tessera
 
-Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI 0.3 异步）通过标准 HTTP 入口处理请求（Wasm 站点可选导出定时任务 tick；模板渲染仍仅 JS 站点支持）。运行与构建都不依赖 Node.js。
+Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行文件、TOML 配置、按 Host 与可选 URL 路径前缀路由多个站点。每个站点可以用服务端 JavaScript（Boa）编写路由、模板页面和定时任务，或用 WebAssembly Component（Wasmtime，WASI 0.3 异步）通过标准 HTTP 入口处理请求（Wasm 站点可选导出定时任务 tick；模板渲染仍仅 JS 站点支持）。运行与构建都不依赖 Node.js。
 
 ## 特性
 
-- **单二进制、多站点**：一个进程按 Host 路由多个站点；未知 Host 会触发站点目录重扫，新站点自动发现。
+- **单二进制、多站点**：一个进程按 Host 与可选挂载路径前缀路由多个站点（同一域名下可平级挂载多个站点）；未知 Host 会触发站点目录重扫，新站点自动发现。
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
 - **Wasm 站点**：WASI 0.3 异步 Component，HTTP 入口 `wasi:http/service@0.3.0`（异步 `wasi:http/handler@0.3.0`）；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义异步 WIT `tessera:database@0.1.0`（`async func` + `stream<row>`）与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；站点级共享 KV 通过异步 `tessera:shared-kv@0.1.0` 在同站点 HTTP worker 与调度 worker 间共享（纯内存、可按站点配置容量/TTL/淘汰）；可选导出 `tessera:scheduler/handler@0.1.0` 的异步 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
-- **自动 SSL**：通过 ACME DNS-01 / HTTP-01 / TLS-ALPN-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署；配置 `server.https_listen` 后由本地部署证书直接对外提供 HTTPS（见“自动 SSL”）。
+- **自动 SSL**：通过 ACME DNS-01 / HTTP-01 / TLS-ALPN-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署；证书按域名（host）绑定并可由同域名的无证书路径站点共享；配置 `server.https_listen` 后由本地部署证书直接对外提供 HTTPS（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
 - **资源限制**：请求体上限 1 MiB、响应体上限 16 MiB；每个站点的处理器/定时任务/实例调用受 `runtime_timeout`（默认 2s，范围 10ms–10m）约束。
 
@@ -80,7 +80,7 @@ sites/<id>/
 
 每站点可写数据位于 `<data_dir>/sites/<id>/`，不放入站点目录。`site.toml`、`index.js`、`index.wasm`、`lib/`、`templates/` 等服务端文件永不静态暴露。
 
-请求按 Host 匹配站点；`/api/healthz` 为宿主保留接口。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 根静态挂载 `404.html` / 纯文本 404；`/api/*` 未命中固定返回 JSON 404。
+请求按 Host 与挂载路径匹配站点（精确 Host 组 > 单层通配 Host 组 > `default` 根兜底，同组内最长路径前缀优先，详见“同域名路径挂载站点”）；`/api/healthz` 与 ACME 验证路径为宿主保留接口，优先于 HTTPS 重定向与站点路由。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 根静态挂载 `404.html` / 纯文本 404；`/api/*` 未命中固定返回 JSON 404。
 
 - 每个站点拥有独立 worker 线程与 runtime；同一站点任意时刻只有一段 JS 在串行执行，但请求或定时任务等待异步 `http` 时其他请求与定时任务仍可继续推进，站点间互不影响。
 - 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
@@ -119,7 +119,7 @@ directory = ""         # 留空使用 Let's Encrypt 生产环境
 ```toml
 # 站点 ID 自动取目录名（如 sites/demo/ → demo），无需在配置中声明
 base_url = "https://demo.example.com"
-default = false             # 未知 Host 的兜底站点；全局最多一个 true
+default = false             # 未知 Host 的兜底站点（根路径 /）；全局最多一个 true
 runtime_timeout = "2s"      # 处理器/定时任务/实例调用超时，10ms–10m
 
 [settings]                  # 只读配置：JS 中冻结为 app.settings
@@ -127,6 +127,7 @@ apiBase = "https://api.example.com"
 
 [[domains]]
 host = "demo.example.com"   # 精确域名或单层通配符（如 *.example.com）；小写，不支持 IP/端口
+# path = "/"                # 可选挂载路径，默认 /；如 /inkos 或 /a/b
 # certificate = "website"   # 可选，绑定证书分组
 
 [databases.main]            # 可选；完整字段与行为见“数据库 app.db”
@@ -140,13 +141,54 @@ default = true
 # conn_max_idle_time = "5m" # 默认 5m
 ```
 
-- 必填字段为 `base_url` 和至少一个 `[[domains]]`；站点 ID 自动取站点目录名（目录名需匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`），配置中出现顶层 `id` 字段会报错。`base_url` 的主机必须被 `domains` 中的精确域或单层通配域覆盖。
-- `[[domains]].host` 支持最左侧单层通配符 `*.<base>`（例如 `*.example.com`）。通配符只匹配一个 label：`a.example.com` 命中 `*.example.com`，`example.com` 与 `a.b.example.com` 不命中。匹配优先级为精确 Host > 单层通配符 > `default`；不同站点间精确域重复或通配域重复视为冲突（目录名排序先到先得），精确域可与其他站点的通配域共存且精确优先。泛域名绑定证书分组时作为 SAN 写入，需 DNS-01 验证。
+- 必填字段为 `base_url` 和至少一个 `[[domains]]`；站点 ID 自动取站点目录名（目录名需匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`），配置中出现顶层 `id` 字段会报错。`base_url` 必须同时匹配 `domains` 中某个条目的 host（精确域或单层通配域）与 `path`（URL 路径归一化：空或 `/` 视为 `/`，去除尾部 `/`），否则报错 `base_url 的主机或路径不在 domains 中`。
+- `[[domains]].host` 支持最左侧单层通配符 `*.<base>`（例如 `*.example.com`）。通配符只匹配一个 label：`a.example.com` 命中 `*.example.com`，`example.com` 与 `a.b.example.com` 不命中。匹配优先级为精确 Host > 单层通配符 > `default`；不同站点间相同 `(host, path)` 视为冲突（目录名排序先到先得，后加载站点被拒绝并记录 ERROR），同一 host 不同 path 可共存；精确域可与其他站点的通配域共存且精确优先。泛域名绑定证书分组时作为 SAN 写入，需 DNS-01 验证。
+- `[[domains]].path` 可选，缺省 `/`；一个域名下可按不同 `path` 平级挂载多个独立站点，校验与路由规则见下方“同域名路径挂载站点”。
 - `[settings]` 支持任意嵌套 TOML 表，运行时转为 JSON 兼容值并深度冻结。
 - `[databases.<name>]` 配置命名数据库连接（`driver`/`dsn`/`read_dsns`/`default`/连接池参数），结构会被解析和校验（未知字段、范围、重复项等）；JS 站点据此获得完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离），Wasm 站点通过 `tessera:database@0.1.0` 复用同一套 `tessera-db` 运行时；详见下方“数据库 app.db”和“Wasm 站点数据库”。
 - `[certificates.<name>]` 配置自动 SSL 证书分组，结构见下方“证书配置”。
 - `[wasm]`、`[wasm.env]`、`[wasm.fs]`、`[wasm.shared_kv]` 仅允许出现在 Wasm 站点；JS 站点出现即配置错误。
-- 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id/host 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
+- 未知字段、旧格式、非法域名或越界值会在校验时报错；跨站点重复 id、`(host, path)` 或多个 `default = true` 时，宿主按目录名排序让先加载者生效，其余站点拒绝加载并记录 ERROR。
+
+### 同域名路径挂载站点
+
+`[[domains]]` 支持可选 `path`（默认 `/`），同一个域名下可以把多个站点按不同路径前缀平级挂载，例如 `example.com/admin` 与 `example.com/inkos`；各站点仍独立配置 runtime、数据库、Wasm 与静态目录，不要求存在根路径站点。
+
+一个域名两个路径站点的 `site.toml` 示例（证书归属站点挂载在 `/admin`，无证书的 `/inkos` 站点复用同一域名的证书）：
+
+```toml
+# sites/admin/site.toml：证书归属站点，挂载路径不必是 /
+base_url = "https://example.com/admin"
+
+[[domains]]
+host = "example.com"
+path = "/admin"                      # 证书 SAN 只看 host，path 不参与
+certificate = "main"                 # 同域名唯一证书归属站点
+
+[certificates.main]
+challenge = "http-01"                # 可选；http-01 / dns-01（默认）/ tls-alpn-01
+
+[certificates.main.deploy]
+driver = "local"                     # 配合 server.https_listen 直接提供 HTTPS；aliyun-alb 写法见下文
+```
+
+```toml
+# sites/inkos/site.toml：同域名的无证书路径站点，复用 example.com 的证书
+base_url = "https://example.com/inkos"
+
+[[domains]]
+host = "example.com"
+path = "/inkos"
+```
+
+- **路径校验**：`path` 缺省为 `/`；仅接受 `/` 或 `/a`、`/a/b` 形式（去除首尾空白，无尾斜杠）；禁止空段（`//`）、`.`/`..` 段、`?`、`#`、`*`、空白/控制字符与反斜杠，错误字段为 `domains[i].path`。站点内重复 `(host, path)` 报错；同一 host 不同 path 允许。
+- **路由顺序**：精确 Host 组 > 单层通配 Host 组 > `default` 根兜底。命中精确或通配 Host 组后只在该组内按最长 `path` 前缀匹配，要求段边界（`/go` 匹配 `/go` 与 `/go/...`，不匹配 `/google`），组内未命中返回 404（不回落到其他组或 `default`）；只有该 Host 没有任何精确/通配路由时才落到 `default = true` 站点的根路径 `/`。没有根站点时，未被任何挂载路径匹配的 `/` 返回 404。
+- **冲突处理**：相同 `(host, path)` 的跨站点冲突沿用目录名排序先到先得，后加载站点被跳过并记录 ERROR。
+- **前缀独占与剥离**：宿主先按外部路径选站，再把挂载前缀剥离后交给子站点 runtime/proxy/static（`/inkos/foo` → 内部 `/foo`，`/inkos/` → 内部 `/`，保留 query）；`/prefix` 无尾斜杠时返回 `308` 到 `/prefix/`（保留 query）。子站点内 `app.static("/static", "public")`、`app.proxy`、JS 路由与 `app.notFound` 都只看到剥离后的内部路径，因此多个站点可同时使用 `/static/...` 而互不冲突；根站点不会截获其他挂载前缀下的请求。
+- **`base_url` 与路径变量**：`base_url` 必须带挂载路径（见上）；JS `app.baseURL` 与模板 `base_url` 自动包含该路径；`ctx.path` 与模板 `current_path` 为剥离前缀后的站点内路径。
+- **HTTPS 重定向**：HTTP→HTTPS 重定向使用命中站点 `base_url` 的 origin 加原始外部路径与查询串（`/inkos/a?x=1` → `https://example.com/inkos/a?x=1`），不会重复拼接挂载前缀。
+- **宿主保留路径**：`/api/healthz` 与 ACME HTTP-01 验证路径 `/.well-known/acme-challenge/` 始终由宿主优先处理（先于 HTTPS 重定向与挂载路由），不进入路径站点。
+- **限制**：挂载路径只支持精确段前缀，不支持路径通配符、正则或 URL 重写规则；宿主不自动重写 HTML/JS 中的 URL 或 `Location`/`Set-Cookie`，资源链接需使用 `base_url`（含挂载路径）或相对路径，详见“安全与限制”。
 
 ### 证书配置
 
@@ -215,12 +257,14 @@ challenge = "tls-alpn-01"
 driver = "local"
 ```
 
-- 证书名需匹配 `^[a-z][a-z0-9_-]{0,31}$`；每个证书至少绑定一个 `[[domains]]` 域名，SAN 为绑定域名（声明顺序）加 `extra_domains` 去重。`challenge` 可选 `dns-01`（默认）、`http-01` 或 `tls-alpn-01`。
+- 证书名需匹配 `^[a-z][a-z0-9_-]{0,31}$`；每个证书至少绑定一个 `[[domains]]` 域名，SAN 为绑定域名（声明顺序）加 `extra_domains` 去重；`[[domains]].path` 不参与 SAN，证书只按 host 绑定。`challenge` 可选 `dns-01`（默认）、`http-01` 或 `tls-alpn-01`。
+- 同一域名（精确字符串，含 `extra_domains`）在所有站点的证书目标中只能出现一次（即每个域名只能有一个证书归属站点）；跨站点重复声明时 `tessera check` 与自动 SSL 目标收集报错 `certificate domain ... is claimed by multiple certificate targets`。同域名的无证书路径站点不参与该检查，直接复用该域名的证书。
 - `http-01` / `tls-alpn-01`：禁止配置 `zone` 与 `[certificates.<name>.dns]`（出现即报错），绑定域名与 `extra_domains` 均不得包含通配符；通配符证书必须继续使用 `dns-01`。`extra_domains` 仍须非空、合法、去重，SAN 合计 1–100 个。`tls-alpn-01` 要求 `config.toml` 配置 `server.https_listen`（`tessera check` 校验），并在 `https_listen` 上响应 ALPN `acme-tls/1`。
 - `dns-01`：`zone` 必填，所有域名必须在 `zone` 内；`[certificates.<name>.dns].type` 支持 `aliyun`（使用 `access_key_id`/`access_key_secret`）与 `dnspod`（使用 `secret_id`/`secret_key`），混用字段会报错；`endpoint` 为可选的 HTTP(S) API 地址，`ttl` 范围 60–86400（默认 600）。凭据缺失仅在需要为该目标签发时报错，不影响其余目标。
 - `[certificates.<name>.deploy]`：`aliyun-alb` 需要 `listener_id` 与内联 `access_key_id`/`access_key_secret`，可选 `region`、`default`（默认 `false`）；`local` 仅允许 `driver = "local"`，出现其他字段会报错。
 - 同一 ALB `listener_id` 在所有站点中必须恰好有一个 `default = true`（`local` 不参与），由 `tessera check` 全局校验。
-- `local` 部署 + `server.https_listen`：tessera 直接读取 `<data_dir>/certs/<site>/<cert>/{fullchain.pem,privkey.pem}` 提供 HTTPS，按 SNI 选择精确域名或单层通配符证书；`dns-01`、`http-01`、`tls-alpn-01` 三种验证方式签发的本地证书都适用，续期替换文件后新连接自动生效。`aliyun-alb` 部署仍由 ALB 提供 HTTPS。
+- `local` 部署 + `server.https_listen`：tessera 直接读取 `<data_dir>/certs/<site>/<cert>/{fullchain.pem,privkey.pem}` 提供 HTTPS，按 SNI（host）选择精确域名或单层通配符证书；`dns-01`、`http-01`、`tls-alpn-01` 三种验证方式签发的本地证书都适用，续期替换文件后新连接自动生效。`aliyun-alb` 部署仍由 ALB 提供 HTTPS。
+- 路径站点共享证书：`[[domains]].path` 不影响证书归属与部署。同域名下只需一个站点绑定 `certificate`（归属站点可挂载在任意路径，如 `/admin`）；其他无 `certificate` 的路径站点自动复用该域名的证书——`aliyun-alb` 由 ALB listener 的默认/SNI 证书覆盖整个域名，`local` 部署 + `server.https_listen` 由宿主按 SNI 返回同一份本地证书，`/admin` 与 `/inkos` 的 HTTPS 握手都使用该证书。
 - 切换 `challenge` 验证方式不强制重签已有效的证书，下一次续期时按当前配置的验证方式签发。
 
 ## CLI
@@ -249,7 +293,7 @@ tessera --version
 
 - `config.toml` 与站点 `site.toml`（字段、范围、入口互斥、目录名符合站点 ID 规则，且不再接受 `id` 字段）；
 - 模板文件可解析、JS 语法可编译、Wasm Component 可编译且导出符合 ABI；
-- 多站点扫描时额外校验全局证书规则：每个存在 `aliyun-alb` 目标的 ALB listener 必须恰好一个 `default = true`（`local` 不参与）；`--site` 单站点模式只校验站点自身配置，不判断跨站点 listener 规则。
+- 多站点扫描时额外校验全局证书规则：同一域名（host，不含 path）不能出现在多个证书目标中；每个存在 `aliyun-alb` 目标的 ALB listener 必须恰好一个 `default = true`（`local` 不参与）；`--site` 单站点模式只校验站点自身配置，不判断跨站点域名/listener 规则。
 
 支持 `--config <path>`、`--sites-dir <path>`，以及 `--site <dir>` 校验单个站点。成功输出 `check ok: <n> site(s)`，失败返回非零退出码并给出字段/站点错误路径。
 
@@ -268,10 +312,10 @@ cargo run -p tessera -- --version
 - **ACME TLS-ALPN-01**：`challenge = "tls-alpn-01"` 的证书不调用 DNS provider；签发期间把域名的 key authorization SHA-256 摘要登记到宿主内存，`https_listen` 在 ALPN 为 `acme-tls/1` 的握手时返回带 SAN 与 critical `acmeIdentifier` 扩展的临时自签证书（握手后关闭连接，不落盘）。无活跃 challenge 时 `acme-tls/1` 握手失败；成功、失败、超时或取消均清理摘要；普通 HTTPS 流量继续使用本地部署证书。
 - **账户密钥**：`<data_dir>/acme-account.key` 为 PKCS#8 PEM（ECDSA P-256，权限 `0600`）；已有密钥直接复用并与旧 Go 版格式兼容，存在时永不覆盖，解析失败只报错并跳过签发。
 - **状态文件**：`<data_dir>/ssl-state.json`（v2），按 `<site>/<cert>` 记录域名、证书标识、到期/签发时间及部署信息；兼容旧版缺失字段，文件损坏或版本不符时按空状态重试。
-- **local 部署**：原子写入 `<data_dir>/certs/<site>/<cert>/fullchain.pem`（`0644`）与 `privkey.pem`（`0600`），目录权限 `0700`；配置 `server.https_listen` 时由宿主 HTTPS 监听直接读取并提供服务（按 SNI 匹配域名/通配符，证书文件变化自动生效），否则只写文件，不触发 Nginx/Caddy reload。
+- **local 部署**：原子写入 `<data_dir>/certs/<site>/<cert>/fullchain.pem`（`0644`）与 `privkey.pem`（`0600`），目录权限 `0700`；配置 `server.https_listen` 时由宿主 HTTPS 监听直接读取并提供服务（按 SNI host 匹配域名/通配符，与站点挂载路径无关，同域名的其他路径站点共享该证书；证书文件变化自动生效），否则只写文件，不触发 Nginx/Caddy reload。
 - **aliyun-alb 部署**：上传证书到 CAS 后同步 ALB listener 的默认证书或 SNI 扩展证书，轮询等待生效，并清理不再被使用的旧 `previous` 证书；CAS 历史证书不删除。
 - **失败隔离**：单个证书/目标失败只记录 ERROR 并在下个巡检周期重试，不影响其他目标，也不退出 HTTP 服务；凭据缺失仅在使用该目标时报错。
-- **全局校验**：所有 `aliyun-alb` 目标按 `listener_id` 分组，每个 listener 必须恰好一个 `default = true`（`local` 不参与）。`tessera check` 离线校验该规则并在失败时返回非零；`serve` 遇到无效全局配置只禁用自动 SSL，HTTP 仍正常提供服务。
+- **全局校验**：同一域名在所有证书目标中只能声明一次（path 不参与）；所有 `aliyun-alb` 目标按 `listener_id` 分组，每个 listener 必须恰好一个 `default = true`（`local` 不参与）。`tessera check` 离线校验这些规则并在失败时返回非零；`serve` 遇到无效全局配置（如跨站点重复证书域名或 listener 默认证书数量不为 1）只记录 ERROR 并禁用自动 SSL，HTTP 仍正常提供服务。
 
 ## JS 站点运行时
 
@@ -701,8 +745,9 @@ allow_delete = false
 
 - 所有操作先校验目标站点在授权范围内；`sites` 能力只可写授权目标站点 `sites_root/<id>/` 下的白名单路径：`index.js`、`index.wasm`、`lib/**/*.js`、`templates/*.html`、`public/**`。
 - `site.toml` 只能经配置 API 修改（可视化草稿或原始 TOML，带 revision 校验）；源码文件 API 拒绝读写 `site.toml`。授权站点自身与 `config.toml` 不可由管理界面修改。
+- 域名配置项支持 `host` / `path` / `certificate`：读取草稿时保留 `domains[].path`（`sites_get` 返回规范化路径字符串，根路径为 `"/"`）；保存时非根 `path` 写回 `site.toml`，根路径 `/` 省略不写；跨站点域名冲突校验按 `(host, path)` 判断，允许同一 host 的不同 path 共存。示例管理台的域名行提供 path 输入框，站点列表展示非根路径（如 `example.com/inkos`）。
 - 路径校验拒绝绝对路径、`..`/`.` 段、反斜杠、NUL/控制字符、隐藏段、Windows 保留设备名与符号链接，并经由 `cap-std` 目录句柄操作；`sites_root` 之外永不可写。
-- 每次写入/删除/创建/上传提交前先构建完整快照并校验（配置、入口互斥、模板、JS/Wasm、跨站点域名/default 冲突）；校验失败不修改真实站点文件。成功提交由现有 watcher 触发热重载；事务失败自动回滚。
+- 每次写入/删除/创建/上传提交前先构建完整快照并校验（配置、入口互斥、模板、JS/Wasm、跨站点 `(host, path)`/default 冲突）；校验失败不修改真实站点文件。成功提交由现有 watcher 触发热重载；事务失败自动回滚。
 
 ### 配额与内部目录
 
@@ -979,6 +1024,9 @@ while let Some(row) = rows.next().await {
 - HTTPS 有两种模式：配置 `server.https_listen` 时由 tessera 自己用 local 部署证书对外提供 HTTPS（支持 HTTP/1.1、HTTP/2、SNI 精确/通配符匹配与证书自动刷新）；不配置时仍由前置 ALB/Nginx 承担。HTTP-01 验证要求公网 80 端口的 `http://<domain>/.well-known/acme-challenge/<token>` 能到达 tessera（自托管模式可设 `listen = "0.0.0.0:80"`，或由 ALB HTTP 80 监听/Nginx 反代转发）；TLS-ALPN-01 要求公网 TCP 443 直达 `server.https_listen`（前置代理需 TLS 透传，不能做 TLS 终止）；宿主自身的 HTTPS 重定向不会拦截 HTTP-01 路径。通配符证书必须使用 DNS-01。
 - 配置不使用环境变量；日志与内置模块错误不记录请求体/响应体、查询串、userinfo、Authorization/Cookie、完整 Header、密钥、PEM/TLS 私钥、JWT token、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
+- 挂载路径独占：宿主先按外部路径选站并剥离挂载前缀，再交给子站点 runtime/proxy/static；根路径站点不得截获其他挂载前缀下的请求；`/prefix` 无尾斜杠返回 `308` 到 `/prefix/`（保留 query）。挂载路径仅支持精确段前缀，不支持路径通配符、正则或 URL 重写规则。
+- 站点内 `app.static("/static", ...)`、`app.proxy`、JS 路由与 `app.notFound` 都只看到剥离前缀后的内部路径，因此多个站点可以同时挂载 `/static/...` 而互不冲突；但宿主不自动重写响应 HTML/JS 中的 URL、`Location` 或 `Set-Cookie`：页面与脚本中的资源/API 链接必须使用 `base_url`（已包含挂载路径）或相对路径，写死的根绝对路径（如 `/static/app.css`）会命中根路径站点（或 404），Cookie `Path` 需站点自行按挂载路径设置。浏览器 `localStorage` 等存储按 origin 共享，同域名不同挂载路径站点之间不隔离。
+- `/api/healthz` 与 ACME 验证路径（`/.well-known/acme-challenge/`）由宿主优先处理（先于 HTTPS 重定向与站点路由），不进入任何路径站点；HTTP→HTTPS 重定向使用站点 `base_url` 的 origin 加原始外部路径与查询串，不重复拼接挂载前缀。
 - JS 内置模块 `http` / `hash` / `crypto` / `jwt` / `url` 已提供；JS 站点的完整 `app.db` 数据库运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、连接池、查询构建器、`raw`/`exec`、事务、命名连接与读写分离）已提供。SQLite 通过真实本地集成测试；MySQL/PostgreSQL 本轮仅覆盖编译与单元测试，真实数据库联调待后续安排。
 - 服务端 JS 不是 Node.js 运行时，不提供 npm 生态、`fs`、`process.env`、`setTimeout` 或上述 5 个模块之外的 Node 内置模块。
 - `build.ps1` 仅构建当前平台，不提供跨平台交叉编译流水线。
