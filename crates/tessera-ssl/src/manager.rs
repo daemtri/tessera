@@ -12,7 +12,7 @@ use crate::acme::{AcmeIssuer, AcmeIssuerConfig, CertificateIssuer, IssueChalleng
 use crate::deploy::{DefaultDeployerFactory, DeployerFactory};
 use crate::dns::{DefaultDnsProviderFactory, DnsProviderFactory};
 use crate::state::{SslCertState, SslStateFile, load_state, save_state};
-use crate::{SslError, SslTarget};
+use crate::{Http01ChallengeStore, SslError, SslTarget};
 
 pub const DEFAULT_RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -24,6 +24,7 @@ pub struct SslManagerConfig {
     pub acme_directory: Option<String>,
     pub renew_before: Duration,
     pub check_interval: Duration,
+    pub http01_challenges: Arc<Http01ChallengeStore>,
 }
 
 impl SslManagerConfig {
@@ -38,7 +39,13 @@ impl SslManagerConfig {
             acme_directory,
             renew_before: DEFAULT_RENEW_BEFORE,
             check_interval: DEFAULT_CHECK_INTERVAL,
+            http01_challenges: Arc::new(Http01ChallengeStore::new()),
         }
+    }
+
+    pub fn with_http01_challenges(mut self, store: Arc<Http01ChallengeStore>) -> Self {
+        self.http01_challenges = store;
+        self
     }
 }
 
@@ -85,11 +92,14 @@ pub struct SslManager {
 
 impl SslManager {
     pub fn new(config: SslManagerConfig, targets: Vec<SslTarget>) -> Self {
-        let issuer = Arc::new(AcmeIssuer::new(AcmeIssuerConfig::new(
-            config.data_dir.clone(),
-            config.acme_email.clone(),
-            config.acme_directory.clone(),
-        )));
+        let issuer = Arc::new(AcmeIssuer::new(
+            AcmeIssuerConfig::new(
+                config.data_dir.clone(),
+                config.acme_email.clone(),
+                config.acme_directory.clone(),
+            )
+            .with_http01_challenges(config.http01_challenges.clone()),
+        ));
         let dns_factory = Arc::new(DefaultDnsProviderFactory);
         let deploy_factory = Arc::new(DefaultDeployerFactory {
             data_dir: config.data_dir.clone(),
@@ -935,6 +945,14 @@ mod tests {
             StdDuration::from_secs(30 * 24 * 60 * 60)
         );
         assert_eq!(DEFAULT_CHECK_INTERVAL, StdDuration::from_secs(12 * 60 * 60));
+    }
+
+    #[test]
+    fn manager_config_carries_http01_challenge_store() {
+        let store = Arc::new(Http01ChallengeStore::new());
+        let cfg = SslManagerConfig::new(PathBuf::from("/tmp/data"), None, None)
+            .with_http01_challenges(store.clone());
+        assert!(Arc::ptr_eq(&cfg.http01_challenges, &store));
     }
 
     #[tokio::test]

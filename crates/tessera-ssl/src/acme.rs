@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::SslError;
+use crate::Http01ChallengeStore;
 use crate::deploy::IssuedCertificate;
 use crate::dns::DnsProvider;
 use crate::dns::txt::{SystemTxtLookup, TxtLookup, lookup_txt_from_servers};
@@ -354,6 +355,7 @@ pub(crate) struct AcmeIssuerConfig {
     pub poll_interval: Duration,
     pub order_timeout: Duration,
     pub cleanup_timeout: Duration,
+    pub http01_challenges: Arc<Http01ChallengeStore>,
 }
 
 impl AcmeIssuerConfig {
@@ -366,7 +368,13 @@ impl AcmeIssuerConfig {
             poll_interval: Duration::from_secs(2),
             order_timeout: Duration::from_secs(180),
             cleanup_timeout: Duration::from_secs(15),
+            http01_challenges: Arc::new(Http01ChallengeStore::new()),
         }
+    }
+
+    pub fn with_http01_challenges(mut self, store: Arc<Http01ChallengeStore>) -> Self {
+        self.http01_challenges = store;
+        self
     }
 }
 
@@ -496,12 +504,14 @@ impl AcmeIssuer {
     async fn verify_finalize(
         &self,
         order: &mut Order,
+        challenge_type: ChallengeType,
         cancel: &CancellationToken,
     ) -> Result<IssuedCertificate, SslError> {
-        // Second pass over the cached authorizations: mark pending DNS-01
-        // challenges ready. Never hold authorization/challenge borrows across
+        // Second pass over the cached authorizations: mark pending challenge
+        // responses ready. Never hold authorization/challenge borrows across
         // awaits.
         {
+            let label = challenge_type_label(&challenge_type);
             let mut authzs = order.authorizations();
             while let Some(authz) = authzs.next().await {
                 let mut authz = authz.map_err(acme_error)?;
@@ -519,11 +529,14 @@ impl AcmeIssuer {
                     return Err(SslError::Cancelled);
                 }
                 {
-                    let mut challenge = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
-                        SslError::Acme(format!(
-                            "no dns-01 challenge offered for identifier {identifier}"
-                        ))
-                    })?;
+                    let mut challenge =
+                        authz
+                            .challenge(challenge_type.clone())
+                            .ok_or_else(|| {
+                                SslError::Acme(format!(
+                                    "no {label} challenge offered for identifier {identifier}"
+                                ))
+                            })?;
                     challenge.set_ready().await.map_err(acme_error)?;
                 }
             }
@@ -558,6 +571,14 @@ impl AcmeIssuer {
 
 fn acme_error(err: AcmeError) -> SslError {
     SslError::Acme(err.to_string())
+}
+
+fn challenge_type_label(challenge_type: &ChallengeType) -> &'static str {
+    match challenge_type {
+        ChallengeType::Dns01 => "dns-01",
+        ChallengeType::Http01 => "http-01",
+        _ => "unknown",
+    }
 }
 
 fn parse_leaf_not_after(cert_pem: &str) -> Result<OffsetDateTime, SslError> {
@@ -611,12 +632,16 @@ impl CertificateIssuer for AcmeIssuer {
         if cancel.is_cancelled() {
             return Err(SslError::Cancelled);
         }
-        let IssueChallenge::Dns01 { dns, zone, ttl } = challenge else {
+        if matches!(challenge, IssueChallenge::Http01)
+            && domains.iter().any(|domain| domain.starts_with("*."))
+        {
             return Err(SslError::Acme(
-                "http-01 issuance is not implemented".to_string(),
+                "http-01 does not support wildcard domains".to_string(),
             ));
-        };
-        if zone.trim().is_empty() {
+        }
+        if let IssueChallenge::Dns01 { zone, .. } = challenge
+            && zone.trim().is_empty()
+        {
             return Err(SslError::Acme(
                 "certificate zone must not be empty".to_string(),
             ));
@@ -657,99 +682,167 @@ impl CertificateIssuer for AcmeIssuer {
             order = account.new_order(&new_order) => order.map_err(acme_error)?,
         };
 
-        // First pass: collect DNS-01 TXT records for pending authorizations.
-        let mut records: Vec<TxtRecord> = Vec::new();
-        {
-            let mut authzs = order.authorizations();
-            loop {
-                let next = tokio::select! {
-                    _ = cancel.cancelled() => return Err(SslError::Cancelled),
-                    next = authzs.next() => next,
-                };
-                let Some(authz) = next else {
-                    break;
-                };
-                let mut authz = authz.map_err(acme_error)?;
-                match authz.status {
-                    AuthorizationStatus::Valid => continue,
-                    AuthorizationStatus::Pending => {}
-                    other => {
-                        return Err(SslError::Acme(format!(
-                            "unexpected ACME authorization status: {other:?}"
-                        )));
+        match challenge {
+            IssueChallenge::Dns01 { dns, zone, ttl } => {
+                // First pass: collect DNS-01 TXT records for pending authorizations.
+                let mut records: Vec<TxtRecord> = Vec::new();
+                {
+                    let mut authzs = order.authorizations();
+                    loop {
+                        let next = tokio::select! {
+                            _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                            next = authzs.next() => next,
+                        };
+                        let Some(authz) = next else {
+                            break;
+                        };
+                        let mut authz = authz.map_err(acme_error)?;
+                        match authz.status {
+                            AuthorizationStatus::Valid => continue,
+                            AuthorizationStatus::Pending => {}
+                            other => {
+                                return Err(SslError::Acme(format!(
+                                    "unexpected ACME authorization status: {other:?}"
+                                )));
+                            }
+                        }
+                        let identifier = authz.identifier().to_string();
+                        let challenge = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
+                            SslError::Acme(format!(
+                                "no dns-01 challenge offered for identifier {identifier}"
+                            ))
+                        })?;
+                        let value = challenge.key_authorization().dns_value();
+                        let (rr, fqdn) = challenge_record(zone, &identifier)?;
+                        records.push(TxtRecord { rr, fqdn, value });
                     }
                 }
-                let identifier = authz.identifier().to_string();
-                let challenge = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
-                    SslError::Acme(format!(
-                        "no dns-01 challenge offered for identifier {identifier}"
-                    ))
-                })?;
-                let value = challenge.key_authorization().dns_value();
-                let (rr, fqdn) = challenge_record(zone, &identifier)?;
-                records.push(TxtRecord { rr, fqdn, value });
-            }
-        }
 
-        let record_ids =
-            add_txt_records(dns, zone, ttl, &records, cancel, self.cfg.cleanup_timeout).await?;
+                let record_ids =
+                    add_txt_records(dns, zone, ttl, &records, cancel, self.cfg.cleanup_timeout)
+                        .await?;
 
-        let result = async {
-            if !records.is_empty() {
-                let servers = tokio::select! {
-                    _ = cancel.cancelled() => return Err(SslError::Cancelled),
-                    servers = dns.authoritative_servers(zone) => servers?,
-                };
-                if servers.is_empty() {
-                    return Err(SslError::Dns(format!(
-                        "no authoritative nameservers available for zone {zone}"
-                    )));
-                }
-                let wait_deadline = tokio::time::Instant::now() + self.cfg.wait_timeout;
-                for record in &records {
-                    let remaining =
-                        wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let result = async {
+                    if !records.is_empty() {
+                        let servers = tokio::select! {
+                            _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                            servers = dns.authoritative_servers(zone) => servers?,
+                        };
+                        if servers.is_empty() {
+                            return Err(SslError::Dns(format!(
+                                "no authoritative nameservers available for zone {zone}"
+                            )));
+                        }
+                        let wait_deadline = tokio::time::Instant::now() + self.cfg.wait_timeout;
+                        for record in &records {
+                            let remaining = wait_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                                waited = wait_for_txt(
+                                    record,
+                                    &servers,
+                                    self.txt_lookup.as_ref(),
+                                    self.cfg.poll_interval,
+                                    remaining,
+                                    cancel,
+                                ) => waited?,
+                            }
+                        }
+                    }
+
                     tokio::select! {
-                        _ = cancel.cancelled() => return Err(SslError::Cancelled),
-                        waited = wait_for_txt(
-                            record,
-                            &servers,
-                            self.txt_lookup.as_ref(),
-                            self.cfg.poll_interval,
-                            remaining,
-                            cancel,
-                        ) => waited?,
+                        _ = cancel.cancelled() => Err(SslError::Cancelled),
+                        issued = tokio::time::timeout(
+                            self.cfg.order_timeout,
+                            self.verify_finalize(&mut order, ChallengeType::Dns01, cancel),
+                        ) => match issued {
+                            Ok(result) => result,
+                            Err(_elapsed) => Err(SslError::Acme(format!(
+                                "ACME order processing timed out after {:?}",
+                                self.cfg.order_timeout
+                            ))),
+                        },
                     }
                 }
-            }
+                .await;
 
-            tokio::select! {
-                _ = cancel.cancelled() => Err(SslError::Cancelled),
-                issued = tokio::time::timeout(
-                    self.cfg.order_timeout,
-                    self.verify_finalize(&mut order, cancel),
-                ) => match issued {
-                    Ok(result) => result,
-                    Err(_elapsed) => Err(SslError::Acme(format!(
-                        "ACME order processing timed out after {:?}",
-                        self.cfg.order_timeout
-                    ))),
-                },
+                // Cleanup always runs after the cancellable section with its own
+                // independent timeout, even on error or cancellation.
+                let failed =
+                    cleanup_txt_records(dns, zone, &record_ids, self.cfg.cleanup_timeout).await;
+                if failed > 0 {
+                    tracing::warn!(
+                        zone = %zone,
+                        failed,
+                        "ACME TXT record cleanup did not delete all records"
+                    );
+                }
+                result
+            }
+            IssueChallenge::Http01 => {
+                // First pass: collect HTTP-01 tokens and key authorizations.
+                let mut tokens: Vec<(String, String)> = Vec::new();
+                {
+                    let mut authzs = order.authorizations();
+                    loop {
+                        let next = tokio::select! {
+                            _ = cancel.cancelled() => return Err(SslError::Cancelled),
+                            next = authzs.next() => next,
+                        };
+                        let Some(authz) = next else {
+                            break;
+                        };
+                        let mut authz = authz.map_err(acme_error)?;
+                        match authz.status {
+                            AuthorizationStatus::Valid => continue,
+                            AuthorizationStatus::Pending => {}
+                            other => {
+                                return Err(SslError::Acme(format!(
+                                    "unexpected ACME authorization status: {other:?}"
+                                )));
+                            }
+                        }
+                        let identifier = authz.identifier().to_string();
+                        let challenge = authz.challenge(ChallengeType::Http01).ok_or_else(|| {
+                            SslError::Acme(format!(
+                                "no http-01 challenge offered for identifier {identifier}"
+                            ))
+                        })?;
+                        let token = challenge.token.trim().to_string();
+                        if token.is_empty() {
+                            return Err(SslError::Acme(format!(
+                                "empty http-01 challenge token for identifier {identifier}"
+                            )));
+                        }
+                        let key_authorization = challenge.key_authorization().as_str().to_string();
+                        tokens.push((token, key_authorization));
+                    }
+                }
+                for (token, key_authorization) in &tokens {
+                    self.cfg.http01_challenges.insert(token, key_authorization);
+                }
+
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => Err(SslError::Cancelled),
+                    issued = tokio::time::timeout(
+                        self.cfg.order_timeout,
+                        self.verify_finalize(&mut order, ChallengeType::Http01, cancel),
+                    ) => match issued {
+                        Ok(result) => result,
+                        Err(_elapsed) => Err(SslError::Acme(format!(
+                            "ACME order processing timed out after {:?}",
+                            self.cfg.order_timeout
+                        ))),
+                    },
+                };
+
+                for (token, _) in &tokens {
+                    self.cfg.http01_challenges.remove(token);
+                }
+                result
             }
         }
-        .await;
-
-        // Cleanup always runs after the cancellable section with its own
-        // independent timeout, even on error or cancellation.
-        let failed = cleanup_txt_records(dns, zone, &record_ids, self.cfg.cleanup_timeout).await;
-        if failed > 0 {
-            tracing::warn!(
-                zone = %zone,
-                failed,
-                "ACME TXT record cleanup did not delete all records"
-            );
-        }
-        result
     }
 }
 
@@ -827,6 +920,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::Http01ChallengeStore;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct AddCall {
@@ -1052,6 +1146,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeAcmeConfig {
         authz: Vec<FakeAuthzSpec>,
+        challenge_type: &'static str,
         challenge_ready_fails: bool,
         order_invalid: bool,
         order_never_ready: bool,
@@ -1087,6 +1182,8 @@ mod tests {
     #[derive(Clone)]
     struct FakeAcmeHttp {
         state: Arc<Mutex<FakeAcmeState>>,
+        http01_store: Option<Arc<Http01ChallengeStore>>,
+        http01_observed: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     fn test_cert_pem(domains: &[String]) -> String {
@@ -1113,6 +1210,7 @@ mod tests {
                     valid: false,
                 })
                 .collect(),
+            challenge_type: "dns-01",
             challenge_ready_fails: false,
             order_invalid: false,
             order_never_ready: false,
@@ -1125,6 +1223,20 @@ mod tests {
 
     impl FakeAcmeHttp {
         fn new(config: FakeAcmeConfig) -> Self {
+            Self::new_inner(config, None)
+        }
+
+        fn new_with_http01_store(
+            config: FakeAcmeConfig,
+            store: Arc<Http01ChallengeStore>,
+        ) -> Self {
+            Self::new_inner(config, Some(store))
+        }
+
+        fn new_inner(
+            config: FakeAcmeConfig,
+            http01_store: Option<Arc<Http01ChallengeStore>>,
+        ) -> Self {
             let authzs = config
                 .authz
                 .iter()
@@ -1144,7 +1256,16 @@ mod tests {
                     challenge_ready_calls: 0,
                     nonce_counter: 0,
                 })),
+                http01_store,
+                http01_observed: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        fn http01_observed(&self) -> Vec<(String, String)> {
+            self.http01_observed
+                .lock()
+                .expect("http01 observed lock")
+                .clone()
         }
 
         fn configure(&self, f: impl FnOnce(&mut FakeAcmeConfig)) {
@@ -1225,6 +1346,8 @@ mod tests {
             req: Request<BodyWrapper<Bytes>>,
         ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, InstantAcmeError>> + Send>> {
             let state = self.state.clone();
+            let http01_store = self.http01_store.clone();
+            let http01_observed = self.http01_observed.clone();
             Box::pin(async move {
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
@@ -1332,7 +1455,7 @@ mod tests {
                             "status": status,
                             "wildcard": wildcard,
                             "challenges": [{
-                                "type": "dns-01",
+                                "type": guard.config.challenge_type,
                                 "url": format!("{base}/chal/{index}"),
                                 "token": runtime.token,
                                 "status": "pending",
@@ -1348,11 +1471,29 @@ mod tests {
                         if guard.config.challenge_ready_fails {
                             Ok(problem_response(400, "mock challenge failure", &nonce))
                         } else {
+                            let token = guard.authzs[index - 1].token.clone();
+                            if guard.config.challenge_type == "http-01" {
+                                let stored = http01_store
+                                    .as_ref()
+                                    .and_then(|store| store.lookup(&token));
+                                match stored {
+                                    Some(value) => http01_observed
+                                        .lock()
+                                        .expect("http01 observed lock")
+                                        .push((token.clone(), value)),
+                                    None => {
+                                        return Ok(problem_response(
+                                            400,
+                                            "http-01 token not served",
+                                            &nonce,
+                                        ));
+                                    }
+                                }
+                            }
                             guard.authzs[index - 1].ready = true;
                             guard.challenge_ready_calls += 1;
-                            let token = guard.authzs[index - 1].token.clone();
                             let body = serde_json::json!({
-                                "type": "dns-01",
+                                "type": guard.config.challenge_type,
                                 "url": format!("{base}/chal/{index}"),
                                 "token": token,
                                 "status": "processing",
@@ -1885,6 +2026,7 @@ mod tests {
         assert_eq!(cfg.poll_interval, Duration::from_secs(2));
         assert_eq!(cfg.order_timeout, Duration::from_secs(180));
         assert_eq!(cfg.cleanup_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.http01_challenges.lookup("missing"), None);
         assert_eq!(resolved_directory(&cfg), DEFAULT_ACME_DIRECTORY.to_string());
 
         let empty = AcmeIssuerConfig::new(
@@ -1903,6 +2045,168 @@ mod tests {
             Some("https://acme.test/directory".to_string()),
         );
         assert_eq!(resolved_directory(&custom), "https://acme.test/directory");
+    }
+
+    #[tokio::test]
+    async fn issue_http01_completes_order_and_cleans_tokens() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+        let store = Arc::new(Http01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "http-01";
+        let fake = FakeAcmeHttp::new_with_http01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_http01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let issued = issuer
+            .issue(IssueChallenge::Http01, &domains, &cancel)
+            .await
+            .expect("http-01 issuance should succeed");
+
+        assert!(!issued.cert_pem.is_empty());
+        assert!(fake.finalize_called());
+        assert_eq!(fake.challenge_ready_calls(), 2);
+        let observed = fake.http01_observed();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].0, "token-1");
+        assert!(observed[0].1.starts_with("token-1."));
+        assert!(observed[0].1.len() > "token-1.".len());
+        assert_eq!(observed[1].0, "token-2");
+        assert!(observed[1].1.starts_with("token-2."));
+        assert_eq!(store.lookup("token-1"), None);
+        assert_eq!(store.lookup("token-2"), None);
+        assert!(dns.add_calls().is_empty(), "http-01 must not add TXT");
+    }
+
+    #[tokio::test]
+    async fn issue_http01_rejects_wildcard_domains() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["*.example.com".to_string()];
+        let store = Arc::new(Http01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "http-01";
+        let fake = FakeAcmeHttp::new_with_http01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_http01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::Http01, &domains, &cancel)
+            .await;
+        let err = expect_issue_error(result, "wildcard http-01 must fail");
+        assert!(err.to_string().contains("wildcard"), "{err}");
+        assert_eq!(store.lookup("token-1"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_http01_errors_when_dns01_only_offered() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string()];
+        let store = Arc::new(Http01ChallengeStore::new());
+        let fake = FakeAcmeHttp::new(fake_acme_config(&domains));
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_http01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::Http01, &domains, &cancel)
+            .await;
+        let err = expect_issue_error(result, "missing http-01 challenge must fail");
+        assert!(
+            err.to_string()
+                .contains("no http-01 challenge offered"),
+            "{err}"
+        );
+        assert_eq!(store.lookup("token-1"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_http01_cleans_tokens_when_challenge_ready_fails() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+        let store = Arc::new(Http01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "http-01";
+        fake_cfg.challenge_ready_fails = true;
+        let fake = FakeAcmeHttp::new_with_http01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_http01_challenges(store.clone());
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::Http01, &domains, &cancel)
+            .await;
+        expect_issue_error(result, "challenge ready failure must fail issuance");
+        assert_eq!(store.lookup("token-1"), None);
+        assert_eq!(store.lookup("token-2"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_http01_cleans_tokens_on_order_timeout() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+        let store = Arc::new(Http01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "http-01";
+        fake_cfg.order_never_ready = true;
+        let fake = FakeAcmeHttp::new_with_http01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let mut cfg = acme_test_config(dir.path()).with_http01_challenges(store.clone());
+        cfg.order_timeout = Duration::from_millis(80);
+        let issuer = test_issuer(cfg, &lookup, &fake);
+        let cancel = CancellationToken::new();
+
+        let result = issuer
+            .issue(IssueChallenge::Http01, &domains, &cancel)
+            .await;
+        let err = expect_issue_error(result, "never-ready order must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(store.lookup("token-1"), None);
+        assert_eq!(store.lookup("token-2"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_http01_cleans_tokens_on_cancel() {
+        let dir = tempdir().expect("tempdir");
+        let domains = vec!["example.com".to_string()];
+        let store = Arc::new(Http01ChallengeStore::new());
+        let mut fake_cfg = fake_acme_config(&domains);
+        fake_cfg.challenge_type = "http-01";
+        fake_cfg.stall_path = Some("/chal/1".to_string());
+        let fake = FakeAcmeHttp::new_with_http01_store(fake_cfg, store.clone());
+        let dns = MockDns::new();
+        let lookup = FakeTxtLookup::new(&dns);
+        let cfg = acme_test_config(dir.path()).with_http01_challenges(store.clone());
+        let issuer = Arc::new(test_issuer(cfg, &lookup, &fake));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task_issuer = issuer.clone();
+        let task_domains = domains.clone();
+        let task = tokio::spawn(async move {
+            task_issuer
+                .issue(IssueChallenge::Http01, &task_domains, &task_cancel)
+                .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while store.lookup("token-1").is_none() {
+            assert!(Instant::now() < deadline, "token was never registered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        let result = task.await.expect("issue task join");
+        assert!(matches!(result, Err(SslError::Cancelled)));
+        assert_eq!(store.lookup("token-1"), None);
     }
 
     #[tokio::test]
