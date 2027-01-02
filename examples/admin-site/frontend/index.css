@@ -341,14 +341,14 @@ select:focus-visible {
   animation: fade-in 0.24s ease both;
 }
 
+/* Opacity-only: a retained transform on `.content > *` would become the
+   containing block for fixed modal/drawer backdrops and clip them. */
 @keyframes fade-in {
   from {
     opacity: 0;
-    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 

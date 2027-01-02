@@ -1040,6 +1040,14 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
         css_source.contains(".login-card") && css_source.contains(".editor-textarea"),
         "style.css missing admin UI styles"
     );
+    let fade_at = css_source
+        .find("@keyframes fade-in")
+        .expect("style.css must define fade-in keyframes");
+    let fade_block = &css_source[fade_at..css_source.len().min(fade_at + 200)];
+    assert!(
+        !fade_block.contains("transform"),
+        "fade-in keyframes must stay transform-free so fixed modal/drawer backdrops use the viewport: {fade_block}"
+    );
 
     let cookie = login(&app, ADMIN_HOST, ADMIN_PASSWORD).await;
     let page = get(&app, ADMIN_HOST, "/", &[("cookie", &cookie)]).await;
