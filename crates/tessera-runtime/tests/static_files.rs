@@ -432,13 +432,15 @@ fn server_files_are_never_served_from_root_mounts() {
     std::fs::create_dir_all(site.join("public")).unwrap();
     std::fs::create_dir_all(site.join("lib")).unwrap();
     std::fs::create_dir_all(site.join("templates")).unwrap();
+    std::fs::create_dir_all(site.join("frontend")).unwrap();
     std::fs::write(site.join("site.toml"), "id = \"x\"").unwrap();
     std::fs::write(site.join("index.js"), "module.exports = {}").unwrap();
     std::fs::write(site.join("lib/secret.js"), "secret").unwrap();
     std::fs::write(site.join("templates/page.html"), "secret").unwrap();
+    std::fs::write(site.join("frontend/index.js"), "secret").unwrap();
     std::fs::write(site.join("public/ok.txt"), "ok").unwrap();
 
-    for dir in [".", "", "./", "lib", "templates"] {
+    for dir in [".", "", "./", "lib", "templates", "frontend"] {
         assert!(
             StaticFiles::new(
                 site,

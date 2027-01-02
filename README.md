@@ -7,9 +7,10 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **单二进制、多站点**：一个进程按 Host 与可选挂载路径前缀路由多个站点（同一域名下可平级挂载多个站点）；未知 Host 会触发站点目录重扫，新站点自动发现。
 - **目录即站点**：`sites/<id>/` 就是一个完整站点，扁平 `site.toml` 是唯一配置源；支持热重载，加载失败保留旧 runtime。
 - **双站点运行时**：站点入口严格互斥，只能是 `index.js`（Boa）或 `index.wasm`（Wasmtime）。
-- **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
+- **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` **与原生 ESM `import`/`export`**（按文件语法自动识别，可混用）、内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
 - **Wasm 站点**：WASI 0.3 异步 Component，HTTP 入口 `wasi:http/service@0.3.0`（异步 `wasi:http/handler@0.3.0`）；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义异步 WIT `tessera:database@0.1.0`（`async func` + `stream<row>`）与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；站点级共享 KV 通过异步 `tessera:shared-kv@0.1.0` 在同站点 HTTP worker 与调度 worker 间共享（纯内存、可按站点配置容量/TTL/淘汰）；可选导出 `tessera:scheduler/handler@0.1.0` 的异步 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
+- **前端声明式 UI**：与模板引擎互相独立的单页应用方案；`frontend/index.js` 用纯 JS（`html` Proxy 标签工厂 + Signal + `model` 双向绑定 + 客户端路由）声明组件，站点加载时自动校验与版本化打包，支持 CSR、SPA 与同构 SSR + 水合，不依赖 Node.js。
 - **自动 SSL**：通过 ACME DNS-01 / HTTP-01 / TLS-ALPN-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署；证书按域名（host）绑定并可由同域名的无证书路径站点共享；配置 `server.https_listen` 后由本地部署证书直接对外提供 HTTPS（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
 - **资源限制**：请求体上限 1 MiB、响应体上限 16 MiB；每个站点的处理器/定时任务/实例调用受 `runtime_timeout`（默认 2s，范围 10ms–10m）约束。
@@ -75,15 +76,18 @@ sites/<id>/
 ├── index.wasm         # Wasm 站点入口（与 index.js 互斥）
 ├── lib/**/*.js        # JS 站点相对模块（可选）
 ├── templates/*.html   # MiniJinja 模板（可选）
+├── frontend/          # 前端 SPA（可选，独立于模板引擎）
+│   ├── index.js       # ESM 入口，默认导出根组件函数
+│   └── index.css      # 可选全局样式
 └── public/**          # 静态资源（可选，需 app.static 注册）
 ```
 
-每站点可写数据位于 `<data_dir>/sites/<id>/`，不放入站点目录。`site.toml`、`index.js`、`index.wasm`、`lib/`、`templates/` 等服务端文件永不静态暴露。
+每站点可写数据位于 `<data_dir>/sites/<id>/`，不放入站点目录。`site.toml`、`index.js`、`index.wasm`、`lib/`、`templates/`、`frontend/` 等服务端文件永不静态暴露；`frontend/` 中只有经版本化前端管线提供的编译产物可通过 `/_tessera/frontend/...` 访问。
 
 请求按 Host 与挂载路径匹配站点（精确 Host 组 > 单层通配 Host 组 > `default` 根兜底，同组内最长路径前缀优先，详见“同域名路径挂载站点”）；`/api/healthz` 与 ACME 验证路径为宿主保留接口，优先于 HTTPS 重定向与站点路由。JS 站点内部优先级：精确方法路由 > `any` 路由 > `app.static` > `app.notFound` > 根静态挂载 `404.html` / 纯文本 404；`/api/*` 未命中固定返回 JSON 404。
 
 - 每个站点拥有独立 worker 线程与 runtime；同一站点任意时刻只有一段 JS 在串行执行，但请求或定时任务等待异步 `http` 时其他请求与定时任务仍可继续推进，站点间互不影响。
-- 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
+- 每个站点监听 `site.toml`、入口文件、`lib/**/*.js`、`templates/**/*.html`、`frontend/**`、`public/**`；变化后构建新 runtime，成功才原子替换旧实例，失败保留旧 runtime 并记录日志。
 - 新站点目录或未知 Host 会自动触发重扫；仅当站点目录或 `site.toml` 被删除时才移除其路由。`site.toml` 无效、重载冲突或新 runtime 启动失败时保留旧配置/旧 runtime 并记录 ERROR；首次加载时运行时不健康仍保留该站点 Host 映射并返回 503，配置无效则跳过该站点。
 
 ## 配置
@@ -294,7 +298,7 @@ tessera --version
 `check` 不启动监听、不访问网络、不执行站点脚本、不签发证书，只校验：
 
 - `config.toml` 与站点 `site.toml`（字段、范围、入口互斥、目录名符合站点 ID 规则，且不再接受 `id` 字段）；
-- 模板文件可解析、JS 语法可编译、Wasm Component 可编译且导出符合 ABI；
+- 模板文件可解析、JS 语法可编译（`index.js` / `lib/**/*.js` 同时识别 CommonJS 与 ESM；ESM 入口会校验导入图与命名导出）、前端 `frontend/**/*.js` 模块语法与导入图可解析（相对导入必须显式 `.js`）、Wasm Component 可编译且导出符合 ABI；
 - 多站点扫描时额外校验全局证书规则：同一域名（host，不含 path）不能出现在多个证书目标中；每个存在 `aliyun-alb` 目标的 ALB listener 必须恰好一个 `default = true`（`local` 不参与）；`--site` 单站点模式只校验站点自身配置，不判断跨站点域名/listener 规则。
 
 支持 `--config <path>`、`--sites-dir <path>`，以及 `--site <dir>` 校验单个站点。成功输出 `check ok: <n> site(s)`，失败返回非零退出码并给出字段/站点错误路径。
@@ -424,27 +428,90 @@ app.proxy("/api", {
 处理器 `ctx` 字段：`method`、`path`、`host`、`headers`、`query`、`body`（JSON 请求体解析结果，否则 `null`）、`bodyText`、`bodyError`。响应方式：
 
 - `ctx.render(template, data?, status?)`：渲染 `templates/*.html`（MiniJinja 自动转义，自动合并基础变量，`data` 可覆盖）。
+- `ctx.page(props?, options?)`：返回前端 SPA 页面（独立于模板引擎，需站点存在 `frontend/index.js`）。`props` 传给根组件；`options` 支持 `ssr`（默认 `true`，设为 `false` 时只返回 CSR 空壳）、`status`（默认 200）、`title`（默认取 `props.title`）、`lang`（默认 `zh-CN`）。SSR 模式在服务端执行组件产出首屏 HTML 与 hook 状态，浏览器加载同一份前端产物完成水合；未知选项、非对象参数、渲染异常或未启用前端时返回 500。
 - `ctx.json(status, value, headers?)`、`ctx.text(status, text, headers?)`：指定状态码与可选响应头。
 - 直接返回普通对象/数组/字符串/数字/布尔值 → 200 JSON；返回 `undefined`/`null` → 204。
 
+### 前端声明式 UI（`frontend/`）
+
+`frontend/` 是一条**独立于 `templates/` 模板引擎**的前端页面方案：用纯 JS 声明式 API 写组件与页面，不需要 JSX/模板语法转换，也不依赖 Node.js。
+
+```js
+// frontend/index.js（原生 ESM；默认导出根组件）
+import { html, signal, computed, useSignal, router, link } from "tessera";
+
+const routes = {
+  "/": () => {
+    const count = useSignal(0);
+    const name = signal("Ada");
+    const doubled = computed(() => count() * 2);
+    return html.section({ class: ["card", { active: count() % 2 === 0 }] },
+      html.h1("Hello, ", name),
+      html.input({ model: name, placeholder: "你的名字" }), // 双向绑定
+      html.p("count = ", count, ", doubled = ", doubled),
+      html.button({ onClick: () => count.update((n) => n + 1) }, "+1")
+    );
+  },
+  "/about/:id": (props) => html.p("About ", props.params.id, " q=", props.query.q || ""),
+  "*": () => html.p("Not Found")
+};
+
+export default function App(props) {
+  return html.div(
+    html.nav(link("/", "Home"), link("/about/7", "About")),
+    html.main(router(routes, props))
+  );
+}
+```
+
+```js
+// 站点 index.js：服务端路由交回前端页面；API 仍由普通路由处理
+app.get("/", function (ctx) { return ctx.page({ title: "首页" }); });
+app.get("/api/ping", function () { return { ok: true }; });
+app.notFound(function (ctx) { return ctx.page({ title: "Not Found" }); }); // SPA 深链回退
+```
+
+- **运行时 API（模块名 `"tessera"`，由 Tessera 内置）**
+  - `html`：可调用 Proxy 标签工厂。`html.div(...)`、`html(App, props, ...children)` 渲染组件、`html.fragment(...)` 返回片段；支持 `class`/`style`（对象或字符串）、事件 `onClick`/`onInput` 等、布尔/普通属性。Signal/Computed 作为子节点或属性值时自动解包并追踪。
+  - 响应式：`signal(initial)`（可调用读取，`.set` / `.update` / `.peek`）、`computed(fn)`、`effect(fn)`、`batch(fn)`、`untrack(fn)`、`flushSync(fn?)`。
+  - 双向绑定：`html.input({ model: name })`（文本/复选框/单选框）、`html.textarea({ model: text })`、`html.select({ model: value }, ...)`；`bind(signal, extraProps?)` 返回可展开的 `{ model }` 属性对象；组件可用 `props.model` 透传同一个 Signal。
+  - 组件 Hook：`useSignal(initial)`（SSR 收集状态、水合恢复）、`useMemo(fn, deps?)`、`useEffect(fn, deps?)`（仅客户端运行，支持清理函数）。
+  - 路由：`router(routes, sharedProps?)` 支持 `:param` 与 `*` 通配；路由组件接收 `{ params, query, path, search, ...sharedProps }`。`link(to, props?, ...children)` 生成站内链接并自动带 `baseURL` 路径；`navigate(to, { replace? })` 编程式跳转；客户端自动拦截同源站内 `<a>` 点击（History API + `popstate`）。
+  - 手动入口：`createRoot(target).render(App, props?)` / `.hydrate(...)` / `.unmount()`、`mount(App, target, props?)`、`hydrate(App, target, props?)`；HTML 壳自动调用 `start(App)`。
+- **同构 SSR + 水合**：`ctx.page` 在 Boa 中执行同一份 `frontend/` 源码并输出首屏 HTML（组件边界注释标记）与 Hook 状态；浏览器加载同一份源码（原生 ESM + import map）复用服务端 DOM 并恢复状态，结构不匹配时自动回退为客户端挂载。SSR 不执行 `effect`/`useEffect`。
+- **编译与资源**：站点加载（含热重载、`tessera check`）时自动扫描 `frontend/**/*.js`，校验 ESM 语法与导入图；相对导入必须写 `.js` 后缀，裸导入仅支持 `"tessera"`，符号链接/越界路径被拒绝。`frontend/index.css` 若存在会作为全局样式自动注入。
+  - 版本化资源前缀：`/_tessera/frontend/<version>/runtime.js`、`boot.js`、`style.css`、`src/<相对路径>`；GET/HEAD 返回 `Cache-Control: public, max-age=31536000, immutable`，其他方法 405，版本/文件不存在 404。
+  - HTML 壳使用 `app.baseURL` 拼接资源绝对地址（路径挂载站点同样适用），并通过 `__tessera_data__` JSON 注入 `mode`、`props`、`state`、`basePath`（转义防脚本闭合）。
+
 模块与限制：
 
-- `require` 仅支持内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`）；相对模块解析顺序为 `<path>.js` → `<path>/index.js`，只允许在加载阶段使用，越界加载会被拒绝。
+- **CommonJS 与 ESM 双轨**：`index.js` 与 `lib/**/*.js` 默认按 CommonJS（`require` / `module.exports` / `exports`）执行；包含顶层 ESM 语法（`import` / `export` / `import.meta` / 顶层 `await` 等导致 CommonJS 包装无法解析）的文件会自动按原生 ES Module 执行。入口 `index.js` 可直接写 ESM，ESM 的相对导入同样支持 `<path>.js` 与 `<path>/index.js` 解析顺序，可使用 `import.meta` 与顶层 `await`（加载阶段可用的 Promise/同步逻辑；不可在加载阶段等待需要请求上下文的 `http`/`app.db`）。
+- **ESM 内置模块**：`import http from "http"`、`import { digest, hmac } from "hash"`、`import { randomUUID } from "crypto"`、`import { sign } from "jwt"`、`import { parse } from "url"`（`sites` 同理）；默认导出为与 `require` 相同的冻结模块对象，命名导出为各模块公开函数（`http` 的 `delete` 可用 `import { delete as del } from "http"`）。
+- **互操作**：ESM 可以 `import legacy from "./lib/legacy.js"` 导入 CommonJS 模块，默认导出为 `module.exports`（不提供 CJS 命名导出静态分析）；CommonJS 的 `require` 不支持加载 ESM，会报 `require cannot load ES module: ... (use import instead)`。ESM 模块中没有 `require`/`module.exports`，请使用 `import`/`export`。
+- `require` 仅支持内置模块 `http` / `hash` / `crypto` / `jwt` / `url`（及授权站点的 `sites`）、站点内相对 `./` / `../` 路径与 CommonJS（`module.exports` / `exports`）；相对模块解析顺序为 `<path>.js` → `<path>/index.js`，只允许在加载阶段使用，越界加载会被拒绝。ESM 导入相对路径同样只允许 `.js` 模块与 `./`/`../` 路径，裸导入仅支持上述内置模块。
 - 支持 `async`/`await`/Promise；同一站点可同时存在多个等待中的操作（如等待 `http` 的请求或定时任务），等待期间其他请求与定时任务继续执行。未捕获异常返回 500，操作超过 `runtime_timeout` 时请求返回 504、定时任务记录超时日志并继续后续调度，站点 worker 在错误后仍可继续处理后续请求。
-- 除 `http`、`hash`、`crypto`、`jwt`、`url` 五个内置模块外，不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 等其他 Node 内置模块或全局；也不提供 Web `fetch`/Web Crypto/动态 `import()`；`console.log/info/warn/error` 写入宿主结构化日志。
+- 除 `http`、`hash`、`crypto`、`jwt`、`url`（以及显式授权站点的 `sites`）内置模块外，不暴露 `fs`、`process`、`Buffer`、`child_process`、`setTimeout`/`setInterval` 等其他 Node 内置模块或全局；也不提供 Web `fetch`/Web Crypto/动态 `import()`（静态 ESM `import`/`export` 已支持）；`console.log/info/warn/error` 写入宿主结构化日志。
 - 配置任意 `[databases.<name>]` 后提供完整异步 `app.db` 运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、查询构建器、`raw`/`exec`、事务、命名连接与读写分离）；未配置数据库时 `app.db === undefined`。调用返回 Promise，仅在加载完成后的请求处理器与定时任务中可用，DSN 不会暴露给 JS 或日志。详见下方“数据库 app.db”。
 
 ### JS 内置模块
 
 ```js
+// CommonJS
 const http = require("http");
 const hash = require("hash");
 const crypto = require("crypto");
 const jwt = require("jwt");
 const url = require("url");
+
+// ESM（同文件或另一模块中；相对导入需在站点内）
+import http from "http";
+import { digest, hmac } from "hash";
+import { randomUUID } from "crypto";
+import jwt, { sign } from "jwt";
+import { parse } from "url";
 ```
 
-- **解析、缓存与冻结**：`require(spec)` 先匹配 bare 内置名 `http` / `hash` / `crypto` / `jwt` / `url`，未命中时再按相对路径 `./` / `../` 解析；其他 bare 名报错。每个 runtime 单独缓存内置模块，`require("crypto") === require("crypto")`，模块对象及其子命名空间对象递归 `Object.freeze`，不可修改。未知内置名或内部加载失败导致站点加载失败。
+- **解析、缓存与冻结**：`require(spec)` 先匹配 bare 内置名 `http` / `hash` / `crypto` / `jwt` / `url`（及 `sites`），未命中时再按相对路径 `./` / `../` 解析；其他 bare 名报错。ESM 静态导入的内置模块与 `require` 共享同一缓存和冻结对象（`import crypto from "crypto"` 与 `require("crypto")` 等价）；每个 runtime 单独缓存，模块对象及其子命名空间对象递归 `Object.freeze`，不可修改。未知内置名或内部加载失败导致站点加载失败。
 - **加载阶段限制**：`require` 只在加载阶段可用，请在入口或相对模块顶层保存模块对象供处理器/定时任务使用。`hash` / `crypto` / `jwt` / `url` 在加载阶段与请求/定时任务执行期间均可调用；`http` 可以在加载阶段 `require` 得到对象，但 `http.request` / `get` / `head` / `post` / `put` / `patch` / `delete` 只有在存在当前活动操作（请求处理器、`notFound`、定时任务回调）时才能调用，在加载阶段或操作结束后调用会同步抛 `Error`（加载阶段调用会导致站点加载失败）。
 - **通用选项与错误**：选项省略、`undefined` 或 `null` 时使用默认值；提供时必须是普通对象（非数组/函数），出现未知字段、字段类型错误、非有限数字或越界值同步抛 `TypeError`。算法、数据、密钥、认证校验失败抛 `Error`。错误信息只包含字段名、选项名或安全原因，不回显密钥、PEM、token、密码、请求/响应体、Header 值或 URL 查询串。
 - **编码**：支持 `utf8`、`utf-8`（等价 `utf8`）、`hex`、`base64`、`base64url`，编码名忽略大小写与首尾空白，其他值同步抛 `TypeError`。`utf8` 输出要求字节为合法 UTF-8，否则抛 `Error`（`http` 的 `responseType: "text"` 例外，非法字节替换为 U+FFFD）；`hex` 必须是偶数长度十六进制且不含空白；`base64` 必须是严格标准 Base64（带 `=` 填充、不接受空白）；`base64url` 输出无填充，输入接受无填充或正确带填充，使用 `-`/`_` 字母表且不接受空白。所有同步工具单次输入与输出上限均为 16 MiB，超限抛 `Error`。
@@ -708,11 +775,11 @@ app.get("/api/items", async function (ctx) {
 
 ## 站点管理能力（`sites`）与示例管理站点
 
-Tessera 提供一个配置授权的通用 JS 宿主能力 `sites`，并在仓库 `examples/admin-site/` 提供普通 JS 示例管理站点（demo），用于可视化查看/新建站点、编辑 `site.toml`、编辑/删除源码、分块上传文件以及删除站点。
+Tessera 提供一个配置授权的通用 JS 宿主能力 `sites`，并在仓库 `examples/admin-site/` 提供示例管理站点（demo），用于可视化查看/新建站点、编辑 `site.toml`、编辑/删除源码、分块上传文件以及删除站点。该示例服务端入口使用原生 ESM（`import sites from "sites"` 等），前端位于 `frontend/`，完全使用新的声明式 UI（`html` Proxy、Signal、`link`/路由、SSR + 水合）与 `ctx.page`，不再使用 `templates/` 模板或 `public/` 手写页面脚本。
 
 ### 授权配置（仅来自 `config.toml`）
 
-只有全局 `config.toml` 中被显式授权的站点才能通过 `require("sites")` 加载该能力；`site.toml` 不承载任何授权字段，也不会被解析用于授权。未配置授权的站点 `require("sites")` 失败（`unknown builtin module`），普通站点仍无 `fs`、`process` 或其他通用文件能力。
+只有全局 `config.toml` 中被显式授权的站点才能通过 `require("sites")` 或 ESM `import sites from "sites"` 加载该能力；`site.toml` 不承载任何授权字段，也不会被解析用于授权。未配置授权的站点加载 `sites` 失败（`unknown builtin module`），普通站点仍无 `fs`、`process` 或其他通用文件能力。
 
 ```toml
 # config.toml：只有被显式授权的站点才能加载 sites 模块
@@ -745,9 +812,9 @@ allow_delete = false
 
 ### 权限边界与可写范围
 
-- 所有操作先校验目标站点在授权范围内；`sites` 能力只可写授权目标站点 `sites_root/<id>/` 下的白名单路径：`index.js`、`index.wasm`、`lib/**/*.js`、`templates/*.html`、`public/**`。
-- `site.toml` 只能经配置 API 修改（可视化草稿或原始 TOML，带 revision 校验）；源码文件 API 拒绝读写 `site.toml`。授权站点自身与 `config.toml` 不可由管理界面修改。
-- 域名配置项支持 `host` / `path` / `certificate`：读取草稿时保留 `domains[].path`（`sites_get` 返回规范化路径字符串，根路径为 `"/"`）；保存时非根 `path` 写回 `site.toml`，根路径 `/` 省略不写；跨站点域名冲突校验按 `(host, path)` 判断，允许同一 host 的不同 path 共存；证书域名声明与其他站点的证书目标冲突时也拒绝保存。示例管理台的域名行提供 path 输入框，站点列表展示非根路径（如 `example.com/inkos`）。
+- 所有操作先校验目标站点在授权范围内；`sites` 能力只可写授权目标站点 `sites_root/<id>/` 下的白名单路径：`index.js`、`index.wasm`、`lib/**/*.js`、`templates/*.html`、`public/**`、`frontend/**/*.js`、`frontend/index.css`。
+- `site.toml` 只能经配置 API 修改（可视化草稿或原始 TOML，带 revision 校验）；源码文件 API 拒绝读写 `site.toml`。授权站点自身与 `config.toml` 不可由管理界面修改。示例管理台创建站点支持多域名与 `settings`；站点配置页提供基础字段、域名、证书/TLS、数据库、WASM 与 `settings` 可视化编辑器，并保留原始 TOML、revision 冲突校验与危险操作页签；源码管理支持目录树、多标签编辑、语法高亮、查找替换、文件上传/删除队列与中止上传。
+- 域名配置项支持 `host` / `path` / `certificate`：读取草稿时保留 `domains[].path`（`sites_get` 返回规范化路径字符串，根路径为 `"/"`）；保存时非根 `path` 写回 `site.toml`，根路径 `/` 省略不写；跨站点域名冲突校验按 `(host, path)` 判断，允许同一 host 的不同 path 共存；证书域名声明与其他站点的证书目标冲突时也拒绝保存。示例管理台站点列表展示非根路径（如 `example.com/inkos`）。
 - 路径校验拒绝绝对路径、`..`/`.` 段、反斜杠、NUL/控制字符、隐藏段、Windows 保留设备名与符号链接，并经由 `cap-std` 目录句柄操作；`sites_root` 之外永不可写。
 - 每次写入/删除/创建/上传提交前先构建完整快照并校验（配置、入口互斥、模板、JS/Wasm、跨站点 `(host, path)`/default 冲突与跨站点证书域名冲突）；校验失败不修改真实站点文件。成功提交由现有 watcher 触发热重载；事务失败自动回滚。
 

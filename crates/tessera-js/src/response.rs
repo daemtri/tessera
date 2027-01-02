@@ -11,6 +11,7 @@ pub(crate) enum ResponseKind {
     Text,
     Empty,
     Render,
+    Page,
 }
 
 #[derive(Debug)]
@@ -20,12 +21,23 @@ pub(crate) struct RenderPayload {
 }
 
 #[derive(Debug)]
+pub(crate) struct PagePayload {
+    pub(crate) mode: String,
+    pub(crate) html: String,
+    pub(crate) state: Value,
+    pub(crate) props: Value,
+    pub(crate) title: Option<String>,
+    pub(crate) lang: Option<String>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ParsedResponse {
     pub(crate) kind: ResponseKind,
     pub(crate) status: StatusCode,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Bytes,
     pub(crate) render: Option<RenderPayload>,
+    pub(crate) page: Option<PagePayload>,
 }
 
 #[derive(Debug)]
@@ -57,6 +69,7 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
         Some("text") => ResponseKind::Text,
         Some("empty") => ResponseKind::Empty,
         Some("render") => ResponseKind::Render,
+        Some("page") => ResponseKind::Page,
         _ => return Err("invalid response kind".to_string()),
     };
     let status_num = obj
@@ -71,7 +84,7 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
 
     let headers = parse_headers(obj.get("headers"))?;
     let body = match kind {
-        ResponseKind::Empty | ResponseKind::Render => Bytes::new(),
+        ResponseKind::Empty | ResponseKind::Render | ResponseKind::Page => Bytes::new(),
         ResponseKind::Json | ResponseKind::Text => {
             let body_str = obj
                 .get("body")
@@ -96,6 +109,51 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
     } else {
         None
     };
+    let page = if kind == ResponseKind::Page {
+        let mode = obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|mode| *mode == "ssr" || *mode == "csr")
+            .ok_or_else(|| "invalid page mode".to_string())?
+            .to_string();
+        let html = obj
+            .get("html")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing page html".to_string())?
+            .to_string();
+        let state_str = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing page state".to_string())?;
+        let state: Value =
+            serde_json::from_str(state_str).map_err(|_| "invalid page state".to_string())?;
+        let props_str = obj
+            .get("props")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing page props".to_string())?;
+        let props: Value =
+            serde_json::from_str(props_str).map_err(|_| "invalid page props".to_string())?;
+        let title = match obj.get("title") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err("invalid page title".to_string()),
+        };
+        let lang = match obj.get("lang") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err("invalid page lang".to_string()),
+        };
+        Some(PagePayload {
+            mode,
+            html,
+            state,
+            props,
+            title,
+            lang,
+        })
+    } else {
+        None
+    };
 
     Ok(Outcome::Success(ParsedResponse {
         kind,
@@ -103,6 +161,7 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
         headers,
         body,
         render,
+        page,
     }))
 }
 
@@ -150,6 +209,9 @@ pub(crate) fn build_response(parsed: ParsedResponse) -> Result<RuntimeResponse, 
         ResponseKind::Empty => {}
         ResponseKind::Render => {
             return Err("render response requires template rendering".to_string());
+        }
+        ResponseKind::Page => {
+            return Err("page response requires frontend shell rendering".to_string());
         }
     }
 

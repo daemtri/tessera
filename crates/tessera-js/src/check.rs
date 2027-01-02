@@ -3,10 +3,14 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use boa_engine::{Script, Source, context::ContextBuilder};
+use boa_engine::JsError as BoaJsError;
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::context::ContextBuilder;
 
 use crate::JsError;
+use crate::esm::{SiteModuleLoader, SourceKind, classify_source};
 
 /// Parse and compile `index.js` and `lib/**/*.js` without executing any code.
 ///
@@ -51,20 +55,67 @@ pub fn check_js_syntax(site_dir: &Path) -> Result<(), JsError> {
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let site_loader = Rc::new(SiteModuleLoader::new(root.clone(), None));
     let mut context = ContextBuilder::new()
+        .module_loader(site_loader.clone())
         .build()
         .map_err(|err| JsError::Load(format!("failed to create js parser context: {err}")))?;
 
+    let mut entry_esm = None;
     for (label, file) in &files {
         let source = fs::read_to_string(file)
             .map_err(|err| JsError::Io(format!("failed to read {label}: {err}")))?;
-        let wrapped = format!(
-            "(function (module, exports, require, __filename, __dirname) {{\n{source}\n}});\n"
-        );
-        Script::parse(Source::from_bytes(wrapped.as_bytes()), None, &mut context)
+        let kind = classify_source(&source, file, &mut context)
             .map_err(|err| JsError::Syntax(format!("{label}: {err}")))?;
+        if label == "index.js"
+            && let SourceKind::Esm(module) = kind
+        {
+            entry_esm = Some(module);
+        }
     }
+    if let Some(entry_module) = entry_esm {
+        validate_esm_entry(&mut context, &entry_module)?;
+    }
+    crate::frontend::check_frontend(&root)?;
     Ok(())
+}
+
+fn validate_esm_entry(
+    context: &mut boa_engine::Context,
+    module: &boa_engine::Module,
+) -> Result<(), JsError> {
+    let promise = module.load(context);
+    context
+        .run_jobs()
+        .map_err(|err| JsError::Load(format!("failed to check ES module graph: {err}")))?;
+    match promise.state() {
+        PromiseState::Fulfilled(_) => {}
+        PromiseState::Rejected(value) => {
+            let err = BoaJsError::from_opaque(value);
+            return Err(JsError::Load(format!(
+                "ES module import error: {}",
+                truncate_check_error(&err.to_string(), 400)
+            )));
+        }
+        PromiseState::Pending => {
+            return Err(JsError::Load(
+                "ES module graph check is pending".to_string(),
+            ));
+        }
+    }
+    module
+        .link(context)
+        .map_err(|err| JsError::Load(format!("ES module link error: {err}")))?;
+    Ok(())
+}
+
+fn truncate_check_error(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut out: String = value.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
 }
 
 fn collect_js_files(

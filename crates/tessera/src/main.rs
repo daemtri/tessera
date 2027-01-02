@@ -339,6 +339,20 @@ async fn shutdown_signal() {
 }
 
 fn check_command(args: CheckArgs) -> Result<(), String> {
+    // Boa's parser builds deeply nested ASTs for large declarative frontend
+    // modules. Keep `tessera check` working even on platforms with a small
+    // main-thread stack (notably Windows) by running validation on a worker
+    // thread with a generous stack.
+    std::thread::Builder::new()
+        .name("tessera-check".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || check_command_inner(args))
+        .map_err(|err| format!("failed to start check thread: {err}"))?
+        .join()
+        .map_err(|_| "check worker thread failed".to_string())?
+}
+
+fn check_command_inner(args: CheckArgs) -> Result<(), String> {
     let mut config = if args.site.is_none() || args.config.is_some() {
         Some(resolve_app_config(args.config.as_deref())?)
     } else {

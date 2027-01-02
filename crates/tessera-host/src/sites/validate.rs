@@ -53,7 +53,7 @@ pub(crate) fn collect_snapshot_files(site_dir: &Path) -> Result<Vec<String>, Sit
         }
     }
 
-    for root_name in ["lib", "templates", "public"] {
+    for root_name in ["lib", "templates", "public", "frontend"] {
         let root_path = site_dir.join(root_name);
         match std::fs::symlink_metadata(&root_path) {
             Ok(meta) => {
@@ -96,9 +96,10 @@ fn walk_snapshot_dir(
         }
         let rel = format!("{prefix}/{name}");
         if file_type.is_dir() {
-            let descend = matches!(prefix, "lib" | "public")
+            let descend = matches!(prefix, "lib" | "public" | "frontend")
                 || prefix.starts_with("lib/")
-                || prefix.starts_with("public/");
+                || prefix.starts_with("public/")
+                || prefix.starts_with("frontend/");
             let segments: Vec<&str> = rel.split('/').collect();
             if descend
                 && segments.len() < MAX_PATH_SEGMENTS
@@ -220,6 +221,40 @@ fn template_error_summary(error: &TemplateError) -> &'static str {
         TemplateError::Parse(_) => "模板语法校验失败",
         TemplateError::Render(_) => "模板校验失败",
         TemplateError::Io(_) => "模板目录读取失败",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_accepts_frontend_sources_and_styles() {
+        let root = tempfile::tempdir().unwrap();
+        let sites = root.path().join("sites");
+        let site = sites.join("demo");
+        std::fs::create_dir_all(site.join("frontend")).unwrap();
+        std::fs::write(
+            site.join("site.toml"),
+            "base_url=\"https://demo.example.com\"\n[[domains]]\nhost=\"demo.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            site.join("index.js"),
+            "app.get(\"/\", function (ctx) { return ctx.page({}); });",
+        )
+        .unwrap();
+        std::fs::write(
+            site.join("frontend/index.js"),
+            "import { html } from \"tessera\";\nexport default function App() { return html.h1(\"ok\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(site.join("frontend/index.css"), "h1 { color: red; }\n").unwrap();
+
+        let files = collect_snapshot_files(&site).unwrap();
+        assert!(files.contains(&"frontend/index.js".to_string()));
+        assert!(files.contains(&"frontend/index.css".to_string()));
+        validate_snapshot(&site, "demo", &sites).unwrap();
     }
 }
 
