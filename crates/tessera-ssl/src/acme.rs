@@ -575,6 +575,7 @@ fn challenge_type_label(challenge_type: &ChallengeType) -> &'static str {
     match challenge_type {
         ChallengeType::Dns01 => "dns-01",
         ChallengeType::Http01 => "http-01",
+        ChallengeType::TlsAlpn01 => "tls-alpn-01",
         _ => "unknown",
     }
 }
@@ -597,6 +598,7 @@ pub(crate) enum IssueChallenge<'a> {
         ttl: u32,
     },
     Http01,
+    TlsAlpn01,
 }
 
 #[async_trait]
@@ -630,12 +632,20 @@ impl CertificateIssuer for AcmeIssuer {
         if cancel.is_cancelled() {
             return Err(SslError::Cancelled);
         }
-        if matches!(challenge, IssueChallenge::Http01)
-            && domains.iter().any(|domain| domain.starts_with("*."))
-        {
-            return Err(SslError::Acme(
-                "http-01 does not support wildcard domains".to_string(),
-            ));
+        if domains.iter().any(|domain| domain.starts_with("*.")) {
+            match challenge {
+                IssueChallenge::Http01 => {
+                    return Err(SslError::Acme(
+                        "http-01 does not support wildcard domains".to_string(),
+                    ));
+                }
+                IssueChallenge::TlsAlpn01 => {
+                    return Err(SslError::Acme(
+                        "tls-alpn-01 does not support wildcard domains".to_string(),
+                    ));
+                }
+                IssueChallenge::Dns01 { .. } => {}
+            }
         }
         if let IssueChallenge::Dns01 { zone, .. } = challenge
             && zone.trim().is_empty()
@@ -841,6 +851,9 @@ impl CertificateIssuer for AcmeIssuer {
                 }
                 result
             }
+            IssueChallenge::TlsAlpn01 => Err(SslError::Acme(
+                "tls-alpn-01 issuance is not implemented".to_string(),
+            )),
         }
     }
 }

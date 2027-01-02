@@ -26,6 +26,9 @@ struct ServeArgs {
     /// Listen address override (e.g. 127.0.0.1:8080).
     #[arg(long, value_name = "ADDR")]
     listen: Option<String>,
+    /// HTTPS listen address override (e.g. 0.0.0.0:443).
+    #[arg(long, value_name = "ADDR")]
+    https_listen: Option<String>,
     /// Sites root directory override.
     #[arg(long, value_name = "PATH")]
     sites_dir: Option<PathBuf>,
@@ -93,6 +96,7 @@ fn merge_serve(parent: ServeArgs, child: ServeArgs) -> ServeArgs {
     ServeArgs {
         config: child.config.or(parent.config),
         listen: child.listen.or(parent.listen),
+        https_listen: child.https_listen.or(parent.https_listen),
         sites_dir: child.sites_dir.or(parent.sites_dir),
         data_dir: child.data_dir.or(parent.data_dir),
         base_url: child.base_url.or(parent.base_url),
@@ -158,11 +162,17 @@ fn apply_sites_dir(app: &mut AppConfig, dir: Option<&Path>) -> Result<(), String
 }
 
 fn apply_serve_overrides(app: &mut AppConfig, args: &ServeArgs) -> Result<(), String> {
-    if args.listen.is_some() || args.base_url.is_some() {
+    if args.listen.is_some() || args.base_url.is_some() || args.https_listen.is_some() {
         let mut source = String::from("[server]\n");
         if let Some(value) = &args.listen {
             source.push_str(&format!(
                 "listen = {}\n",
+                toml::Value::String(value.clone())
+            ));
+        }
+        if let Some(value) = &args.https_listen {
+            source.push_str(&format!(
+                "https_listen = {}\n",
                 toml::Value::String(value.clone())
             ));
         }
@@ -176,6 +186,9 @@ fn apply_serve_overrides(app: &mut AppConfig, args: &ServeArgs) -> Result<(), St
             .map_err(|err| format!("invalid CLI override: {}", err.sanitized()))?;
         if args.listen.is_some() {
             app.server.listen = parsed.server.listen;
+        }
+        if args.https_listen.is_some() {
+            app.server.https_listen = parsed.server.https_listen;
         }
         if args.base_url.is_some() {
             app.server.base_url = parsed.server.base_url;

@@ -32,6 +32,7 @@ pub struct SitesGrantConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
+    pub https_listen: Option<SocketAddr>,
     pub base_url: Option<String>,
     pub data_dir: PathBuf,
     pub trust_proxy: bool,
@@ -65,6 +66,7 @@ struct RawAppConfig {
 #[serde(deny_unknown_fields)]
 struct RawServerConfig {
     listen: Option<String>,
+    https_listen: Option<String>,
     base_url: Option<String>,
     data_dir: Option<String>,
     trust_proxy: Option<bool>,
@@ -104,6 +106,7 @@ pub fn default_app_config(base_dir: &Path) -> AppConfig {
             listen: DEFAULT_LISTEN
                 .parse()
                 .expect("valid default listen address"),
+            https_listen: None,
             base_url: None,
             data_dir: base_dir.join("data"),
             trust_proxy: false,
@@ -129,6 +132,25 @@ pub fn parse_app_config(source: &str, base_dir: &Path) -> Result<AppConfig, Conf
     let listen: SocketAddr = listen_raw
         .parse()
         .map_err(|err| ConfigError::invalid("server.listen", format!("不是合法监听地址: {err}")))?;
+
+    let https_listen_raw = raw
+        .server
+        .https_listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let https_listen: Option<SocketAddr> = match https_listen_raw {
+        Some(value) => Some(value.parse().map_err(|err| {
+            ConfigError::invalid("server.https_listen", format!("不是合法监听地址: {err}"))
+        })?),
+        None => None,
+    };
+    if https_listen == Some(listen) {
+        return Err(ConfigError::invalid(
+            "server.https_listen",
+            "不能与 server.listen 相同",
+        ));
+    }
 
     let base_url = match raw.server.base_url.as_deref() {
         Some(value) if !value.trim().is_empty() => {
@@ -176,6 +198,7 @@ pub fn parse_app_config(source: &str, base_dir: &Path) -> Result<AppConfig, Conf
     Ok(AppConfig {
         server: ServerConfig {
             listen,
+            https_listen,
             base_url,
             data_dir,
             trust_proxy,

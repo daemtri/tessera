@@ -256,6 +256,15 @@ impl SslManager {
                     .map_err(|err| stage_error("issue certificate", err))?;
                 (issued, "-")
             }
+            CertificateChallenge::TlsAlpn01 => {
+                let issued = self
+                    .deps
+                    .issuer
+                    .issue(IssueChallenge::TlsAlpn01, &target.domains, cancel)
+                    .await
+                    .map_err(|err| stage_error("issue certificate", err))?;
+                (issued, "-")
+            }
         };
         let new_id = deployer
             .provision(target, &issued)
@@ -334,7 +343,7 @@ fn is_default_alb(deploy: &DeployConfig) -> bool {
 fn challenge_dns_provider(target: &SslTarget) -> &str {
     match &target.challenge {
         CertificateChallenge::Dns01 { dns, .. } => dns.provider.as_str(),
-        CertificateChallenge::Http01 => "-",
+        CertificateChallenge::Http01 | CertificateChallenge::TlsAlpn01 => "-",
     }
 }
 
@@ -470,6 +479,7 @@ mod tests {
     enum IssuedVia {
         Dns01 { zone: String, ttl: u32 },
         Http01,
+        TlsAlpn01,
     }
 
     struct IssueCall {
@@ -509,6 +519,13 @@ mod tests {
                         .expect("events lock")
                         .push("issue:http-01".to_string());
                     IssuedVia::Http01
+                }
+                IssueChallenge::TlsAlpn01 => {
+                    self.events
+                        .lock()
+                        .expect("events lock")
+                        .push("issue:tls-alpn-01".to_string());
+                    IssuedVia::TlsAlpn01
                 }
             };
             self.calls
@@ -896,6 +913,18 @@ mod tests {
         }
     }
 
+    fn make_tls_alpn01_target(id: &str, zone: &str) -> SslTarget {
+        let (site_id, name) = id.split_once('/').expect("target id has slash");
+        SslTarget {
+            id: id.to_string(),
+            site_id: site_id.to_string(),
+            name: name.to_string(),
+            domains: vec![zone.to_string(), format!("www.{zone}")],
+            challenge: CertificateChallenge::TlsAlpn01,
+            deploy: DeployConfig::Local,
+        }
+    }
+
     fn cert_state_for(
         target: &SslTarget,
         cert_identifier: &str,
@@ -1028,6 +1057,53 @@ mod tests {
     async fn valid_state_under_http01_only_syncs() {
         let env = TestEnv::new();
         let target = make_http01_target("site/cert", "example.com");
+        let cert = cert_state_for(&target, "cert-valid", env.now + TimeDuration::days(60));
+        env.save_state(&state_with(&target, cert));
+        let manager = env.manager(vec![target.clone()]);
+        let errors = manager.ensure(&CancellationToken::new()).await;
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert!(env.issuer.calls.lock().expect("issuer calls").is_empty());
+        assert_eq!(env.dns_factory.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            env.world
+                .validate_calls
+                .lock()
+                .expect("validate calls")
+                .as_slice(),
+            &[("site/cert".to_string(), "cert-valid".to_string())]
+        );
+        assert_eq!(env.world.sync_calls.lock().expect("sync calls").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tlsalpn01_target_skips_dns_factory_and_issues() {
+        let env = TestEnv::new();
+        let target = make_tls_alpn01_target("site/cert", "example.com");
+        let manager = env.manager(vec![target.clone()]);
+        let errors = manager.ensure(&CancellationToken::new()).await;
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(env.dns_factory.calls.load(Ordering::SeqCst), 0);
+        let issue_calls = env.issuer.calls.lock().expect("issuer calls");
+        assert_eq!(issue_calls.len(), 1);
+        assert_eq!(issue_calls[0].via, IssuedVia::TlsAlpn01);
+        assert_eq!(issue_calls[0].domains, target.domains);
+        drop(issue_calls);
+        assert_eq!(
+            env.world
+                .provision_calls
+                .lock()
+                .expect("provision calls")
+                .as_slice(),
+            &["site/cert".to_string()]
+        );
+        let state = env.load_state().expect("state");
+        assert_eq!(state.certificates["site/cert"].cert_identifier, "cert-new");
+    }
+
+    #[tokio::test]
+    async fn valid_state_under_tlsalpn01_only_syncs() {
+        let env = TestEnv::new();
+        let target = make_tls_alpn01_target("site/cert", "example.com");
         let cert = cert_state_for(&target, "cert-valid", env.now + TimeDuration::days(60));
         env.save_state(&state_with(&target, cert));
         let manager = env.manager(vec![target.clone()]);

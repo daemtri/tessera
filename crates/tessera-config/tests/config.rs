@@ -905,9 +905,88 @@ fn site_certificate_http01_rejects_zone_dns_and_wildcards() {
 }
 
 #[test]
+fn app_https_listen_defaults_parses_and_validates() {
+    let base = Path::new("/tmp/tessera");
+    assert_eq!(default_app_config(base).server.https_listen, None);
+    let cfg = parse_app_config("[server]\nhttps_listen = \"0.0.0.0:443\"\n", base).unwrap();
+    assert_eq!(
+        cfg.server.https_listen,
+        Some("0.0.0.0:443".parse().unwrap())
+    );
+    for empty in ["", "   "] {
+        let src = format!("[server]\nhttps_listen = \"{empty}\"\n");
+        let cfg = parse_app_config(&src, base).unwrap();
+        assert_eq!(cfg.server.https_listen, None);
+    }
+    let err = parse_app_config("[server]\nhttps_listen = \"bad\"\n", base).unwrap_err();
+    assert!(err.to_string().contains("server.https_listen"), "{err}");
+    let err = parse_app_config(
+        "[server]\nlisten = \"127.0.0.1:8443\"\nhttps_listen = \"127.0.0.1:8443\"\n",
+        base,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("server.https_listen"), "{err}");
+    assert!(err.to_string().contains("server.listen"), "{err}");
+}
+
+#[test]
+fn site_certificate_tls_alpn01_parses_and_validates() {
+    let src = r#"
+base_url = "https://demo.example.com"
+[[domains]]
+host = "demo.example.com"
+certificate = "web"
+[[domains]]
+host = "www.demo.example.com"
+certificate = "web"
+[certificates.web]
+challenge = " TLS-ALPN-01 "
+extra_domains = ["static.demo.example.com"]
+[certificates.web.deploy]
+driver = "local"
+"#;
+    let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
+    let web = &cfg.certificates["web"];
+    assert_eq!(web.challenge, CertificateChallenge::TlsAlpn01);
+    assert_eq!(web.challenge.method(), "tls-alpn-01");
+    assert_eq!(web.extra_domains, vec!["static.demo.example.com"]);
+
+    let header = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
+    let zone_case = format!(
+        "{header}[certificates.web]\nchallenge = \"tls-alpn-01\"\nzone = \"example.com\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+    );
+    let err = parse_site_config("demo", &zone_case, SiteEntryKind::Js).unwrap_err();
+    assert!(err.to_string().contains("TLS-ALPN-01 不需要 zone"), "{err}");
+    let dns_case = format!(
+        "{header}[certificates.web]\nchallenge = \"tls-alpn-01\"\n[certificates.web.dns]\ntype = \"aliyun\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+    );
+    let err = parse_site_config("demo", &dns_case, SiteEntryKind::Js).unwrap_err();
+    assert!(
+        err.to_string().contains("TLS-ALPN-01 不需要 dns 配置"),
+        "{err}"
+    );
+    let wildcard_bound = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n[[domains]]\nhost = \"*.demo.example.com\"\ncertificate = \"web\"\n[certificates.web]\nchallenge = \"tls-alpn-01\"\n[certificates.web.deploy]\ndriver = \"local\"\n";
+    let err = parse_site_config("demo", wildcard_bound, SiteEntryKind::Js).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("TLS-ALPN-01 不支持通配符域名 *.demo.example.com"),
+        "{err}"
+    );
+    let wildcard_extra = format!(
+        "{header}[certificates.web]\nchallenge = \"tls-alpn-01\"\nextra_domains = [\"*.demo.example.com\"]\n[certificates.web.deploy]\ndriver = \"local\"\n"
+    );
+    let err = parse_site_config("demo", &wildcard_extra, SiteEntryKind::Js).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("TLS-ALPN-01 不支持通配符域名 *.demo.example.com"),
+        "{err}"
+    );
+}
+
+#[test]
 fn site_certificate_invalid_challenge_value_is_rejected() {
     let header = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
-    for bad in ["tls-alpn-01", ""] {
+    for bad in ["tls-alpn-02", ""] {
         let src = format!(
             "{header}[certificates.web]\nchallenge = \"{bad}\"\nzone = \"example.com\"\n[certificates.web.dns]\ntype = \"aliyun\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
         );

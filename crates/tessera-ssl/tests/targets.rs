@@ -196,6 +196,39 @@ access_key_secret = "alb-sk"
 }
 
 #[test]
+fn collects_tls_alpn01_target_and_requires_https_listen() {
+    let ws = workspace();
+    write_site(
+        &ws.sites_root,
+        "tlsalpn",
+        "tlsalpn",
+        r#"[[domains]]
+host = "tlsalpn.example.com"
+certificate = "web"
+[certificates.web]
+challenge = "tls-alpn-01"
+[certificates.web.deploy]
+driver = "local"
+"#,
+    );
+    let mut app = app_for(&ws);
+    let err = expect_targets_err(
+        collect_targets(&app),
+        "tls-alpn-01 requires https_listen",
+    );
+    assert_eq!(
+        err,
+        SslTargetsError::TlsAlpnListenerMissing {
+            certificate: "tlsalpn/web".to_string(),
+        }
+    );
+    app.server.https_listen = Some("0.0.0.0:443".parse().unwrap());
+    let targets = collect_targets(&app).expect("https_listen enables tls-alpn-01");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].challenge, CertificateChallenge::TlsAlpn01);
+}
+
+#[test]
 fn collects_http01_target_without_dns_credentials() {
     let ws = workspace();
     write_site(

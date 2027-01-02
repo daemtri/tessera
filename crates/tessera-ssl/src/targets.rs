@@ -29,6 +29,10 @@ pub enum SslTargetsError {
         listener_id: String,
         defaults: usize,
     },
+    #[error(
+        "tls-alpn-01 certificate challenge for {certificate} requires server.https_listen"
+    )]
+    TlsAlpnListenerMissing { certificate: String },
 }
 
 pub fn collect_targets(app: &AppConfig) -> Result<Vec<SslTarget>, SslTargetsError> {
@@ -93,6 +97,16 @@ pub fn collect_targets(app: &AppConfig) -> Result<Vec<SslTarget>, SslTargetsErro
                 deploy: cert.deploy.clone(),
             });
         }
+    }
+
+    if app.server.https_listen.is_none()
+        && let Some(target) = targets
+            .iter()
+            .find(|target| matches!(target.challenge, CertificateChallenge::TlsAlpn01))
+    {
+        return Err(SslTargetsError::TlsAlpnListenerMissing {
+            certificate: target.id.clone(),
+        });
     }
 
     validate_listener_defaults(&targets)?;

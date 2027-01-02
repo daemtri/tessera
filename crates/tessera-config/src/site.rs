@@ -55,6 +55,7 @@ pub struct DomainConfig {
 pub enum CertificateChallenge {
     Dns01 { zone: String, dns: DnsConfig },
     Http01,
+    TlsAlpn01,
 }
 
 impl CertificateChallenge {
@@ -62,6 +63,7 @@ impl CertificateChallenge {
         match self {
             Self::Dns01 { .. } => "dns-01",
             Self::Http01 => "http-01",
+            Self::TlsAlpn01 => "tls-alpn-01",
         }
     }
 }
@@ -556,31 +558,37 @@ fn parse_certificates(
             Some(value) => match value.trim().to_ascii_lowercase().as_str() {
                 "dns-01" => "dns-01",
                 "http-01" => "http-01",
+                "tls-alpn-01" => "tls-alpn-01",
                 _ => {
                     return Err(ConfigError::invalid(
                         format!("{cert_field}.challenge"),
-                        "challenge 无效（支持 dns-01、http-01）",
+                        "challenge 无效（支持 dns-01、http-01、tls-alpn-01）",
                     ));
                 }
             },
         };
-        let is_http01 = challenge_method == "http-01";
-        if is_http01 {
+        let is_dns01 = challenge_method == "dns-01";
+        let challenge_label = match challenge_method {
+            "http-01" => "HTTP-01",
+            "tls-alpn-01" => "TLS-ALPN-01",
+            _ => "DNS-01",
+        };
+        if !is_dns01 {
             if raw.zone.is_some() {
                 return Err(ConfigError::invalid(
                     format!("{cert_field}.zone"),
-                    "HTTP-01 不需要 zone",
+                    format!("{challenge_label} 不需要 zone"),
                 ));
             }
             if raw.dns.is_some() {
                 return Err(ConfigError::invalid(
                     format!("{cert_field}.dns"),
-                    "HTTP-01 不需要 dns 配置",
+                    format!("{challenge_label} 不需要 dns 配置"),
                 ));
             }
         }
 
-        let zone = if is_http01 {
+        let zone = if !is_dns01 {
             None
         } else {
             let zone_raw = raw.zone.as_deref().ok_or_else(|| {
@@ -629,10 +637,10 @@ fn parse_certificates(
                     format!("域名 {host:?} 不在 zone {zone:?} 内"),
                 ));
             }
-            if is_http01 && host.starts_with("*.") {
+            if !is_dns01 && host.starts_with("*.") {
                 return Err(ConfigError::invalid(
                     &cert_field,
-                    format!("HTTP-01 不支持通配符域名 {host}"),
+                    format!("{challenge_label} 不支持通配符域名 {host}"),
                 ));
             }
             if let Some(prev) = seen_cert_domains.get(host) {
@@ -662,8 +670,10 @@ fn parse_certificates(
             })?;
             let dns = parse_dns(&format!("{cert_field}.dns"), raw_dns)?;
             CertificateChallenge::Dns01 { zone, dns }
-        } else {
+        } else if challenge_method == "http-01" {
             CertificateChallenge::Http01
+        } else {
+            CertificateChallenge::TlsAlpn01
         };
 
         let raw_deploy = raw.deploy.as_ref().ok_or_else(|| {
