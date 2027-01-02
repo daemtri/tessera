@@ -660,10 +660,7 @@ driver = "local"
     let out = bin().args(["check", "--site"]).arg(&site).output().unwrap();
     assert_failed_cleanly(&out);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("HTTP-01 不支持通配符域名"),
-        "stderr={err}"
-    );
+    assert!(err.contains("HTTP-01 不支持通配符域名"), "stderr={err}");
 }
 
 #[test]

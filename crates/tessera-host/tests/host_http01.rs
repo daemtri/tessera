@@ -38,9 +38,8 @@ fn host_config(
     sites: std::path::PathBuf,
     lookup: Option<HashMap<String, String>>,
 ) -> tessera_host::HostConfig {
-    let acme_challenges = lookup.map(|entries| {
-        Arc::new(TestLookup(entries)) as Arc<dyn tessera_host::AcmeChallengeLookup>
-    });
+    let acme_challenges = lookup
+        .map(|entries| Arc::new(TestLookup(entries)) as Arc<dyn tessera_host::AcmeChallengeLookup>);
     tessera_host::HostConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         base_url: None,
@@ -62,7 +61,10 @@ fn lookup_with_token() -> Option<HashMap<String, String>> {
 }
 
 fn request(method: &str, host: &str, uri: &str, forwarded_http: bool) -> Request<Body> {
-    let mut builder = Request::builder().method(method).uri(uri).header("host", host);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", host);
     if forwarded_http {
         builder = builder.header("x-forwarded-proto", "http");
     }
@@ -79,12 +81,8 @@ async fn body_bytes(resp: axum::response::Response) -> bytes::Bytes {
 async fn serves_challenge_before_redirect_and_host_routing() {
     let root = tempfile::tempdir().unwrap();
     let sites = write_site(root.path());
-    let host = tessera_host::build_host(host_config(
-        root.path(),
-        sites,
-        lookup_with_token(),
-    ))
-    .unwrap();
+    let host =
+        tessera_host::build_host(host_config(root.path(), sites, lookup_with_token())).unwrap();
     let app = host.router();
     let path = "/.well-known/acme-challenge/tok_1";
 
@@ -117,12 +115,8 @@ async fn serves_challenge_before_redirect_and_host_routing() {
 async fn head_and_non_get_methods_on_challenge_path() {
     let root = tempfile::tempdir().unwrap();
     let sites = write_site(root.path());
-    let host = tessera_host::build_host(host_config(
-        root.path(),
-        sites,
-        lookup_with_token(),
-    ))
-    .unwrap();
+    let host =
+        tessera_host::build_host(host_config(root.path(), sites, lookup_with_token())).unwrap();
     let app = host.router();
     let path = "/.well-known/acme-challenge/tok_1";
 
@@ -151,12 +145,8 @@ async fn head_and_non_get_methods_on_challenge_path() {
 async fn missing_or_invalid_token_returns_404_without_redirect() {
     let root = tempfile::tempdir().unwrap();
     let sites = write_site(root.path());
-    let host = tessera_host::build_host(host_config(
-        root.path(),
-        sites,
-        lookup_with_token(),
-    ))
-    .unwrap();
+    let host =
+        tessera_host::build_host(host_config(root.path(), sites, lookup_with_token())).unwrap();
     let app = host.router();
 
     for (method, path) in [
@@ -171,11 +161,7 @@ async fn missing_or_invalid_token_returns_404_without_redirect() {
             .oneshot(request(method, "a.example.com", path, true))
             .await
             .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "{method} {path}"
-        );
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
         assert_eq!(
             resp.headers().get("cache-control").unwrap(),
             "no-store",

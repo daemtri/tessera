@@ -208,9 +208,12 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
             Vec::new()
         }
     };
-    let has_http01 = ssl_targets
-        .iter()
-        .any(|target| matches!(target.challenge, tessera_config::CertificateChallenge::Http01));
+    let has_http01 = ssl_targets.iter().any(|target| {
+        matches!(
+            target.challenge,
+            tessera_config::CertificateChallenge::Http01
+        )
+    });
     let http01_challenges = std::sync::Arc::new(tessera_ssl::Http01ChallengeStore::new());
     let ssl_config = tessera_ssl::SslManagerConfig::new(
         data_dir.clone(),

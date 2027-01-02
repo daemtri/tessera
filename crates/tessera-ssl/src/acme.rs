@@ -25,8 +25,8 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::SslError;
 use crate::Http01ChallengeStore;
+use crate::SslError;
 use crate::deploy::IssuedCertificate;
 use crate::dns::DnsProvider;
 use crate::dns::txt::{SystemTxtLookup, TxtLookup, lookup_txt_from_servers};
@@ -530,13 +530,11 @@ impl AcmeIssuer {
                 }
                 {
                     let mut challenge =
-                        authz
-                            .challenge(challenge_type.clone())
-                            .ok_or_else(|| {
-                                SslError::Acme(format!(
-                                    "no {label} challenge offered for identifier {identifier}"
-                                ))
-                            })?;
+                        authz.challenge(challenge_type.clone()).ok_or_else(|| {
+                            SslError::Acme(format!(
+                                "no {label} challenge offered for identifier {identifier}"
+                            ))
+                        })?;
                     challenge.set_ready().await.map_err(acme_error)?;
                 }
             }
@@ -804,11 +802,12 @@ impl CertificateIssuer for AcmeIssuer {
                             }
                         }
                         let identifier = authz.identifier().to_string();
-                        let challenge = authz.challenge(ChallengeType::Http01).ok_or_else(|| {
-                            SslError::Acme(format!(
-                                "no http-01 challenge offered for identifier {identifier}"
-                            ))
-                        })?;
+                        let challenge =
+                            authz.challenge(ChallengeType::Http01).ok_or_else(|| {
+                                SslError::Acme(format!(
+                                    "no http-01 challenge offered for identifier {identifier}"
+                                ))
+                            })?;
                         let token = challenge.token.trim().to_string();
                         if token.is_empty() {
                             return Err(SslError::Acme(format!(
@@ -1226,10 +1225,7 @@ mod tests {
             Self::new_inner(config, None)
         }
 
-        fn new_with_http01_store(
-            config: FakeAcmeConfig,
-            store: Arc<Http01ChallengeStore>,
-        ) -> Self {
+        fn new_with_http01_store(config: FakeAcmeConfig, store: Arc<Http01ChallengeStore>) -> Self {
             Self::new_inner(config, Some(store))
         }
 
@@ -1473,9 +1469,8 @@ mod tests {
                         } else {
                             let token = guard.authzs[index - 1].token.clone();
                             if guard.config.challenge_type == "http-01" {
-                                let stored = http01_store
-                                    .as_ref()
-                                    .and_then(|store| store.lookup(&token));
+                                let stored =
+                                    http01_store.as_ref().and_then(|store| store.lookup(&token));
                                 match stored {
                                     Some(value) => http01_observed
                                         .lock()
@@ -2120,8 +2115,7 @@ mod tests {
             .await;
         let err = expect_issue_error(result, "missing http-01 challenge must fail");
         assert!(
-            err.to_string()
-                .contains("no http-01 challenge offered"),
+            err.to_string().contains("no http-01 challenge offered"),
             "{err}"
         );
         assert_eq!(store.lookup("token-1"), None);
