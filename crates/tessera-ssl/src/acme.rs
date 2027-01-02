@@ -1258,13 +1258,15 @@ mod tests {
         }
     }
 
+    type TlsAlpnObserved = Arc<Mutex<Vec<(String, [u8; 32])>>>;
+
     #[derive(Clone)]
     struct FakeAcmeHttp {
         state: Arc<Mutex<FakeAcmeState>>,
         http01_store: Option<Arc<Http01ChallengeStore>>,
         http01_observed: Arc<Mutex<Vec<(String, String)>>>,
         tls_alpn01_store: Option<Arc<TlsAlpn01ChallengeStore>>,
-        tls_alpn01_observed: Arc<Mutex<Vec<(String, [u8; 32])>>>,
+        tls_alpn01_observed: TlsAlpnObserved,
     }
 
     fn test_cert_pem(domains: &[String]) -> String {

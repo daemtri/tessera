@@ -52,6 +52,15 @@ impl tessera_host::AcmeChallengeLookup for StoreLookup {
     }
 }
 
+#[derive(Debug)]
+struct TlsAlpnStoreLookup(std::sync::Arc<tessera_ssl::TlsAlpn01ChallengeStore>);
+
+impl tessera_host::TlsAlpnChallengeLookup for TlsAlpnStoreLookup {
+    fn lookup(&self, domain: &str) -> Option<[u8; 32]> {
+        self.0.lookup(domain)
+    }
+}
+
 #[derive(Debug, Args)]
 struct CheckArgs {
     /// Path to config.toml (defaults to `<exe dir>/config.toml`).
@@ -212,6 +221,7 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
 
     let version = env!("CARGO_PKG_VERSION").to_string();
     let listen = app.server.listen;
+    let https_listen = app.server.https_listen;
     let sites_root = app.sites.root.clone();
     let data_dir = app.server.data_dir.clone();
     let ssl_targets = match tessera_ssl::collect_targets(&app) {
@@ -227,15 +237,24 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
             tessera_config::CertificateChallenge::Http01
         )
     });
+    let has_tls_alpn = ssl_targets.iter().any(|target| {
+        matches!(
+            target.challenge,
+            tessera_config::CertificateChallenge::TlsAlpn01
+        )
+    });
     let http01_challenges = std::sync::Arc::new(tessera_ssl::Http01ChallengeStore::new());
+    let tls_alpn01_challenges = std::sync::Arc::new(tessera_ssl::TlsAlpn01ChallengeStore::new());
     let ssl_config = tessera_ssl::SslManagerConfig::new(
         data_dir.clone(),
         app.acme.email.clone(),
         app.acme.directory.clone(),
     )
-    .with_http01_challenges(http01_challenges.clone());
+    .with_http01_challenges(http01_challenges.clone())
+    .with_tls_alpn01_challenges(tls_alpn01_challenges.clone());
     let config = HostConfig {
         listen,
+        https_listen,
         base_url: app.server.base_url,
         sites_root: app.sites.root,
         data_dir: app.server.data_dir,
@@ -247,8 +266,10 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
             std::sync::Arc::new(StoreLookup(http01_challenges.clone()))
                 as std::sync::Arc<dyn tessera_host::AcmeChallengeLookup>
         }),
-        https_listen: None,
-        tls_alpn_challenges: None,
+        tls_alpn_challenges: has_tls_alpn.then(|| {
+            std::sync::Arc::new(TlsAlpnStoreLookup(tls_alpn01_challenges.clone()))
+                as std::sync::Arc<dyn tessera_host::TlsAlpnChallengeLookup>
+        }),
     };
     let host = build_host(config).map_err(|err| err.to_string())?;
     tracing::info!(

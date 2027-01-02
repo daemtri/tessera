@@ -29,10 +29,7 @@ impl Http01ChallengeStore {
 }
 
 fn normalize_challenge_domain(domain: &str) -> String {
-    domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// In-memory store for active ACME TLS-ALPN-01 challenge digests.

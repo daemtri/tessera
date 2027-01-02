@@ -10,7 +10,7 @@ Tessera 是一个用 Rust 编写的多站点 Web 托管服务：单一可执行�
 - **JS 站点**：支持 HTTP 路由、相对路径 CommonJS `require` 与内置模块 `http` / `hash` / `crypto` / `jwt` / `url`、MiniJinja 模板渲染、静态目录、`app.every` / `app.cron` 定时任务与只读 `app.settings`。
 - **Wasm 站点**：WASI 0.3 异步 Component，HTTP 入口 `wasi:http/service@0.3.0`（异步 `wasi:http/handler@0.3.0`）；网络通过标准 `wasi:sockets` / `wasi:http` 默认开放，文件系统仅显式挂载，配置通过 `wasi:config/store` 只读提供；数据库通过自定义异步 WIT `tessera:database@0.1.0`（`async func` + `stream<row>`）与 JS 站点共享同一套 `[databases]` SQLite/MySQL/PostgreSQL 运行时；站点级共享 KV 通过异步 `tessera:shared-kv@0.1.0` 在同站点 HTTP worker 与调度 worker 间共享（纯内存、可按站点配置容量/TTL/淘汰）；可选导出 `tessera:scheduler/handler@0.1.0` 的异步 `tick(now-ms: u64)`，按 `[wasm] schedule_interval` 周期执行后台任务；支持 `[wasm] workers = N`（1–32，默认 1）并行处理请求，`workers > 1` 时定时任务由独立调度 worker 执行。
 - **模板**：MiniJinja 自动转义，提供 `base_url`、`asset_version`、`current_path`、`canonical`、`year` 等基础变量。
-- **自动 SSL**：通过 ACME DNS-01 或 HTTP-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署（见“自动 SSL”）。
+- **自动 SSL**：通过 ACME DNS-01 / HTTP-01 / TLS-ALPN-01 自动签发与续期证书，支持 Aliyun/DNSPod DNS 与 Aliyun ALB/local 部署；配置 `server.https_listen` 后由本地部署证书直接对外提供 HTTPS（见“自动 SSL”）。
 - **安全**：所有密钥与 DSN 直接写在 `site.toml`（生产文件建议 `0600`），不从环境变量读取配置；日志不记录请求/响应体、Authorization/Cookie、密钥、DSN 或 SQL 参数。
 - **资源限制**：请求体上限 1 MiB、响应体上限 16 MiB；每个站点的处理器/定时任务/实例调用受 `runtime_timeout`（默认 2s，范围 10ms–10m）约束。
 
@@ -97,6 +97,7 @@ sites/<id>/
 ```toml
 [server]
 listen = "0.0.0.0:8080"
+https_listen = ""      # 可选；如 "0.0.0.0:443"，由 tessera 用 local 部署证书直接提供 HTTPS
 base_url = ""          # 可选；为 https:// 时对 X-Forwarded-Proto: http 请求做 HTTPS 重定向
 data_dir = "data"      # 运行数据根目录
 trust_proxy = false    # 保留兼容配置
@@ -161,7 +162,7 @@ host = "www.example.com"
 certificate = "website"
 
 [certificates.website]
-challenge = "dns-01"                # 可选；dns-01（默认）或 http-01
+challenge = "dns-01"                # 可选；dns-01（默认）、http-01 或 tls-alpn-01
 zone = "example.com"                # dns-01 必填；证书域名所属 DNS 根域
 extra_domains = ["*.example.com"]   # 可选；追加到 SAN，非空且必须在 zone 内
 
@@ -201,13 +202,25 @@ extra_domains = ["static.http-demo.example.com"]  # 可选；仅精确域名，�
 
 [certificates.website-http.deploy]
 driver = "local"                     # 或 aliyun-alb（字段同上）
+
+# TLS-ALPN-01：不需要 zone 与 [certificates.<name>.dns]；需要 config.toml 配置 server.https_listen
+[[domains]]
+host = "alpn-demo.example.com"
+certificate = "website-alpn"
+
+[certificates.website-alpn]
+challenge = "tls-alpn-01"
+
+[certificates.website-alpn.deploy]
+driver = "local"
 ```
 
-- 证书名需匹配 `^[a-z][a-z0-9_-]{0,31}$`；每个证书至少绑定一个 `[[domains]]` 域名，SAN 为绑定域名（声明顺序）加 `extra_domains` 去重。`challenge` 可选 `dns-01`（默认）或 `http-01`。
-- `http-01`：禁止配置 `zone` 与 `[certificates.<name>.dns]`（出现即报错），绑定域名与 `extra_domains` 均不得包含通配符；通配符证书必须继续使用 `dns-01`。`http-01` 配置的 `extra_domains` 仍须非空、合法、去重，SAN 合计 1–100 个。
+- 证书名需匹配 `^[a-z][a-z0-9_-]{0,31}$`；每个证书至少绑定一个 `[[domains]]` 域名，SAN 为绑定域名（声明顺序）加 `extra_domains` 去重。`challenge` 可选 `dns-01`（默认）、`http-01` 或 `tls-alpn-01`。
+- `http-01` / `tls-alpn-01`：禁止配置 `zone` 与 `[certificates.<name>.dns]`（出现即报错），绑定域名与 `extra_domains` 均不得包含通配符；通配符证书必须继续使用 `dns-01`。`extra_domains` 仍须非空、合法、去重，SAN 合计 1–100 个。`tls-alpn-01` 要求 `config.toml` 配置 `server.https_listen`（`tessera check` 校验），并在 `https_listen` 上响应 ALPN `acme-tls/1`。
 - `dns-01`：`zone` 必填，所有域名必须在 `zone` 内；`[certificates.<name>.dns].type` 支持 `aliyun`（使用 `access_key_id`/`access_key_secret`）与 `dnspod`（使用 `secret_id`/`secret_key`），混用字段会报错；`endpoint` 为可选的 HTTP(S) API 地址，`ttl` 范围 60–86400（默认 600）。凭据缺失仅在需要为该目标签发时报错，不影响其余目标。
 - `[certificates.<name>.deploy]`：`aliyun-alb` 需要 `listener_id` 与内联 `access_key_id`/`access_key_secret`，可选 `region`、`default`（默认 `false`）；`local` 仅允许 `driver = "local"`，出现其他字段会报错。
 - 同一 ALB `listener_id` 在所有站点中必须恰好有一个 `default = true`（`local` 不参与），由 `tessera check` 全局校验。
+- `local` 部署 + `server.https_listen`：tessera 直接读取 `<data_dir>/certs/<site>/<cert>/{fullchain.pem,privkey.pem}` 提供 HTTPS，按 SNI 选择精确域名或单层通配符证书；`dns-01`、`http-01`、`tls-alpn-01` 三种验证方式签发的本地证书都适用，续期替换文件后新连接自动生效。`aliyun-alb` 部署仍由 ALB 提供 HTTPS。
 - 切换 `challenge` 验证方式不强制重签已有效的证书，下一次续期时按当前配置的验证方式签发。
 
 ## CLI
@@ -224,6 +237,7 @@ tessera --version
 | --- | --- | --- |
 | `--config <path>` | — | 配置文件路径，默认 `<可执行文件目录>/config.toml` |
 | `--listen <addr>` | `server.listen` | HTTP 监听地址 |
+| `--https-listen <addr>` | `server.https_listen` | 原生 HTTPS 监听地址（如 `0.0.0.0:443`） |
 | `--sites-dir <path>` | `sites.root` | 站点根目录 |
 | `--data-dir <path>` | `server.data_dir` | 运行数据目录 |
 | `--base-url <url>` | `server.base_url` | 对外地址 |
@@ -251,9 +265,10 @@ cargo run -p tessera -- --version
 - **巡检与续期**：启动后立即巡检一次，之后每 12 小时巡检一次；证书在到期前 30 天内，或域名列表、部署驱动、ALB region、已记录状态变化，或部署校验失败时自动重新签发（仅修改 `challenge`、`zone`、`ttl`、`endpoint` 不会触发重签）。配置变更后需重启生效。
 - **ACME DNS-01**：使用 `[acme].email`（可选）与 `[acme].directory`（为空即 Let's Encrypt 生产目录）创建或复用账户；为每个域名添加 `_acme-challenge` TXT 记录后，向 zone 的权威 NS 逐个查询并取交集等待生效。无论签发成功、失败、超时还是进程关闭，本次添加的 TXT 记录都会在独立超时内清理（清理失败时记录 WARN 并继续）。
 - **ACME HTTP-01**：`challenge = "http-01"` 的证书不调用 DNS provider；签发期间把各域名的 token 与 key authorization 登记到宿主内存，由 `tessera serve` 在 `/.well-known/acme-challenge/<token>` 返回（优先于 HTTPS 重定向与站点路由，不落盘）。无论签发成功、失败、超时还是取消都会清理本次 token；仅修改验证方式不会触发重签。
+- **ACME TLS-ALPN-01**：`challenge = "tls-alpn-01"` 的证书不调用 DNS provider；签发期间把域名的 key authorization SHA-256 摘要登记到宿主内存，`https_listen` 在 ALPN 为 `acme-tls/1` 的握手时返回带 SAN 与 critical `acmeIdentifier` 扩展的临时自签证书（握手后关闭连接，不落盘）。无活跃 challenge 时 `acme-tls/1` 握手失败；成功、失败、超时或取消均清理摘要；普通 HTTPS 流量继续使用本地部署证书。
 - **账户密钥**：`<data_dir>/acme-account.key` 为 PKCS#8 PEM（ECDSA P-256，权限 `0600`）；已有密钥直接复用并与旧 Go 版格式兼容，存在时永不覆盖，解析失败只报错并跳过签发。
 - **状态文件**：`<data_dir>/ssl-state.json`（v2），按 `<site>/<cert>` 记录域名、证书标识、到期/签发时间及部署信息；兼容旧版缺失字段，文件损坏或版本不符时按空状态重试。
-- **local 部署**：原子写入 `<data_dir>/certs/<site>/<cert>/fullchain.pem`（`0644`）与 `privkey.pem`（`0600`），目录权限 `0700`；只写文件，不触发 Nginx/Caddy reload。
+- **local 部署**：原子写入 `<data_dir>/certs/<site>/<cert>/fullchain.pem`（`0644`）与 `privkey.pem`（`0600`），目录权限 `0700`；配置 `server.https_listen` 时由宿主 HTTPS 监听直接读取并提供服务（按 SNI 匹配域名/通配符，证书文件变化自动生效），否则只写文件，不触发 Nginx/Caddy reload。
 - **aliyun-alb 部署**：上传证书到 CAS 后同步 ALB listener 的默认证书或 SNI 扩展证书，轮询等待生效，并清理不再被使用的旧 `previous` 证书；CAS 历史证书不删除。
 - **失败隔离**：单个证书/目标失败只记录 ERROR 并在下个巡检周期重试，不影响其他目标，也不退出 HTTP 服务；凭据缺失仅在使用该目标时报错。
 - **全局校验**：所有 `aliyun-alb` 目标按 `listener_id` 分组，每个 listener 必须恰好一个 `default = true`（`local` 不参与）。`tessera check` 离线校验该规则并在失败时返回非零；`serve` 遇到无效全局配置只禁用自动 SSL，HTTP 仍正常提供服务。
@@ -961,7 +976,7 @@ while let Some(row) = rows.next().await {
 
 ## 安全与限制
 
-- 本进程不终止 TLS；HTTPS 由前置 ALB/Nginx 等承担，自动 SSL 只负责签发/续期并将证书部署到 ALB 或本地文件。HTTP-01 验证要求公网 80 端口的 `http://<domain>/.well-known/acme-challenge/<token>` 能转发到 tessera（例如 ALB 的 HTTP 80 监听转发到宿主，或 Nginx 反代该路径）；宿主自身的 HTTPS 重定向不会拦截该路径。通配符证书必须使用 DNS-01。
+- HTTPS 有两种模式：配置 `server.https_listen` 时由 tessera 自己用 local 部署证书对外提供 HTTPS（支持 HTTP/1.1、HTTP/2、SNI 精确/通配符匹配与证书自动刷新）；不配置时仍由前置 ALB/Nginx 承担。HTTP-01 验证要求公网 80 端口的 `http://<domain>/.well-known/acme-challenge/<token>` 能到达 tessera（自托管模式可设 `listen = "0.0.0.0:80"`，或由 ALB HTTP 80 监听/Nginx 反代转发）；TLS-ALPN-01 要求公网 TCP 443 直达 `server.https_listen`（前置代理需 TLS 透传，不能做 TLS 终止）；宿主自身的 HTTPS 重定向不会拦截 HTTP-01 路径。通配符证书必须使用 DNS-01。
 - 配置不使用环境变量；日志与内置模块错误不记录请求体/响应体、查询串、userinfo、Authorization/Cookie、完整 Header、密钥、PEM/TLS 私钥、JWT token、DSN 或 SQL 参数；证书私钥、ACME 账户密钥、AK/SK（`access_key_secret`/`secret_key`）等凭据不会写入日志。
 - 宿主拒绝路径穿越、百分号编码逃逸与符号链接逃逸；服务端文件永不静态暴露。
 - JS 内置模块 `http` / `hash` / `crypto` / `jwt` / `url` 已提供；JS 站点的完整 `app.db` 数据库运行时（SQLite/Turso、MySQL/PostgreSQL sqlx、连接池、查询构建器、`raw`/`exec`、事务、命名连接与读写分离）已提供。SQLite 通过真实本地集成测试；MySQL/PostgreSQL 本轮仅覆盖编译与单元测试，真实数据库联调待后续安排。

@@ -129,9 +129,9 @@ impl ResolvesServerCert for AcmeTlsResolver {
         if domain.is_empty() {
             return None;
         }
-        let offers_acme = client_hello.alpn().is_some_and(|mut protocols| {
-            protocols.any(|protocol| protocol == b"acme-tls/1")
-        });
+        let offers_acme = client_hello
+            .alpn()
+            .is_some_and(|mut protocols| protocols.any(|protocol| protocol == b"acme-tls/1"));
         if offers_acme {
             let lookup = self.tls_alpn_challenges.as_ref()?;
             let digest = lookup.lookup(&domain)?;
@@ -142,24 +142,22 @@ impl ResolvesServerCert for AcmeTlsResolver {
     }
 }
 
-fn build_acme_challenge_key(
-    domain: &str,
-    digest: &[u8; 32],
-) -> Result<Arc<CertifiedKey>, String> {
+fn build_acme_challenge_key(domain: &str, digest: &[u8; 32]) -> Result<Arc<CertifiedKey>, String> {
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|err| err.to_string())?;
-    let mut params = rcgen::CertificateParams::new(vec![domain.to_string()])
-        .map_err(|err| err.to_string())?;
+    let mut params =
+        rcgen::CertificateParams::new(vec![domain.to_string()]).map_err(|err| err.to_string())?;
     params
         .custom_extensions
         .push(rcgen::CustomExtension::new_acme_identifier(digest));
-    let cert = params.self_signed(&key_pair).map_err(|err| err.to_string())?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|err| err.to_string())?;
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
-        key_der,
-    ))
-    .map_err(|err| err.to_string())?;
+    let signing_key =
+        rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(key_der))
+            .map_err(|err| err.to_string())?;
     Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
 }
 
@@ -179,11 +177,7 @@ pub(crate) fn build_tls_server_config(
         .map_err(|err| err.to_string())?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    config.alpn_protocols = vec![
-        b"acme-tls/1".to_vec(),
-        b"h2".to_vec(),
-        b"http/1.1".to_vec(),
-    ];
+    config.alpn_protocols = vec![b"acme-tls/1".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -236,15 +230,15 @@ async fn handle_tls_connection(
     if tls.get_ref().1.alpn_protocol() == Some(b"acme-tls/1") {
         return;
     }
-    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-        let router = router.clone();
-        async move {
-            req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-            router
-                .oneshot(req.map(axum::body::Body::new))
-                .await
-        }
-    });
+    let service =
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            let router = router.clone();
+            async move {
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo(peer));
+                router.oneshot(req.map(axum::body::Body::new)).await
+            }
+        });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
     tokio::pin!(conn);
@@ -267,7 +261,10 @@ mod tests {
     fn write_cert(dir: &Path, names: &[&str]) {
         let key_pair = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(
-            names.iter().map(|name| name.to_string()).collect::<Vec<_>>(),
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
         )
         .unwrap();
         let cert = params.self_signed(&key_pair).unwrap();

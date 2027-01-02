@@ -676,6 +676,87 @@ fn install_admin_command_is_not_provided() {
 }
 
 #[test]
+fn check_tls_alpn01_requires_https_listen() {
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("sites").join("tlsalpn");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.js"),
+        "app.get(\"/\", function(){ return \"ok\"; });",
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        r#"base_url = "https://tlsalpn.example.com"
+[[domains]]
+host = "tlsalpn.example.com"
+certificate = "web"
+[certificates.web]
+challenge = "tls-alpn-01"
+[certificates.web.deploy]
+driver = "local"
+"#,
+    )
+    .unwrap();
+    let cfg = root.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[server]\nlisten = \"127.0.0.1:0\"\n[sites]\nroot = \"sites\"\n",
+    )
+    .unwrap();
+    let out = bin()
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("server.https_listen"), "stderr={err}");
+    assert!(err.contains("tlsalpn/web"), "stderr={err}");
+
+    std::fs::write(
+        &cfg,
+        "[server]\nlisten = \"127.0.0.1:0\"\nhttps_listen = \"127.0.0.1:443\"\n[sites]\nroot = \"sites\"\n",
+    )
+    .unwrap();
+    let out = bin()
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "check ok: 1 site(s)"
+    );
+}
+
+#[test]
+fn serve_rejects_invalid_https_listen_override() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = root.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[server]\nlisten = \"127.0.0.1:0\"\n[sites]\nroot = \"sites\"\n",
+    )
+    .unwrap();
+    let out = bin()
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .args(["--https-listen", "bad"])
+        .output()
+        .unwrap();
+    assert_failed_cleanly(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid CLI override"), "stderr={err}");
+    assert!(err.contains("https_listen"), "stderr={err}");
+}
+
+#[test]
 fn serve_disables_ssl_on_invalid_targets_but_serves_http() {
     let root = tempfile::tempdir().unwrap();
     let port = ephemeral_port();

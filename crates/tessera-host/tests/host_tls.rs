@@ -4,16 +4,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 #[derive(Debug)]
@@ -92,13 +90,10 @@ async fn connect(
         .await
         .map_err(|err| format!("connect: {err}"))?;
     let server_name = ServerName::try_from(sni.to_string()).map_err(|err| format!("sni: {err}"))?;
-    let tls = tokio::time::timeout(
-        Duration::from_secs(3),
-        connector.connect(server_name, tcp),
-    )
-    .await
-    .map_err(|_| "handshake timeout".to_string())?
-    .map_err(|err| format!("handshake: {err}"))?;
+    let tls = tokio::time::timeout(Duration::from_secs(3), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "handshake timeout".to_string())?
+        .map_err(|err| format!("handshake: {err}"))?;
     let negotiated = tls
         .get_ref()
         .1
@@ -118,9 +113,7 @@ async fn http_get(
     host: &str,
     path: &str,
 ) -> Result<String, String> {
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-    );
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     tls.write_all(request.as_bytes())
         .await
         .map_err(|err| format!("write: {err}"))?;
@@ -141,9 +134,8 @@ fn write_site(root: &Path, id: &str, host: &str, challenge: &str) -> Vec<u8> {
     let site = root.join("sites").join(id);
     std::fs::create_dir_all(&site).unwrap();
     let cert_section = if challenge == "dns-01" {
-        format!(
-            "[certificates.web]\nzone = \"example.com\"\n[certificates.web.dns]\ntype = \"aliyun\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
-        )
+        "[certificates.web]\nzone = \"example.com\"\n[certificates.web.dns]\ntype = \"aliyun\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+            .to_string()
     } else {
         format!(
             "[certificates.web]\nchallenge = \"{challenge}\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
@@ -161,13 +153,19 @@ fn write_site(root: &Path, id: &str, host: &str, challenge: &str) -> Vec<u8> {
         "app.get(\"/\", function(){ return \"tls-ok\"; });",
     )
     .unwrap();
-    write_local_cert(&root.join("data").join("certs").join(id).join("web"), &[host])
+    write_local_cert(
+        &root.join("data").join("certs").join(id).join("web"),
+        &[host],
+    )
 }
 
 fn write_local_cert(dir: &Path, names: &[&str]) -> Vec<u8> {
     let key = rcgen::KeyPair::generate().unwrap();
     let params = rcgen::CertificateParams::new(
-        names.iter().map(|name| name.to_string()).collect::<Vec<_>>(),
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
     )
     .unwrap();
     let cert = params.self_signed(&key).unwrap();
@@ -258,7 +256,12 @@ driver = "local"
     )
     .unwrap();
     let wild_cert = write_local_cert(
-        &root.path().join("data").join("certs").join("wild").join("web"),
+        &root
+            .path()
+            .join("data")
+            .join("certs")
+            .join("wild")
+            .join("web"),
         &["*.wild.example.com"],
     );
     let https_addr = free_addr();
@@ -282,8 +285,16 @@ driver = "local"
         .unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-    assert!(connect(https_addr, "other.test", &[b"http/1.1"]).await.is_err());
-    assert!(connect(https_addr, "a.b.wild.example.com", &[b"http/1.1"]).await.is_err());
+    assert!(
+        connect(https_addr, "other.test", &[b"http/1.1"])
+            .await
+            .is_err()
+    );
+    assert!(
+        connect(https_addr, "a.b.wild.example.com", &[b"http/1.1"])
+            .await
+            .is_err()
+    );
 
     let _ = shutdown_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), handle)
@@ -322,7 +333,12 @@ async fn https_reloads_replaced_certificate_without_restart() {
         .unwrap();
     assert_eq!(leaf1, first);
 
-    let dir = root.path().join("data").join("certs").join("alpha").join("web");
+    let dir = root
+        .path()
+        .join("data")
+        .join("certs")
+        .join("alpha")
+        .join("web");
     let second = write_local_cert(&dir, &["tls.example.com", "www.tls.example.com"]);
     let (_, leaf2, _) = connect(https_addr, "tls.example.com", &[b"http/1.1"])
         .await
