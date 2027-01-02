@@ -51,7 +51,7 @@ sites/<id>/
 
 ## 服务端入口与 HTML 壳
 
-- `ctx.page(props?, options?)`：`props` 普通对象；`options` 仅允许 `{ ssr?, status?, title?, lang? }`，`ssr` 默认 `true`、`status` 200–599、`title` 默认取 `props.title`、`lang` 默认 `zh-CN`。
+- `ctx.page(props?, options?)`：`props` 普通对象；`options` 仅允许 `{ ssr?, status?, title?, lang?, favicon? }`，`ssr` 默认 `true`、`status` 200–599、`title` 默认取 `props.title`、`lang` 默认 `zh-CN`、`favicon` 可选并输出 `<link rel="icon">`。
 - SSR 时调用前端运行时的 `renderToString`（在同一 Boa runtime 中执行并有 load/request 超时约束）；CSR 时返回空 `#app` 与 `mode:"csr"`。
 - HTML 壳包含标题/语言、可选 `index.css`、import map（`"tessera" -> baseURL/_tessera/frontend/<version>/runtime.js`）、首屏标记、数据脚本与 `boot.js` 模块脚本；资源地址使用 `baseURL` 绝对地址（路径挂载站点适用）。
 - 后端处理器未启用前端、参数非法、组件抛错/渲染超时均按现有请求错误语义返回 500/504 并记录日志。

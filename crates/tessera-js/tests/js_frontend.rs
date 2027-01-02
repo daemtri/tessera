@@ -123,7 +123,7 @@ async fn frontend_ssr_assets_and_routes() {
         r#"
       app.get("/", function (ctx) { return ctx.page({ who: "<Ada>", title: "首页" }); });
       app.get("/about", function (ctx) { return ctx.page({ who: "Bob" }, { title: "About", lang: "en" }); });
-      app.get("/about/7", function (ctx) { return ctx.page({ who: "Bob" }, { title: "About", lang: "en" }); });
+      app.get("/about/7", function (ctx) { return ctx.page({ who: "Bob" }, { title: "About", lang: "en", favicon: "/favicon.ico" }); });
       app.get("/csr", function (ctx) { return ctx.page({ who: "CSR" }, { ssr: false, title: "CSR" }); });
       app.get("/bad-option", function (ctx) { return ctx.page({}, { bogus: true }); });
       app.get("/bad-props", function (ctx) { return ctx.page("nope"); });
@@ -246,6 +246,7 @@ async fn frontend_ssr_assets_and_routes() {
     let about_html = String::from_utf8(about.body.to_vec()).unwrap();
     assert!(about_html.contains("<title>About</title>"));
     assert!(about_html.contains("<html lang=\"en\">"));
+    assert!(about_html.contains("<link rel=\"icon\" href=\"/favicon.ico\">"));
     assert!(about_html.contains("about 7 q=hi who=Bob"), "{about_html}");
     assert!(about_html.contains("id=\"about\""));
     let about_data = extract_data(&about_html);

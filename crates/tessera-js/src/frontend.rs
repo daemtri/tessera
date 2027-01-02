@@ -401,6 +401,12 @@ pub(crate) fn render_page_shell(
         ""
     };
     let boot_url_attr = escape_html(&boot_url);
+    let favicon_link = match page.favicon.as_deref() {
+        Some(href) if !href.is_empty() => {
+            format!("<link rel=\"icon\" href=\"{}\">\n", escape_html(href))
+        }
+        _ => String::new(),
+    };
     let style_link = if frontend.style.is_some() {
         let style_url = escape_html(&format!("{asset_prefix}/style.css"));
         format!("<link rel=\"stylesheet\" href=\"{style_url}\">\n")
@@ -408,7 +414,7 @@ pub(crate) fn render_page_shell(
         String::new()
     };
     format!(
-        "<!doctype html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n{style_link}<script type=\"importmap\">{{\"imports\":{{\"tessera\":{runtime_url_json}}}}}</script>\n</head>\n<body>\n<div id=\"app\">{app_html}</div>\n<script id=\"__tessera_data__\" type=\"application/json\">{data_json}</script>\n<script type=\"module\" src=\"{boot_url_attr}\"></script>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n{favicon_link}{style_link}<script type=\"importmap\">{{\"imports\":{{\"tessera\":{runtime_url_json}}}}}</script>\n</head>\n<body>\n<div id=\"app\">{app_html}</div>\n<script id=\"__tessera_data__\" type=\"application/json\">{data_json}</script>\n<script type=\"module\" src=\"{boot_url_attr}\"></script>\n</body>\n</html>\n"
     )
 }
 
@@ -891,10 +897,14 @@ mod tests {
             props: serde_json::json!({"x": "</script><script>alert(1)</script>"}),
             title: Some("<Title>".to_string()),
             lang: Some("en".to_string()),
+            favicon: Some("data:image/svg+xml,%3Csvg%3E%3C/svg%3E".to_string()),
         };
         let shell = render_page_shell("https://demo.example.com/site", &bundle, &page);
         assert!(shell.contains("<title>&lt;Title&gt;</title>"));
         assert!(shell.contains("<html lang=\"en\">"));
+        assert!(shell.contains(
+            "<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg%3E%3C/svg%3E\">"
+        ));
         assert!(shell.contains("<div id=\"app\"><!--t--><p>hi</p><!--/t--></div>"));
         assert!(shell.contains(&format!(
             "https://demo.example.com/site/_tessera/frontend/{}/runtime.js",

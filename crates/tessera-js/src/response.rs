@@ -28,6 +28,7 @@ pub(crate) struct PagePayload {
     pub(crate) props: Value,
     pub(crate) title: Option<String>,
     pub(crate) lang: Option<String>,
+    pub(crate) favicon: Option<String>,
 }
 
 #[derive(Debug)]
@@ -143,6 +144,11 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
             Some(Value::String(value)) => Some(value.clone()),
             Some(_) => return Err("invalid page lang".to_string()),
         };
+        let favicon = match obj.get("favicon") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err("invalid page favicon".to_string()),
+        };
         Some(PagePayload {
             mode,
             html,
@@ -150,6 +156,7 @@ pub(crate) fn parse_outcome(raw: &str) -> Result<Outcome, String> {
             props,
             title,
             lang,
+            favicon,
         })
     } else {
         None

@@ -375,7 +375,8 @@ const PRELUDE_JS: &str = r###"
       for (var oi = 0; oi < optionKeys.length; oi++) {
         var optionName = optionKeys[oi];
         if (optionName !== "ssr" && optionName !== "status" &&
-            optionName !== "title" && optionName !== "lang") {
+            optionName !== "title" && optionName !== "lang" &&
+            optionName !== "favicon") {
           throw new TypeError("unknown page option: " + optionName);
         }
       }
@@ -405,6 +406,13 @@ const PRELUDE_JS: &str = r###"
           throw new TypeError("page option lang must be a string");
         }
         lang = opts.lang;
+      }
+      var favicon = null;
+      if (hasOwn(opts, "favicon")) {
+        if (typeof opts.favicon !== "string") {
+          throw new TypeError("page option favicon must be a string");
+        }
+        favicon = opts.favicon;
       }
       var serializedProps;
       try {
@@ -460,7 +468,8 @@ const PRELUDE_JS: &str = r###"
         state: stateJson,
         props: serializedProps,
         title: title,
-        lang: lang
+        lang: lang,
+        favicon: favicon
       }, null);
     };
   }
@@ -1309,7 +1318,8 @@ const PRELUDE_JS: &str = r###"
             typeof pageValue.state !== "string" ||
             typeof pageValue.props !== "string" ||
             !(pageValue.title === null || typeof pageValue.title === "string") ||
-            !(pageValue.lang === null || typeof pageValue.lang === "string")) {
+            !(pageValue.lang === null || typeof pageValue.lang === "string") ||
+            !(pageValue.favicon === null || typeof pageValue.favicon === "string")) {
           throw new Error("invalid page response");
         }
         return {
@@ -1322,7 +1332,8 @@ const PRELUDE_JS: &str = r###"
           state: pageValue.state,
           props: pageValue.props,
           title: pageValue.title,
-          lang: pageValue.lang
+          lang: pageValue.lang,
+          favicon: pageValue.favicon
         };
       }
       throw new Error("invalid response kind");

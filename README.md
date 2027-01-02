@@ -428,7 +428,7 @@ app.proxy("/api", {
 处理器 `ctx` 字段：`method`、`path`、`host`、`headers`、`query`、`body`（JSON 请求体解析结果，否则 `null`）、`bodyText`、`bodyError`。响应方式：
 
 - `ctx.render(template, data?, status?)`：渲染 `templates/*.html`（MiniJinja 自动转义，自动合并基础变量，`data` 可覆盖）。
-- `ctx.page(props?, options?)`：返回前端 SPA 页面（独立于模板引擎，需站点存在 `frontend/index.js`）。`props` 传给根组件；`options` 支持 `ssr`（默认 `true`，设为 `false` 时只返回 CSR 空壳）、`status`（默认 200）、`title`（默认取 `props.title`）、`lang`（默认 `zh-CN`）。SSR 模式在服务端执行组件产出首屏 HTML 与 hook 状态，浏览器加载同一份前端产物完成水合；未知选项、非对象参数、渲染异常或未启用前端时返回 500。
+- `ctx.page(props?, options?)`：返回前端 SPA 页面（独立于模板引擎，需站点存在 `frontend/index.js`）。`props` 传给根组件；`options` 支持 `ssr`（默认 `true`，设为 `false` 时只返回 CSR 空壳）、`status`（默认 200）、`title`（默认取 `props.title`）、`lang`（默认 `zh-CN`）、`favicon`（可选图标 URL 或 data URI，写入 `<link rel="icon">`）。SSR 模式在服务端执行组件产出首屏 HTML 与 hook 状态，浏览器加载同一份前端产物完成水合；未知选项、非对象参数、渲染异常或未启用前端时返回 500。
 - `ctx.json(status, value, headers?)`、`ctx.text(status, text, headers?)`：指定状态码与可选响应头。
 - 直接返回普通对象/数组/字符串/数字/布尔值 → 200 JSON；返回 `undefined`/`null` → 204。
 
