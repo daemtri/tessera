@@ -1124,6 +1124,30 @@ mod tests {
         std::fs::write(dir.join("index.js"), INDEX_JS).unwrap();
     }
 
+    fn write_site_toml(sites_root: &Path, id: &str, config_toml: &str) {
+        let dir = sites_root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("site.toml"), config_toml).unwrap();
+        std::fs::write(dir.join("index.js"), INDEX_JS).unwrap();
+    }
+
+    fn path_draft(base_url: &str, domains: &[(&str, &str, Option<&str>)]) -> SiteDraft {
+        SiteDraft {
+            base_url: base_url.to_string(),
+            default: false,
+            runtime_timeout: None,
+            domains: domains
+                .iter()
+                .map(|(host, path, certificate)| DomainDraft {
+                    host: (*host).to_string(),
+                    path: Some((*path).to_string()),
+                    certificate: certificate.map(str::to_string),
+                })
+                .collect(),
+            settings: serde_json::Map::new(),
+        }
+    }
+
     #[allow(unused_variables)]
     fn create_dir_symlink(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
@@ -1670,6 +1694,284 @@ title = "before"
             load_site_config(&root_site).unwrap().config.domains[0].path,
             "/"
         );
+    }
+
+    #[test]
+    fn workspace_allows_same_host_different_path_and_rejects_duplicate_path() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site(&sites_root, "main", "example.com");
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        workspace
+            .sites_create(
+                "inkos",
+                path_draft(
+                    "https://example.com/inkos",
+                    &[("example.com", "/inkos", None)],
+                ),
+            )
+            .unwrap();
+        workspace
+            .sites_create(
+                "extra",
+                path_draft(
+                    "https://example.com/extra",
+                    &[("example.com", "/extra", None)],
+                ),
+            )
+            .unwrap();
+
+        let duplicate_create = workspace
+            .sites_create(
+                "dup",
+                path_draft(
+                    "https://example.com/inkos",
+                    &[("example.com", "/inkos", None)],
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(duplicate_create.code, "validation_failed");
+        assert_eq!(duplicate_create.message, "站点域名与其他站点冲突");
+        assert!(!sites_root.join("dup").exists());
+
+        let revision = workspace.sites_get("extra").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let duplicate_save = workspace
+            .sites_update_config(
+                "extra",
+                path_draft(
+                    "https://example.com/inkos",
+                    &[("example.com", "/inkos", None)],
+                ),
+                &revision,
+            )
+            .unwrap_err();
+        assert_eq!(duplicate_save.code, "validation_failed");
+        assert_eq!(duplicate_save.message, "站点域名与其他站点冲突");
+        assert_eq!(
+            load_site_config(&sites_root.join("extra"))
+                .unwrap()
+                .config
+                .domains[0]
+                .path,
+            "/extra"
+        );
+
+        workspace
+            .sites_create(
+                "go",
+                path_draft("https://example.com/go", &[("example.com", "/go", None)]),
+            )
+            .unwrap();
+        let revision = workspace.sites_get("extra").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        workspace
+            .sites_update_config(
+                "extra",
+                path_draft(
+                    "https://example.com/extra2",
+                    &[("example.com", "/extra2", None)],
+                ),
+                &revision,
+            )
+            .unwrap();
+        assert_eq!(
+            load_site_config(&sites_root.join("extra"))
+                .unwrap()
+                .config
+                .domains[0]
+                .path,
+            "/extra2"
+        );
+    }
+
+    #[test]
+    fn workspace_rejects_cross_site_certificate_domain_claims() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site_toml(
+            &sites_root,
+            "owner",
+            r#"base_url = "https://example.com/admin"
+[[domains]]
+host = "example.com"
+path = "/admin"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+extra_domains = ["static.example.com"]
+
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+
+[certificates.web.deploy]
+driver = "local"
+"#,
+        );
+        write_site_toml(
+            &sites_root,
+            "candidate",
+            r#"base_url = "https://host.example.com/app"
+[[domains]]
+host = "host.example.com"
+path = "/app"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+
+[certificates.web.deploy]
+driver = "local"
+"#,
+        );
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+
+        // A cert-less path site on the same host reuses the owner's certificate.
+        workspace
+            .sites_create(
+                "inkos",
+                path_draft(
+                    "https://example.com/inkos",
+                    &[("example.com", "/inkos", None)],
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            load_site_config(&sites_root.join("inkos"))
+                .unwrap()
+                .config
+                .domains[0]
+                .path,
+            "/inkos"
+        );
+
+        // Saving a certificate bound to a domain already owned by another site is rejected.
+        let revision = workspace.sites_get("candidate").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bound_claim = workspace
+            .sites_update_config(
+                "candidate",
+                path_draft(
+                    "https://example.com/claim",
+                    &[("example.com", "/claim", Some("web"))],
+                ),
+                &revision,
+            )
+            .unwrap_err();
+        assert_eq!(bound_claim.code, "validation_failed");
+        assert_eq!(bound_claim.message, "站点证书域名与其他站点冲突");
+        assert_eq!(
+            load_site_config(&sites_root.join("candidate"))
+                .unwrap()
+                .config
+                .domains[0]
+                .host,
+            "host.example.com"
+        );
+
+        // Saving an extra domain that claims a domain owned by another site is rejected.
+        let revision = workspace.sites_get("candidate").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let extra_claim = workspace
+            .sites_save_raw_config(
+                "candidate",
+                r#"base_url = "https://host.example.com/extra"
+[[domains]]
+host = "host.example.com"
+path = "/extra"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+extra_domains = ["static.example.com"]
+
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+
+[certificates.web.deploy]
+driver = "local"
+"#,
+                &revision,
+            )
+            .unwrap_err();
+        assert_eq!(extra_claim.code, "validation_failed");
+        assert_eq!(extra_claim.message, "站点证书域名与其他站点冲突");
+        assert_eq!(
+            load_site_config(&sites_root.join("candidate"))
+                .unwrap()
+                .config
+                .domains[0]
+                .path,
+            "/app"
+        );
+
+        // A bound host that matches another site's extra_domains is also rejected.
+        let revision = workspace.sites_get("candidate").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bound_extra_claim = workspace
+            .sites_save_raw_config(
+                "candidate",
+                r#"base_url = "https://static.example.com/claim"
+[[domains]]
+host = "static.example.com"
+path = "/claim"
+certificate = "web"
+
+[certificates.web]
+zone = "example.com"
+
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "id"
+access_key_secret = "secret"
+
+[certificates.web.deploy]
+driver = "local"
+"#,
+                &revision,
+            )
+            .unwrap_err();
+        assert_eq!(bound_extra_claim.code, "validation_failed");
+        assert_eq!(bound_extra_claim.message, "站点证书域名与其他站点冲突");
+
+        // Saving a cert-less path site on the shared host still succeeds.
+        let revision = workspace.sites_get("candidate").unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        workspace
+            .sites_save_raw_config(
+                "candidate",
+                "base_url = \"https://example.com/shared\"\n[[domains]]\nhost = \"example.com\"\npath = \"/shared\"\n",
+                &revision,
+            )
+            .unwrap();
+        let saved = load_site_config(&sites_root.join("candidate")).unwrap();
+        assert_eq!(saved.config.domains[0].path, "/shared");
+        assert!(saved.config.certificates.is_empty());
     }
 
     #[test]

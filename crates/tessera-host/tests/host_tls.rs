@@ -239,16 +239,48 @@ async fn https_shares_local_certificate_across_path_sites() {
     let root = tempfile::tempdir().unwrap();
     let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_requests = upstream_requests.clone();
+    let (upstream_stop_tx, mut upstream_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let upstream_task = tokio::spawn(async move {
-        let (mut stream, _) = upstream_listener.accept().await.unwrap();
-        let mut buf = [0u8; 2048];
-        let _ = stream.read(&mut buf).await;
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nadmin-tls-ok",
-            )
-            .await
-            .unwrap();
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut upstream_stop_rx => break,
+                accepted = upstream_listener.accept() => accepted,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&buf[..read]);
+                        if request
+                            .windows(4)
+                            .any(|window| window == b"\r\n\r\n".as_slice())
+                            || request.len() >= 8192
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let request_line = String::from_utf8_lossy(&request)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            captured_requests.lock().unwrap().push(request_line);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nadmin-tls-ok",
+                )
+                .await;
+        }
     });
     let admin = root.path().join("sites").join("admin");
     std::fs::create_dir_all(&admin).unwrap();
@@ -332,7 +364,21 @@ path = "/inkos"
         .unwrap()
         .unwrap()
         .unwrap();
+    let _ = upstream_stop_tx.send(());
     upstream_task.await.unwrap();
+    let requests = upstream_requests.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "GET /api/healthz HTTP/1.1"),
+        "upstream should receive the stripped mount path: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("/admin/api/healthz")),
+        "upstream must not receive the mount prefix: {requests:?}"
+    );
 }
 
 #[tokio::test]

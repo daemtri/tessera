@@ -251,6 +251,7 @@ fn check_cross_site_conflicts(
     let entries = root
         .entries()
         .map_err(|err| io_error("无法读取站点目录", err))?;
+    let candidate_targets = certificate_target_domains(candidate);
     for entry in entries {
         let entry = entry.map_err(|err| io_error("无法读取站点目录项", err))?;
         let name_os = entry.file_name();
@@ -282,8 +283,49 @@ fn check_cross_site_conflicts(
                 return Err(validation_failed("站点域名与其他站点冲突"));
             }
         }
+        let other_targets = certificate_target_domains(&other);
+        if certificate_domains_conflict(&candidate_targets, &other_targets) {
+            return Err(validation_failed("站点证书域名与其他站点冲突"));
+        }
     }
     Ok(())
+}
+
+/// Derive each certificate target's SAN domains exactly like `tessera-ssl`'s
+/// `collect_targets`: bound `domain.host` values for the certificate in
+/// declaration order, followed by `extra_domains`, deduplicated.
+fn certificate_target_domains(config: &SiteConfig) -> Vec<Vec<String>> {
+    config
+        .certificates
+        .iter()
+        .map(|(cert_name, cert)| {
+            let mut domains: Vec<String> = Vec::new();
+            for domain in &config.domains {
+                if domain.certificate.as_deref() == Some(cert_name.as_str())
+                    && !domains.contains(&domain.host)
+                {
+                    domains.push(domain.host.clone());
+                }
+            }
+            for extra in &cert.extra_domains {
+                if !domains.contains(extra) {
+                    domains.push(extra.clone());
+                }
+            }
+            domains
+        })
+        .collect()
+}
+
+fn certificate_domains_conflict(
+    candidate_targets: &[Vec<String>],
+    other_targets: &[Vec<String>],
+) -> bool {
+    candidate_targets.iter().any(|candidate| {
+        other_targets
+            .iter()
+            .any(|other| candidate.iter().any(|domain| other.contains(domain)))
+    })
 }
 
 /// Parse an existing site's config for cross-site conflict checks without

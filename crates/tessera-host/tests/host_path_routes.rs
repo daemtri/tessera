@@ -412,9 +412,14 @@ app.get("/tok_1", function (ctx) { return ctx.text(200, "site-acme-mounted"); })
     assert_eq!(&body[..], b"tok_1.thumbprint");
 
     // Missing challenge token is still answered by the host, not a mounted site.
-    let (status, body) = get_text(&app, "example.com", "/.well-known/acme-challenge/missing").await;
+    let (status, headers, body) = send(
+        &app,
+        get("example.com", "/.well-known/acme-challenge/missing"),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body, "Not Found");
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert_eq!(&body[..], b"Not Found");
 
     host.shutdown();
 }
