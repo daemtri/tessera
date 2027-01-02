@@ -108,7 +108,7 @@ function fileBadgeInfo(path, binary) {
 
 function fileBadge(path, binary) {
   const info = fileBadgeInfo(path, binary);
-  return html.span(
+  html.span(
     {
       class: "file-badge file-badge-" + info.kind,
       "aria-hidden": "true"
@@ -270,36 +270,35 @@ function resetFilesState(state, siteId) {
 }
 
 function renderMessages(messages) {
-  return html.div(
-    { class: "messages" },
-    messages
-      ? html.div(
-          {
-            class:
-              "notice " +
-              (messages.kind === "error" ? "notice-error" : "notice-success"),
-            role: messages.kind === "error" ? "alert" : null
-          },
-          messages.text
-        )
-      : null
-  );
+  html.div({ class: "messages" }, () => {
+    if (messages) {
+      html.div(
+        {
+          class:
+            "notice " +
+            (messages.kind === "error" ? "notice-error" : "notice-success"),
+          role: messages.kind === "error" ? "alert" : null
+        },
+        messages.text
+      );
+    }
+  });
 }
 
 function appendHighlightedName(name, query) {
   if (!query) {
-    return name;
+    html.text(name);
+    return;
   }
   const lower = name.toLowerCase();
   const index = lower.indexOf(query.toLowerCase());
   if (index < 0) {
-    return name;
+    html.text(name);
+    return;
   }
-  return [
-    name.slice(0, index),
-    html.mark({ class: "tree-match" }, name.slice(index, index + query.length)),
-    name.slice(index + query.length)
-  ];
+  html.text(name.slice(0, index));
+  html.mark({ class: "tree-match" }, name.slice(index, index + query.length));
+  html.text(name.slice(index + query.length));
 }
 
 function lineIndexAt(text, position) {
@@ -1847,55 +1846,55 @@ export function FilesPage(props) {
     if (node.type === "dir") {
       const expanded = query ? true : !!state.expanded[node.path];
       const childCount = node.children.length;
-      const branchChildren = [];
-      if (expanded && childCount > 0) {
-        const childNodes = [];
-        for (let c = 0; c < node.children.length; c += 1) {
-          childNodes.push(renderTreeNode(node.children[c], query));
-        }
-        branchChildren.push(
-          html.div({ class: "tree-children" }, childNodes)
-        );
-      }
-      return html.div(
+      html.div(
         { class: "tree-branch", key: "tree-branch-" + node.path },
-        html.button(
-          {
-            class:
-              "tree-row tree-dir-row" +
-              (node.path === "" ? " tree-root-row" : ""),
-            type: "button",
-            role: "treeitem",
-            "aria-expanded": expanded ? "true" : "false",
-            title: node.path === "" ? siteId : node.path,
-            onClick: function () {
-              if (query) {
-                state.filter = "";
+        () => {
+          html.button(
+            {
+              class:
+                "tree-row tree-dir-row" +
+                (node.path === "" ? " tree-root-row" : ""),
+              type: "button",
+              role: "treeitem",
+              "aria-expanded": expanded ? "true" : "false",
+              title: node.path === "" ? siteId : node.path,
+              onClick: function () {
+                if (query) {
+                  state.filter = "";
+                }
+                state.expanded[node.path] = !expanded;
+                refresh();
               }
-              state.expanded[node.path] = !expanded;
-              refresh();
+            },
+            () => {
+              icon("chevron", "tree-chevron" + (expanded ? " open" : ""));
+              icon(
+                expanded ? "folderOpen" : "folder",
+                "tree-folder-icon"
+              );
+              html.span({ class: "tree-name" }, () => {
+                appendHighlightedName(node.name, query);
+              });
+              html.span(
+                { class: "tree-meta" },
+                childCount > 0 ? String(childCount) : ""
+              );
             }
-          },
-          icon("chevron", "tree-chevron" + (expanded ? " open" : "")),
-          icon(
-            expanded ? "folderOpen" : "folder",
-            "tree-folder-icon"
-          ),
-          html.span(
-            { class: "tree-name" },
-            appendHighlightedName(node.name, query)
-          ),
-          html.span(
-            { class: "tree-meta" },
-            childCount > 0 ? String(childCount) : ""
-          )
-        ),
-        branchChildren
+          );
+          if (expanded && childCount > 0) {
+            html.div({ class: "tree-children" }, () => {
+              for (let c = 0; c < node.children.length; c += 1) {
+                renderTreeNode(node.children[c], query);
+              }
+            });
+          }
+        }
       );
+      return;
     }
     const file = node.file || {};
     const active = state.activePath === node.path;
-    return html.button(
+    html.button(
       {
         class:
           "tree-row tree-file-row" +
@@ -1909,15 +1908,16 @@ export function FilesPage(props) {
           openFile(file);
         }
       },
-      fileBadge(node.path, file.editable === false),
-      html.span(
-        { class: "tree-name" },
-        appendHighlightedName(node.name, query)
-      ),
-      html.span(
-        { class: "tree-meta" },
-        file.editable === false ? "二进制" : formatBytes(file.size)
-      )
+      () => {
+        fileBadge(node.path, file.editable === false);
+        html.span({ class: "tree-name" }, () => {
+          appendHighlightedName(node.name, query);
+        });
+        html.span(
+          { class: "tree-meta" },
+          file.editable === false ? "二进制" : formatBytes(file.size)
+        );
+      }
     );
   }
 
@@ -1935,76 +1935,77 @@ export function FilesPage(props) {
       description = "读取失败，请检查文件状态或刷新后重试。";
       hint = "";
     }
-    const chips = [];
-    if (hint) {
-      const parts = hint.split("|");
-      for (let i = 0; i < parts.length; i += 1) {
-        const pieces = parts[i].split("=");
-        chips.push(
-          html.span(
-            { class: "key-hint", key: "key-hint-" + i },
-            html.kbd(pieces[0]),
-            pieces[1] || ""
-          )
-        );
-      }
-    }
-    return html.div(
+    html.div(
       {
         class: "editor-empty",
         hidden: !!(activeDoc && (activeDoc.binary || (!activeDoc.loading && !activeDoc.loadError)))
       },
-      html.div(
-        { class: "empty-visual" },
-        icon("keyboard", "empty-icon")
-      ),
-      html.h2(title),
-      html.p(description),
-      chips.length > 0 ? html.div({ class: "empty-hints" }, chips) : null
+      () => {
+        html.div({ class: "empty-visual" }, () => {
+          icon("keyboard", "empty-icon");
+        });
+        html.h2(title);
+        html.p(description);
+        if (hint) {
+          html.div({ class: "empty-hints" }, () => {
+            const parts = hint.split("|");
+            for (let i = 0; i < parts.length; i += 1) {
+              const pieces = parts[i].split("=");
+              html.span(
+                { class: "key-hint", key: "key-hint-" + i },
+                () => {
+                  html.kbd(pieces[0]);
+                  html.text(pieces[1] || "");
+                }
+              );
+            }
+          });
+        }
+      }
     );
   }
 
   function renderTabs() {
     if (state.openTabs.length === 0) {
-      return html.span({ class: "editor-tabs-empty" }, "尚未打开文件");
+      html.span({ class: "editor-tabs-empty" }, "尚未打开文件");
+      return;
     }
-    const out = [];
     for (let i = 0; i < state.openTabs.length; i += 1) {
       const path = state.openTabs[i];
       const doc = state.docs[path];
       if (!doc) continue;
       const active = state.activePath === path;
       const dirty = isDirty(doc);
-      out.push(
-        html.div(
-          {
-            class:
-              "editor-tab" +
-              (active ? " active" : "") +
-              (dirty ? " dirty" : ""),
-            role: "tab",
-            "aria-selected": active ? "true" : "false",
-            tabindex: "0",
-            title: path,
-            key: "tab-" + path,
-            onClick: function () {
-              activateDoc(path);
-            },
-            onKeyDown: function (event) {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                activateDoc(path);
-              }
-            }
+      html.div(
+        {
+          class:
+            "editor-tab" +
+            (active ? " active" : "") +
+            (dirty ? " dirty" : ""),
+          role: "tab",
+          "aria-selected": active ? "true" : "false",
+          tabindex: "0",
+          title: path,
+          key: "tab-" + path,
+          onClick: function () {
+            activateDoc(path);
           },
-          fileBadge(path, doc.binary),
-          html.span({ class: "editor-tab-label" }, baseName(path)),
-          dirty
-            ? html.span(
-                { class: "dirty-dot", "aria-label": "有未保存更改" },
-                "●"
-              )
-            : null,
+          onKeyDown: function (event) {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              activateDoc(path);
+            }
+          }
+        },
+        () => {
+          fileBadge(path, doc.binary);
+          html.span({ class: "editor-tab-label" }, baseName(path));
+          if (dirty) {
+            html.span(
+              { class: "dirty-dot", "aria-label": "有未保存更改" },
+              "●"
+            );
+          }
           html.button(
             {
               class: "editor-tab-close",
@@ -2019,39 +2020,33 @@ export function FilesPage(props) {
               }
             },
             "×"
-          )
-        )
+          );
+        }
       );
     }
-    return out;
   }
 
   function renderBreadcrumb() {
     if (!activeDoc) {
-      return html.span({ class: "crumb-empty" }, "未打开文件");
+      html.span({ class: "crumb-empty" }, "未打开文件");
+      return;
     }
     const parts = activeDoc.path.split("/");
-    const out = [];
     for (let i = 0; i < parts.length; i += 1) {
       if (i > 0) {
-        out.push(
-          html.span({ class: "crumb-sep", key: "crumb-sep-" + i }, "/")
-        );
+        html.span({ class: "crumb-sep", key: "crumb-sep-" + i }, "/");
       }
       const isLast = i === parts.length - 1;
-      out.push(
-        html.span(
-          { class: "crumb" + (isLast ? " current" : ""), key: "crumb-" + i },
-          parts[i]
-        )
+      html.span(
+        { class: "crumb" + (isLast ? " current" : ""), key: "crumb-" + i },
+        parts[i]
       );
     }
     if (activeDoc.isNew) {
-      out.push(html.span({ class: "crumb-badge" }, "新文件"));
+      html.span({ class: "crumb-badge" }, "新文件");
     } else if (activeDoc.binary) {
-      out.push(html.span({ class: "crumb-badge" }, "二进制"));
+      html.span({ class: "crumb-badge" }, "二进制");
     }
-    return out;
   }
 
   const findCountText = !state.findQuery
@@ -2089,608 +2084,525 @@ export function FilesPage(props) {
   const clearQueueDisabled = state.uploading || state.uploadId !== null;
   const addDeleteDisabled = state.uploading || state.uploadId !== null;
 
-  const uploadRows = state.uploadItems.map(function (item, index) {
-    const percent =
-      item.file.size > 0
-        ? Math.floor(
-            (Math.min(item.progress, item.file.size) / item.file.size) * 100
-          )
-        : item.status === "done"
-          ? 100
-          : 0;
-    let statusClass = "upload-status muted";
-    if (item.status === "done") statusClass = "upload-status ok";
-    else if (item.status === "failed") statusClass = "upload-status error";
-    let statusText = item.statusText || "";
-    if (item.status === "pending") statusText = "等待上传";
-    else if (item.status === "uploading") statusText = "上传中 " + percent + "%";
-    else if (item.status === "done") statusText = "完成 100%";
-    else if (item.status === "failed") {
-      statusText = "失败：" + (item.message || "上传失败");
-    }
-    const removeVisible = !state.uploading && item.status !== "done";
-    return html.div(
-      { class: "upload-row", key: "upload-row-" + index },
-      html.div(
-        { class: "upload-row-info" },
-        html.span({ class: "upload-file-name mono" }, item.file.name),
-        html.span({ class: "upload-file-size muted" }, formatBytes(item.file.size))
-      ),
-      html.input({
-        type: "text",
-        class: "upload-path-input",
-        placeholder: "目标站点路径",
-        "aria-label": "目标站点路径",
-        value: item.path,
-        disabled: state.uploading || item.status === "done",
-        onInput: function (event) {
-          item.path = event.target.value;
-        }
-      }),
-      html.progress({
-        class: "upload-progress",
-        max: item.file.size > 0 ? item.file.size : 1,
-        value: Math.min(item.progress, item.file.size)
-      }),
-      html.span({ class: statusClass }, statusText),
-      removeVisible
-        ? html.button(
-            {
-              class: "secondary small",
-              type: "button",
-              onClick: function () {
-                const at = state.uploadItems.indexOf(item);
-                if (at >= 0) {
-                  state.uploadItems.splice(at, 1);
-                  refresh();
-                }
-              }
-            },
-            "移除"
-          )
-        : null
-    );
-  });
-
-  const deleteRows = state.deleteItems.map(function (item, index) {
-    let statusText = "等待提交删除";
-    let statusClass = "upload-status muted";
-    if (item.status === "submitted") {
-      statusText = "已加入本次提交";
-      statusClass = "upload-status ok";
-    } else if (item.status === "failed") {
-      statusText = "失败：" + (item.message || "删除失败");
-      statusClass = "upload-status error";
-    }
-    const removeVisible = !state.uploading && state.uploadId === null;
-    return html.div(
-      { class: "upload-row delete-row", key: "delete-row-" + index },
-      html.span({ class: "upload-file-name mono" }, item.path),
-      html.span({ class: statusClass }, statusText),
-      removeVisible
-        ? html.button(
-            {
-              class: "secondary small",
-              type: "button",
-              onClick: function () {
-                const at = state.deleteItems.indexOf(item);
-                if (at >= 0) {
-                  state.deleteItems.splice(at, 1);
-                  refresh();
-                }
-              }
-            },
-            "移除"
-          )
-        : null
-    );
-  });
-
   const codeEditorVisible = !!(activeDoc && !activeDoc.binary && !activeDoc.loading && !activeDoc.loadError);
   const editorValue = activeDoc && !activeDoc.binary ? activeDoc.content : "";
-  const gutterLines = [];
-  if (codeEditorVisible) {
-    const lines = countLines(activeDoc.content);
-    for (let i = 0; i < lines; i += 1) {
-      gutterLines.push(
-        html.div(
-          {
-            class: "gutter-line" + (i === activeLineIndex ? " active" : ""),
-            key: "gutter-" + i
-          },
-          String(i + 1)
-        )
-      );
-    }
-  }
 
-  return html.fragment(
-    {},
-    html.div(
-      { class: "source-page-head" },
-      html.div(
-        { class: "source-head-main" },
-        html.div(
-          { class: "source-title-line" },
-          html.h1("源码管理"),
-          html.span({ class: "site-pill" }, siteId)
-        ),
-        html.p({ class: "page-sub" }, "浏览资源树，编辑并保存站点源码")
-      ),
-      html.div(
-        { class: "source-head-actions" },
-        link("/", { class: "source-link" }, "返回站点列表"),
+  return html.fragment(() => {
+    html.div({ class: "source-page-head" }, () => {
+      html.div({ class: "source-head-main" }, () => {
+        html.div({ class: "source-title-line" }, () => {
+          html.h1("源码管理");
+          html.span({ class: "site-pill" }, siteId);
+        });
+        html.p({ class: "page-sub" }, "浏览资源树，编辑并保存站点源码");
+      });
+      html.div({ class: "source-head-actions" }, () => {
+        link("/", { class: "source-link" }, "返回站点列表");
         link(
           "/sites/" + encodedSite + "/config",
           { class: "source-link" },
           "站点配置"
-        ),
+        );
         html.button(
           { class: "wb-button secondary", type: "button", onClick: openUploadDrawer },
-          icon("upload"),
-          "上传文件"
-        )
-      )
-    ),
-    renderMessages(state.messages),
+          () => {
+            icon("upload");
+            html.text("上传文件");
+          }
+        );
+      });
+    });
+    renderMessages(state.messages);
     html.div(
       { class: "code-workbench", onKeyDown: handleWorkbenchKeyDown },
-      html.div(
-        { class: "wb-main" },
-        html.aside(
-          { class: "explorer" },
-          html.div(
-            { class: "explorer-head" },
-            html.div(
-              { class: "explorer-title" },
-              html.span("文件"),
-              html.span(
-                { class: "explorer-count", title: explorerTitle },
-                String(explorerCount)
-              )
-            ),
-            html.div(
-              { class: "explorer-tools" },
+      () => {
+        html.div({ class: "wb-main" }, () => {
+          html.aside({ class: "explorer" }, () => {
+            html.div({ class: "explorer-head" }, () => {
+              html.div({ class: "explorer-title" }, () => {
+                html.span("文件");
+                html.span(
+                  { class: "explorer-count", title: explorerTitle },
+                  String(explorerCount)
+                );
+              });
+              html.div({ class: "explorer-tools" }, () => {
+                html.button(
+                  {
+                    class: "wb-icon-button",
+                    type: "button",
+                    title: "刷新文件列表",
+                    "aria-label": "刷新文件列表",
+                    disabled: state.refreshingFiles,
+                    onClick: handleRefreshFiles
+                  },
+                  () => {
+                    icon("refresh");
+                  }
+                );
+                html.button(
+                  {
+                    class: "wb-icon-button",
+                    type: "button",
+                    title: "折叠全部目录",
+                    "aria-label": "折叠全部目录",
+                    onClick: collapseAllDirectories
+                  },
+                  () => {
+                    icon("collapse");
+                  }
+                );
+              });
+            });
+            html.div({ class: "explorer-search" }, () => {
+              icon("search", "search-icon");
+              html.input({
+                id: "file-filter-input",
+                class: "filter-input",
+                type: "text",
+                placeholder: "筛选文件…",
+                "aria-label": "筛选文件",
+                value: state.filter,
+                onInput: function (event) {
+                  state.filter = event.target.value;
+                  refresh();
+                }
+              });
               html.button(
                 {
-                  class: "wb-icon-button",
+                  class: "wb-icon-button filter-clear",
                   type: "button",
-                  title: "刷新文件列表",
-                  "aria-label": "刷新文件列表",
-                  disabled: state.refreshingFiles,
-                  onClick: handleRefreshFiles
+                  title: "清空筛选",
+                  "aria-label": "清空筛选",
+                  hidden: state.filter.length === 0,
+                  onClick: clearFilterAndFocus
                 },
-                icon("refresh")
-              ),
-              html.button(
-                {
-                  class: "wb-icon-button",
-                  type: "button",
-                  title: "折叠全部目录",
-                  "aria-label": "折叠全部目录",
-                  onClick: collapseAllDirectories
-                },
-                icon("collapse")
-              )
-            )
-          ),
-          html.div(
-            { class: "explorer-search" },
-            icon("search", "search-icon"),
-            html.input({
-              id: "file-filter-input",
-              class: "filter-input",
-              type: "text",
-              placeholder: "筛选文件…",
-              "aria-label": "筛选文件",
-              value: state.filter,
-              onInput: function (event) {
-                state.filter = event.target.value;
-                refresh();
-              }
-            }),
-            html.button(
-              {
-                class: "wb-icon-button filter-clear",
-                type: "button",
-                title: "清空筛选",
-                "aria-label": "清空筛选",
-                hidden: state.filter.length === 0,
-                onClick: clearFilterAndFocus
-              },
-              icon("close")
-            )
-          ),
-          html.div(
-            { class: "file-tree", role: "tree", "aria-label": "站点文件树" },
-            !state.treeReady
-              ? html.p({ class: "tree-empty muted" }, "正在读取站点文件…")
-              : !displayTree ||
+                () => {
+                  icon("close");
+                }
+              );
+            });
+            html.div(
+              { class: "file-tree", role: "tree", "aria-label": "站点文件树" },
+              () => {
+                if (!state.treeReady) {
+                  html.p({ class: "tree-empty muted" }, "正在读取站点文件…");
+                } else if (
+                  !displayTree ||
                   (filterQuery && displayTree.children.length === 0)
-                ? html.p(
+                ) {
+                  html.p(
                     { class: "tree-empty muted" },
                     filterQuery
                       ? "没有匹配 “" + filterQuery + "” 的文件"
                       : "站点暂无可列出的文件"
-                  )
-                : renderTreeNode(displayTree, filterQuery)
-          ),
-          html.div(
-            { class: "new-file-row" },
-            html.input({
-              class: "new-file-path",
-              type: "text",
-              placeholder: "新建文件，如 lib/new.js",
-              "aria-label": "新建文本文件路径",
-              value: state.newPathInput,
-              onInput: function (event) {
-                state.newPathInput = event.target.value;
+                  );
+                } else {
+                  renderTreeNode(displayTree, filterQuery);
+                }
               }
-            }),
-            html.button(
-              {
-                class: "wb-button secondary small",
-                type: "button",
-                onClick: createNewFile
-              },
-              icon("plus"),
-              "新建"
-            )
-          )
-        ),
-        html.section(
-          {
-            class: "editor-panel",
-            onKeyDown: function (event) {
-              if (
-                event.key === "Escape" &&
-                state.findOpen &&
-                event.target &&
-                event.target.className !== "find-input" &&
-                event.target.className !== "replace-input"
-              ) {
-                event.preventDefault();
-                closeFind();
-              }
-            }
-          },
-          html.div(
-            {
-              class: "editor-tabs",
-              role: "tablist",
-              "aria-label": "已打开文件"
-            },
-            renderTabs()
-          ),
-          html.div(
-            { class: "editor-toolbar" },
-            html.div(
-              { class: "editor-breadcrumb", title: activeDoc ? activeDoc.path : "" },
-              renderBreadcrumb()
-            ),
-            html.span(
-              { class: "editor-file-meta" },
-              status.fileMeta
-            ),
-            html.div(
-              { class: "editor-actions" },
-              html.button(
-                {
-                  class: "wb-icon-button editor-tool-icon",
-                  type: "button",
-                  title: "查找 / 替换 (Ctrl+F)",
-                  "aria-label": "查找 / 替换",
-                  disabled: !canFind,
-                  onClick: openFind
-                },
-                icon("find")
-              ),
+            );
+            html.div({ class: "new-file-row" }, () => {
+              html.input({
+                class: "new-file-path",
+                type: "text",
+                placeholder: "新建文件，如 lib/new.js",
+                "aria-label": "新建文本文件路径",
+                value: state.newPathInput,
+                onInput: function (event) {
+                  state.newPathInput = event.target.value;
+                }
+              });
               html.button(
                 {
                   class: "wb-button secondary small",
                   type: "button",
-                  title: "重新从服务器读取当前文件",
-                  disabled: !canRevert,
-                  onClick: revertActive
+                  onClick: createNewFile
                 },
-                icon("reset"),
-                "刷新"
-              ),
-              html.button(
-                {
-                  class: "wb-button primary small",
-                  type: "button",
-                  title: "保存 (Ctrl+S)",
-                  disabled: !canSaveNow,
-                  onClick: saveActive
-                },
-                icon("save"),
-                activeDoc && activeDoc.saving ? "保存中…" : "保存"
-              ),
-              html.button(
-                {
-                  class: "wb-icon-button editor-delete-icon",
-                  type: "button",
-                  title: "删除当前文件",
-                  "aria-label": "删除当前文件",
-                  disabled: !canDelete,
-                  onClick: deleteActive
-                },
-                icon("trash")
-              )
-            )
-          ),
-          html.div(
-            { class: "find-bar", hidden: !state.findOpen },
-            html.input({
-              id: "file-find-input",
-              class: "find-input",
-              type: "text",
-              placeholder: "查找…",
-              "aria-label": "查找内容",
-              value: state.findQuery,
-              onInput: function (event) {
-                state.findQuery = event.target.value;
-                refreshFindMatches(true);
-              },
+                () => {
+                  icon("plus");
+                  html.text("新建");
+                }
+              );
+            });
+          });
+          html.section(
+            {
+              class: "editor-panel",
               onKeyDown: function (event) {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  if (state.findMatches.length === 0) {
-                    updateFindMatches(true);
-                  }
-                  if (state.findMatches.length > 0) {
-                    selectMatch(state.findIndex + (event.shiftKey ? -1 : 1));
-                  } else {
-                    refresh();
-                  }
-                } else if (event.key === "Escape") {
+                if (
+                  event.key === "Escape" &&
+                  state.findOpen &&
+                  event.target &&
+                  event.target.className !== "find-input" &&
+                  event.target.className !== "replace-input"
+                ) {
                   event.preventDefault();
                   closeFind();
                 }
               }
-            }),
-            html.span({ class: "find-count" }, findCountText),
-            html.button(
-              {
-                class: "wb-icon-button",
-                type: "button",
-                title: "上一个匹配",
-                onClick: function () {
-                  if (state.findMatches.length === 0) {
-                    updateFindMatches(true);
-                  }
-                  if (state.findMatches.length > 0) {
-                    selectMatch(state.findIndex - 1);
-                  } else {
-                    refresh();
-                  }
-                }
-              },
-              "↑"
-            ),
-            html.button(
-              {
-                class: "wb-icon-button",
-                type: "button",
-                title: "下一个匹配",
-                onClick: function () {
-                  if (state.findMatches.length === 0) {
-                    updateFindMatches(true);
-                  }
-                  if (state.findMatches.length > 0) {
-                    selectMatch(state.findIndex + 1);
-                  } else {
-                    refresh();
-                  }
-                }
-              },
-              "↓"
-            ),
-            html.label(
-              { class: "find-case" },
-              html.input({
-                type: "checkbox",
-                checked: state.findCase,
-                onChange: function (event) {
-                  state.findCase = !!event.target.checked;
-                  refreshFindMatches(true);
-                }
-              }),
-              "区分大小写"
-            ),
-            html.input({
-              class: "replace-input",
-              type: "text",
-              placeholder: "替换为…",
-              "aria-label": "替换内容",
-              value: state.replaceQuery,
-              onInput: function (event) {
-                state.replaceQuery = event.target.value;
-              },
-              onKeyDown: function (event) {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  replaceCurrent();
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  closeFind();
-                }
-              }
-            }),
-            html.button(
-              {
-                class: "wb-button secondary small",
-                type: "button",
-                onClick: replaceCurrent
-              },
-              "替换"
-            ),
-            html.button(
-              {
-                class: "wb-button secondary small",
-                type: "button",
-                onClick: replaceAll
-              },
-              "全部替换"
-            ),
-            html.button(
-              {
-                class: "wb-icon-button",
-                type: "button",
-                title: "关闭查找 (Esc)",
-                "aria-label": "关闭查找",
-                onClick: closeFind
-              },
-              icon("close")
-            )
-          ),
-          html.div(
-            { class: "editor-stage" },
-            html.p(
-              {
-                class: "notice notice-error editor-notice",
-                hidden: !editorNoticeText
-              },
-              editorNoticeText
-            ),
-            renderEmptyState(),
-            html.div(
-              { class: "binary-panel", hidden: !(activeDoc && activeDoc.binary) },
-              activeDoc && activeDoc.binary
-                ? html.div(
-                    html.div(
-                      { class: "binary-title" },
-                      fileBadge(activeDoc.path, true),
-                      html.div(
-                        html.h2(baseName(activeDoc.path)),
-                        html.p({ class: "muted" }, activeDoc.path)
-                      )
-                    ),
-                    html.div(
-                      { class: "binary-info" },
-                      html.span("大小：" + formatBytes(activeDoc.file.size)),
-                      html.span("类型：" + (activeDoc.file.kind || "binary"))
-                    ),
-                    html.p(
-                      { class: "binary-hint" },
-                      "二进制文件不支持在线文本编辑。可以通过“上传文件”替换，或使用工具栏中的删除按钮移除当前文件。"
-                    ),
-                    html.button(
-                      {
-                        class: "wb-button secondary",
-                        type: "button",
-                        onClick: openUploadDrawer
-                      },
-                      "上传替换文件"
-                    )
-                  )
-                : null
-            ),
-            html.div(
-              { class: "code-editor", hidden: !codeEditorVisible },
+            },
+            () => {
               html.div(
-                { class: "code-gutter", "aria-hidden": "true" },
+                {
+                  class: "editor-tabs",
+                  role: "tablist",
+                  "aria-label": "已打开文件"
+                },
+                () => {
+                  renderTabs();
+                }
+              );
+              html.div({ class: "editor-toolbar" }, () => {
                 html.div(
-                  {
-                    id: "code-gutter-inner",
-                    class: "code-gutter-inner",
-                    style: {
-                      transform:
-                        "translateY(" + -(activeDoc ? activeDoc.scrollTop || 0 : 0) + "px)"
-                    }
-                  },
-                  gutterLines
-                )
-              ),
-              html.div(
-                { class: "code-area" },
-                html.div({
-                  id: "code-active-line",
-                  class: "code-active-line",
-                  "aria-hidden": "true",
-                  style: {
-                    top:
-                      16 +
-                      Math.max(0, activeLineIndex) * 22 -
-                      (activeDoc ? activeDoc.scrollTop || 0 : 0) +
-                      "px",
-                    height: "22px"
+                  { class: "editor-breadcrumb", title: activeDoc ? activeDoc.path : "" },
+                  () => {
+                    renderBreadcrumb();
                   }
-                }),
-                html.pre(
+                );
+                html.span({ class: "editor-file-meta" }, status.fileMeta);
+                html.div({ class: "editor-actions" }, () => {
+                  html.button(
+                    {
+                      class: "wb-icon-button editor-tool-icon",
+                      type: "button",
+                      title: "查找 / 替换 (Ctrl+F)",
+                      "aria-label": "查找 / 替换",
+                      disabled: !canFind,
+                      onClick: openFind
+                    },
+                    () => {
+                      icon("find");
+                    }
+                  );
+                  html.button(
+                    {
+                      class: "wb-button secondary small",
+                      type: "button",
+                      title: "重新从服务器读取当前文件",
+                      disabled: !canRevert,
+                      onClick: revertActive
+                    },
+                    () => {
+                      icon("reset");
+                      html.text("刷新");
+                    }
+                  );
+                  html.button(
+                    {
+                      class: "wb-button primary small",
+                      type: "button",
+                      title: "保存 (Ctrl+S)",
+                      disabled: !canSaveNow,
+                      onClick: saveActive
+                    },
+                    () => {
+                      icon("save");
+                      html.text(activeDoc && activeDoc.saving ? "保存中…" : "保存");
+                    }
+                  );
+                  html.button(
+                    {
+                      class: "wb-icon-button editor-delete-icon",
+                      type: "button",
+                      title: "删除当前文件",
+                      "aria-label": "删除当前文件",
+                      disabled: !canDelete,
+                      onClick: deleteActive
+                    },
+                    () => {
+                      icon("trash");
+                    }
+                  );
+                });
+              });
+              html.div(
+                { class: "find-bar", hidden: !state.findOpen },
+                () => {
+                  html.input({
+                    id: "file-find-input",
+                    class: "find-input",
+                    type: "text",
+                    placeholder: "查找…",
+                    "aria-label": "查找内容",
+                    value: state.findQuery,
+                    onInput: function (event) {
+                      state.findQuery = event.target.value;
+                      refreshFindMatches(true);
+                    },
+                    onKeyDown: function (event) {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        if (state.findMatches.length === 0) {
+                          updateFindMatches(true);
+                        }
+                        if (state.findMatches.length > 0) {
+                          selectMatch(state.findIndex + (event.shiftKey ? -1 : 1));
+                        } else {
+                          refresh();
+                        }
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        closeFind();
+                      }
+                    }
+                  });
+                  html.span({ class: "find-count" }, findCountText);
+                  html.button(
+                    {
+                      class: "wb-icon-button",
+                      type: "button",
+                      title: "上一个匹配",
+                      onClick: function () {
+                        if (state.findMatches.length === 0) {
+                          updateFindMatches(true);
+                        }
+                        if (state.findMatches.length > 0) {
+                          selectMatch(state.findIndex - 1);
+                        } else {
+                          refresh();
+                        }
+                      }
+                    },
+                    "↑"
+                  );
+                  html.button(
+                    {
+                      class: "wb-icon-button",
+                      type: "button",
+                      title: "下一个匹配",
+                      onClick: function () {
+                        if (state.findMatches.length === 0) {
+                          updateFindMatches(true);
+                        }
+                        if (state.findMatches.length > 0) {
+                          selectMatch(state.findIndex + 1);
+                        } else {
+                          refresh();
+                        }
+                      }
+                    },
+                    "↓"
+                  );
+                  html.label(
+                    { class: "find-case" },
+                    () => {
+                      html.input({
+                        type: "checkbox",
+                        checked: state.findCase,
+                        onChange: function (event) {
+                          state.findCase = !!event.target.checked;
+                          refreshFindMatches(true);
+                        }
+                      });
+                      html.text("区分大小写");
+                    }
+                  );
+                  html.input({
+                    class: "replace-input",
+                    type: "text",
+                    placeholder: "替换为…",
+                    "aria-label": "替换内容",
+                    value: state.replaceQuery,
+                    onInput: function (event) {
+                      state.replaceQuery = event.target.value;
+                    },
+                    onKeyDown: function (event) {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        replaceCurrent();
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        closeFind();
+                      }
+                    }
+                  });
+                  html.button(
+                    {
+                      class: "wb-button secondary small",
+                      type: "button",
+                      onClick: replaceCurrent
+                    },
+                    "替换"
+                  );
+                  html.button(
+                    {
+                      class: "wb-button secondary small",
+                      type: "button",
+                      onClick: replaceAll
+                    },
+                    "全部替换"
+                  );
+                  html.button(
+                    {
+                      class: "wb-icon-button",
+                      type: "button",
+                      title: "关闭查找 (Esc)",
+                      "aria-label": "关闭查找",
+                      onClick: closeFind
+                    },
+                    () => {
+                      icon("close");
+                    }
+                  );
+                }
+              );
+              html.div({ class: "editor-stage" }, () => {
+                html.p(
                   {
-                    id: "code-highlight",
-                    class: "code-highlight",
-                    "aria-hidden": "true"
+                    class: "notice notice-error editor-notice",
+                    hidden: !editorNoticeText
                   },
-                  html.code(
-                    codeEditorVisible
-                      ? highlightCode(activeDoc.content, activeDoc.language)
-                      : null,
-                    "\u200b"
-                  )
-                ),
-                html.textarea({
-                  id: "file-code-textarea",
-                  class: "code-textarea",
-                  spellcheck: false,
-                  wrap: "off",
-                  autocapitalize: "off",
-                  autocomplete: "off",
-                  autocorrect: "off",
-                  "aria-label": "文件内容编辑器",
-                  disabled: !codeEditorVisible,
-                  value: editorValue,
-                  onInput: function (event) {
-                    markContentChanged(event.currentTarget || event.target);
-                  },
-                  onScroll: handleEditorScroll,
-                  onKeyUp: function (event) {
-                    updateCursorFromTextarea(event.currentTarget || event.target);
-                    refresh();
-                  },
-                  onClick: function (event) {
-                    updateCursorFromTextarea(event.currentTarget || event.target);
-                    refresh();
-                  },
-                  onKeyDown: handleEditorKeyDown
-                })
-              )
-            )
-          ),
-          html.div(
-            { class: "editor-statusbar" },
-            html.div(
-              { class: "status-group" },
-              html.span(
-                { class: "status-item status-language" },
-                status.language
-              ),
-              html.span({ class: "status-item" }, status.position),
-              html.span(
-                { class: "status-item status-selection" },
-                status.selection
-              ),
-              html.span({ class: "status-item" }, status.encoding),
-              html.span({ class: "status-item" }, "空格: 2")
-            ),
-            html.div(
-              { class: "status-group status-group-right" },
-              html.span({ class: "status-item" }, status.size),
-              html.span(
-                {
-                  class: "status-item status-sha",
-                  title: status.shaTitle || null
-                },
-                status.sha
-              ),
-              html.span({ class: status.saveClass }, status.saveText)
-            )
-          )
-        )
-      )
-    ),
+                  editorNoticeText
+                );
+                renderEmptyState();
+                html.div(
+                  { class: "binary-panel", hidden: !(activeDoc && activeDoc.binary) },
+                  () => {
+                    if (activeDoc && activeDoc.binary) {
+                      html.div(() => {
+                        html.div({ class: "binary-title" }, () => {
+                          fileBadge(activeDoc.path, true);
+                          html.div(() => {
+                            html.h2(baseName(activeDoc.path));
+                            html.p({ class: "muted" }, activeDoc.path);
+                          });
+                        });
+                        html.div({ class: "binary-info" }, () => {
+                          html.span("大小：" + formatBytes(activeDoc.file.size));
+                          html.span("类型：" + (activeDoc.file.kind || "binary"));
+                        });
+                        html.p(
+                          { class: "binary-hint" },
+                          "二进制文件不支持在线文本编辑。可以通过“上传文件”替换，或使用工具栏中的删除按钮移除当前文件。"
+                        );
+                        html.button(
+                          {
+                            class: "wb-button secondary",
+                            type: "button",
+                            onClick: openUploadDrawer
+                          },
+                          "上传替换文件"
+                        );
+                      });
+                    }
+                  }
+                );
+                html.div({ class: "code-editor", hidden: !codeEditorVisible }, () => {
+                  html.div({ class: "code-gutter", "aria-hidden": "true" }, () => {
+                    html.div(
+                      {
+                        id: "code-gutter-inner",
+                        class: "code-gutter-inner",
+                        style: {
+                          transform:
+                            "translateY(" + -(activeDoc ? activeDoc.scrollTop || 0 : 0) + "px)"
+                        }
+                      },
+                      () => {
+                        if (codeEditorVisible) {
+                          const lines = countLines(activeDoc.content);
+                          for (let i = 0; i < lines; i += 1) {
+                            html.div(
+                              {
+                                class: "gutter-line" + (i === activeLineIndex ? " active" : ""),
+                                key: "gutter-" + i
+                              },
+                              String(i + 1)
+                            );
+                          }
+                        }
+                      }
+                    );
+                  });
+                  html.div({ class: "code-area" }, () => {
+                    html.div({
+                      id: "code-active-line",
+                      class: "code-active-line",
+                      "aria-hidden": "true",
+                      style: {
+                        top:
+                          16 +
+                          Math.max(0, activeLineIndex) * 22 -
+                          (activeDoc ? activeDoc.scrollTop || 0 : 0) +
+                          "px",
+                        height: "22px"
+                      }
+                    });
+                    html.pre(
+                      {
+                        id: "code-highlight",
+                        class: "code-highlight",
+                        "aria-hidden": "true"
+                      },
+                      () => {
+                        html.code(() => {
+                          if (codeEditorVisible) {
+                            highlightCode(activeDoc.content, activeDoc.language);
+                          }
+                          html.text("\u200b");
+                        });
+                      }
+                    );
+                    html.textarea({
+                      id: "file-code-textarea",
+                      class: "code-textarea",
+                      spellcheck: false,
+                      wrap: "off",
+                      autocapitalize: "off",
+                      autocomplete: "off",
+                      autocorrect: "off",
+                      "aria-label": "文件内容编辑器",
+                      disabled: !codeEditorVisible,
+                      value: editorValue,
+                      onInput: function (event) {
+                        markContentChanged(event.currentTarget || event.target);
+                      },
+                      onScroll: handleEditorScroll,
+                      onKeyUp: function (event) {
+                        updateCursorFromTextarea(event.currentTarget || event.target);
+                        refresh();
+                      },
+                      onClick: function (event) {
+                        updateCursorFromTextarea(event.currentTarget || event.target);
+                        refresh();
+                      },
+                      onKeyDown: handleEditorKeyDown
+                    });
+                  });
+                });
+              });
+              html.div({ class: "editor-statusbar" }, () => {
+                html.div({ class: "status-group" }, () => {
+                  html.span(
+                    { class: "status-item status-language" },
+                    status.language
+                  );
+                  html.span({ class: "status-item" }, status.position);
+                  html.span(
+                    { class: "status-item status-selection" },
+                    status.selection
+                  );
+                  html.span({ class: "status-item" }, status.encoding);
+                  html.span({ class: "status-item" }, "空格: 2");
+                });
+                html.div({ class: "status-group status-group-right" }, () => {
+                  html.span({ class: "status-item" }, status.size);
+                  html.span(
+                    {
+                      class: "status-item status-sha",
+                      title: status.shaTitle || null
+                    },
+                    status.sha
+                  );
+                  html.span({ class: status.saveClass }, status.saveText);
+                });
+              });
+            }
+          );
+        });
+      }
+    );
     html.div(
       {
         class: "drawer-backdrop",
@@ -2706,165 +2618,266 @@ export function FilesPage(props) {
           }
         }
       },
-      html.aside(
-        {
-          class: "drawer",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-labelledby": "upload-drawer-title"
-        },
-        html.div(
-          { class: "drawer-head" },
-          html.h2({ id: "upload-drawer-title" }, "上传文件"),
-          html.button(
-            {
-              id: "upload-drawer-close",
-              class: "icon-button",
-              type: "button",
-              "aria-label": "关闭上传面板",
-              onClick: closeUploadDrawer
-            },
-            "×"
-          )
-        ),
-        html.section(
-          { class: "drawer-content upload-card" },
-          html.p(
-            { class: "muted" },
-            "选择文件或目录后，为每个文件确认目标站点路径（最终以服务端白名单校验为准）。每块 " +
-              formatBytes(CHUNK) +
-              "，全部完成后一次提交。"
-          ),
-          html.p(
-            { class: "muted" },
-            "切换 JS / Wasm 入口（index.js 与 index.wasm 互斥）时，请在同一上传会话中上传新入口，并把旧入口加入删除队列后一起提交。"
-          ),
-          html.div(
-            { class: "upload-controls" },
-            html.label(
-              { class: "field-label", for: "upload-files-input" },
-              "选择文件（可多选）"
-            ),
-            html.input({
-              id: "upload-files-input",
-              type: "file",
-              multiple: true,
-              accept: "*/*",
-              disabled: state.uploading,
-              onChange: function (event) {
-                enqueueFiles(event.target.files);
-                try {
-                  event.target.value = "";
-                } catch (ignored) {}
+      () => {
+        html.aside(
+          {
+            class: "drawer",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-labelledby": "upload-drawer-title"
+          },
+          () => {
+            html.div({ class: "drawer-head" }, () => {
+              html.h2({ id: "upload-drawer-title" }, "上传文件");
+              html.button(
+                {
+                  id: "upload-drawer-close",
+                  class: "icon-button",
+                  type: "button",
+                  "aria-label": "关闭上传面板",
+                  onClick: closeUploadDrawer
+                },
+                "×"
+              );
+            });
+            html.section(
+              { class: "drawer-content upload-card" },
+              () => {
+                html.p(
+                  { class: "muted" },
+                  "选择文件或目录后，为每个文件确认目标站点路径（最终以服务端白名单校验为准）。每块 " +
+                    formatBytes(CHUNK) +
+                    "，全部完成后一次提交。"
+                );
+                html.p(
+                  { class: "muted" },
+                  "切换 JS / Wasm 入口（index.js 与 index.wasm 互斥）时，请在同一上传会话中上传新入口，并把旧入口加入删除队列后一起提交。"
+                );
+                html.div({ class: "upload-controls" }, () => {
+                  html.label(
+                    { class: "field-label", for: "upload-files-input" },
+                    "选择文件（可多选）"
+                  );
+                  html.input({
+                    id: "upload-files-input",
+                    type: "file",
+                    multiple: true,
+                    accept: "*/*",
+                    disabled: state.uploading,
+                    onChange: function (event) {
+                      enqueueFiles(event.target.files);
+                      try {
+                        event.target.value = "";
+                      } catch (ignored) {}
+                    }
+                  });
+                  html.label(
+                    { class: "field-label", for: "upload-dir-input" },
+                    "选择目录"
+                  );
+                  html.input({
+                    id: "upload-dir-input",
+                    type: "file",
+                    multiple: true,
+                    webkitdirectory: true,
+                    directory: true,
+                    disabled: state.uploading,
+                    onChange: function (event) {
+                      enqueueFiles(event.target.files);
+                      try {
+                        event.target.value = "";
+                      } catch (ignored) {}
+                    }
+                  });
+                  html.label(
+                    { class: "field-label", for: "upload-target-dir-input" },
+                    "目标目录（可选，例如 public 或 lib/utils）"
+                  );
+                  html.input({
+                    id: "upload-target-dir-input",
+                    type: "text",
+                    class: "upload-target-dir",
+                    placeholder: "留空则使用文件名或目录相对路径",
+                    value: state.uploadTargetDir,
+                    onInput: function (event) {
+                      state.uploadTargetDir = event.target.value;
+                    }
+                  });
+                });
+                html.h3("待上传文件");
+                html.div({ class: "upload-queue" }, () => {
+                  if (state.uploadItems.length === 0) {
+                    html.p({ class: "muted" }, "队列为空");
+                  }
+                  for (let index = 0; index < state.uploadItems.length; index += 1) {
+                    const item = state.uploadItems[index];
+                    const percent =
+                      item.file.size > 0
+                        ? Math.floor(
+                            (Math.min(item.progress, item.file.size) / item.file.size) * 100
+                          )
+                        : item.status === "done"
+                          ? 100
+                          : 0;
+                    let statusClass = "upload-status muted";
+                    if (item.status === "done") statusClass = "upload-status ok";
+                    else if (item.status === "failed") statusClass = "upload-status error";
+                    let statusText = item.statusText || "";
+                    if (item.status === "pending") statusText = "等待上传";
+                    else if (item.status === "uploading") statusText = "上传中 " + percent + "%";
+                    else if (item.status === "done") statusText = "完成 100%";
+                    else if (item.status === "failed") {
+                      statusText = "失败：" + (item.message || "上传失败");
+                    }
+                    const removeVisible = !state.uploading && item.status !== "done";
+                    html.div(
+                      { class: "upload-row", key: "upload-row-" + index },
+                      () => {
+                        html.div({ class: "upload-row-info" }, () => {
+                          html.span({ class: "upload-file-name mono" }, item.file.name);
+                          html.span(
+                            { class: "upload-file-size muted" },
+                            formatBytes(item.file.size)
+                          );
+                        });
+                        html.input({
+                          type: "text",
+                          class: "upload-path-input",
+                          placeholder: "目标站点路径",
+                          "aria-label": "目标站点路径",
+                          value: item.path,
+                          disabled: state.uploading || item.status === "done",
+                          onInput: function (event) {
+                            item.path = event.target.value;
+                          }
+                        });
+                        html.progress({
+                          class: "upload-progress",
+                          max: item.file.size > 0 ? item.file.size : 1,
+                          value: Math.min(item.progress, item.file.size)
+                        });
+                        html.span({ class: statusClass }, statusText);
+                        if (removeVisible) {
+                          html.button(
+                            {
+                              class: "secondary small",
+                              type: "button",
+                              onClick: function () {
+                                const at = state.uploadItems.indexOf(item);
+                                if (at >= 0) {
+                                  state.uploadItems.splice(at, 1);
+                                  refresh();
+                                }
+                              }
+                            },
+                            "移除"
+                          );
+                        }
+                      }
+                    );
+                  }
+                });
+                html.h3("随本次上传删除已有文件（可选）");
+                html.div({ class: "upload-delete-row" }, () => {
+                  html.input({
+                    type: "text",
+                    class: "upload-delete-path",
+                    placeholder: "已有文件路径，例如 public/old.css",
+                    "aria-label": "待删除文件路径",
+                    value: state.deletePathInput,
+                    onInput: function (event) {
+                      state.deletePathInput = event.target.value;
+                    }
+                  });
+                  html.button(
+                    {
+                      class: "secondary small",
+                      type: "button",
+                      disabled: addDeleteDisabled,
+                      onClick: addDeletePath
+                    },
+                    "加入删除队列"
+                  );
+                });
+                html.div({ class: "delete-queue" }, () => {
+                  if (state.deleteItems.length === 0) {
+                    html.p({ class: "muted" }, "无待删除文件");
+                  }
+                  for (let index = 0; index < state.deleteItems.length; index += 1) {
+                    const item = state.deleteItems[index];
+                    let statusText = "等待提交删除";
+                    let statusClass = "upload-status muted";
+                    if (item.status === "submitted") {
+                      statusText = "已加入本次提交";
+                      statusClass = "upload-status ok";
+                    } else if (item.status === "failed") {
+                      statusText = "失败：" + (item.message || "删除失败");
+                      statusClass = "upload-status error";
+                    }
+                    const removeVisible = !state.uploading && state.uploadId === null;
+                    html.div(
+                      { class: "upload-row delete-row", key: "delete-row-" + index },
+                      () => {
+                        html.span({ class: "upload-file-name mono" }, item.path);
+                        html.span({ class: statusClass }, statusText);
+                        if (removeVisible) {
+                          html.button(
+                            {
+                              class: "secondary small",
+                              type: "button",
+                              onClick: function () {
+                                const at = state.deleteItems.indexOf(item);
+                                if (at >= 0) {
+                                  state.deleteItems.splice(at, 1);
+                                  refresh();
+                                }
+                              }
+                            },
+                            "移除"
+                          );
+                        }
+                      }
+                    );
+                  }
+                });
+                html.div({ class: "actions upload-actions" }, () => {
+                  html.button(
+                    {
+                      type: "button",
+                      disabled: startDisabled,
+                      onClick: startUpload
+                    },
+                    "开始上传"
+                  );
+                  html.button(
+                    {
+                      class: "secondary",
+                      type: "button",
+                      disabled: abortDisabled,
+                      onClick: abortUpload
+                    },
+                    "中止上传"
+                  );
+                  html.button(
+                    {
+                      class: "secondary",
+                      type: "button",
+                      disabled: clearQueueDisabled,
+                      onClick: function () {
+                        if (state.uploading || state.uploadId !== null) return;
+                        state.uploadItems = [];
+                        state.deleteItems = [];
+                        refresh();
+                      }
+                    },
+                    "清空队列"
+                  );
+                });
               }
-            }),
-            html.label(
-              { class: "field-label", for: "upload-dir-input" },
-              "选择目录"
-            ),
-            html.input({
-              id: "upload-dir-input",
-              type: "file",
-              multiple: true,
-              webkitdirectory: true,
-              directory: true,
-              disabled: state.uploading,
-              onChange: function (event) {
-                enqueueFiles(event.target.files);
-                try {
-                  event.target.value = "";
-                } catch (ignored) {}
-              }
-            }),
-            html.label(
-              { class: "field-label", for: "upload-target-dir-input" },
-              "目标目录（可选，例如 public 或 lib/utils）"
-            ),
-            html.input({
-              id: "upload-target-dir-input",
-              type: "text",
-              class: "upload-target-dir",
-              placeholder: "留空则使用文件名或目录相对路径",
-              value: state.uploadTargetDir,
-              onInput: function (event) {
-                state.uploadTargetDir = event.target.value;
-              }
-            })
-          ),
-          html.h3("待上传文件"),
-          html.div(
-            { class: "upload-queue" },
-            state.uploadItems.length === 0
-              ? html.p({ class: "muted" }, "队列为空")
-              : null,
-            uploadRows
-          ),
-          html.h3("随本次上传删除已有文件（可选）"),
-          html.div(
-            { class: "upload-delete-row" },
-            html.input({
-              type: "text",
-              class: "upload-delete-path",
-              placeholder: "已有文件路径，例如 public/old.css",
-              "aria-label": "待删除文件路径",
-              value: state.deletePathInput,
-              onInput: function (event) {
-                state.deletePathInput = event.target.value;
-              }
-            }),
-            html.button(
-              {
-                class: "secondary small",
-                type: "button",
-                disabled: addDeleteDisabled,
-                onClick: addDeletePath
-              },
-              "加入删除队列"
-            )
-          ),
-          html.div(
-            { class: "delete-queue" },
-            state.deleteItems.length === 0
-              ? html.p({ class: "muted" }, "无待删除文件")
-              : null,
-            deleteRows
-          ),
-          html.div(
-            { class: "actions upload-actions" },
-            html.button(
-              {
-                type: "button",
-                disabled: startDisabled,
-                onClick: startUpload
-              },
-              "开始上传"
-            ),
-            html.button(
-              {
-                class: "secondary",
-                type: "button",
-                disabled: abortDisabled,
-                onClick: abortUpload
-              },
-              "中止上传"
-            ),
-            html.button(
-              {
-                class: "secondary",
-                type: "button",
-                disabled: clearQueueDisabled,
-                onClick: function () {
-                  if (state.uploading || state.uploadId !== null) return;
-                  state.uploadItems = [];
-                  state.deleteItems = [];
-                  refresh();
-                }
-              },
-              "清空队列"
-            )
-          )
-        )
-      )
-    )
-  );
+            );
+          }
+        );
+      }
+    );
+  });
 }

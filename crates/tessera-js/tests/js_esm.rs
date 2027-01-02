@@ -170,7 +170,12 @@ app.get("/", function (ctx) {
         r#"import { html, useSignal } from "tessera";
 export default function App(props) {
   const n = useSignal(7);
-  return html.div({ id: "app-root" }, "from-frontend:", props.title, ":", n);
+  return html.div({ id: "app-root" }, () => {
+    html.text("from-frontend:");
+    html.text(props.title);
+    html.text(":");
+    html.text(n);
+  });
 }
 "#,
     );

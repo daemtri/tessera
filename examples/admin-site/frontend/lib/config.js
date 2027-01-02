@@ -105,75 +105,79 @@ function createConfigState() {
   };
 }
 
-function field(labelText, control, wide, id, hidden) {
-  return html.div(
+function field(labelText, controlFn, wide, id, hidden) {
+  html.div(
     { class: wide ? "field span-2" : "field", hidden: hidden === true },
-    html.label({ class: "field-label", for: id || null }, labelText),
-    control
+    () => {
+      html.label({ class: "field-label", for: id || null }, labelText);
+      controlFn();
+    }
   );
 }
 
 function fieldHint(text) {
-  return html.p({ class: "field-hint" }, text);
+  html.p({ class: "field-hint" }, text);
 }
 
 function sectionHeading(title, hint) {
-  return html.div(
-    { class: "form-section-head span-2" },
-    html.h3(title),
-    hint ? fieldHint(hint) : null
-  );
+  html.div({ class: "form-section-head span-2" }, () => {
+    html.h3(title);
+    if (hint) {
+      fieldHint(hint);
+    }
+  });
 }
 
 function checkbox(labelText, inputClass, id, checked, onChange) {
-  return html.label(
-    { class: "checkbox" },
+  html.label({ class: "checkbox" }, () => {
     html.input({
       class: inputClass || null,
       id: id || null,
       type: "checkbox",
       checked: checked === true,
       onChange: onChange
-    }),
-    html.span(labelText)
-  );
+    });
+    html.span(labelText);
+  });
 }
 
 function renderMessages(notice) {
-  return html.div(
-    { class: "messages" },
-    notice
-      ? html.div(
-          {
-            class:
-              "notice " +
-              (notice.kind === "error" ? "notice-error" : "notice-success"),
-            role: notice.kind === "error" ? "alert" : null
-          },
-          notice.text
-        )
-      : null
-  );
+  html.div({ class: "messages" }, () => {
+    if (notice) {
+      html.div(
+        {
+          class:
+            "notice " +
+            (notice.kind === "error" ? "notice-error" : "notice-success"),
+          role: notice.kind === "error" ? "alert" : null
+        },
+        notice.text
+      );
+    }
+  });
 }
 
 function selectInput(className, options, value, ariaLabel, onChange) {
-  return html.select(
+  html.select(
     {
       class: className,
       "aria-label": ariaLabel,
       value: value,
       onChange: onChange
     },
-    options.map(function (option) {
-      return html.option(
-        {
-          value: option.value,
-          selected: option.value === value,
-          key: option.value
-        },
-        option.label
-      );
-    })
+    () => {
+      for (let i = 0; i < options.length; i += 1) {
+        const option = options[i];
+        html.option(
+          {
+            value: option.value,
+            selected: option.value === value,
+            key: option.value
+          },
+          option.label
+        );
+      }
+    }
   );
 }
 
@@ -685,57 +689,58 @@ export function ConfigPage(props) {
   }
 
   function createDomainsEditor() {
-    return html.div(
-      { class: "domains-editor" },
-      html.div(
-        { class: "domain-rows" },
-        state.domainsRows.map(function (row, index) {
-          return html.div(
+    html.div({ class: "domains-editor" }, () => {
+      html.div({ class: "domain-rows" }, () => {
+        for (let index = 0; index < state.domainsRows.length; index += 1) {
+          const row = state.domainsRows[index];
+          html.div(
             { class: "domain-row", key: "config-domain-" + index },
-            html.input({
-              type: "text",
-              class: "domain-host",
-              placeholder: "域名 host，例如 example.com",
-              "aria-label": "域名 host",
-              value: row.host,
-              onInput: function (event) {
-                updateDomain(index, "host", event.target.value);
-              }
-            }),
-            html.input({
-              type: "text",
-              class: "domain-path",
-              placeholder: "/",
-              "aria-label": "挂载路径 path，例如 /inkos，默认 /",
-              value: row.path,
-              onInput: function (event) {
-                updateDomain(index, "path", event.target.value);
-              }
-            }),
-            html.input({
-              type: "text",
-              class: "domain-cert",
-              placeholder: "证书分组名（可选）",
-              "aria-label": "证书分组名",
-              value: row.certificate,
-              onInput: function (event) {
-                updateDomain(index, "certificate", event.target.value);
-              }
-            }),
-            html.button(
-              {
-                class: "secondary small",
-                type: "button",
-                onClick: function () {
-                  state.domainsRows.splice(index, 1);
-                  refresh();
+            () => {
+              html.input({
+                type: "text",
+                class: "domain-host",
+                placeholder: "域名 host，例如 example.com",
+                "aria-label": "域名 host",
+                value: row.host,
+                onInput: function (event) {
+                  updateDomain(index, "host", event.target.value);
                 }
-              },
-              "移除"
-            )
+              });
+              html.input({
+                type: "text",
+                class: "domain-path",
+                placeholder: "/",
+                "aria-label": "挂载路径 path，例如 /inkos，默认 /",
+                value: row.path,
+                onInput: function (event) {
+                  updateDomain(index, "path", event.target.value);
+                }
+              });
+              html.input({
+                type: "text",
+                class: "domain-cert",
+                placeholder: "证书分组名（可选）",
+                "aria-label": "证书分组名",
+                value: row.certificate,
+                onInput: function (event) {
+                  updateDomain(index, "certificate", event.target.value);
+                }
+              });
+              html.button(
+                {
+                  class: "secondary small",
+                  type: "button",
+                  onClick: function () {
+                    state.domainsRows.splice(index, 1);
+                    refresh();
+                  }
+                },
+                "移除"
+              );
+            }
           );
-        })
-      ),
+        }
+      });
       html.button(
         {
           class: "secondary small",
@@ -746,299 +751,299 @@ export function ConfigPage(props) {
           }
         },
         "添加域名"
-      )
-    );
+      );
+    });
   }
 
   function createCertificatesEditor() {
-    const items = [];
-    for (let index = 0; index < state.certRows.length; index += 1) {
-      const row = state.certRows[index];
-      const isDns = row.challenge === "dns-01";
-      const aliyunVisible = row.dnsType === "aliyun";
-      const dnspodVisible = row.dnsType === "dnspod";
-      const albVisible = row.deployDriver === "aliyun-alb";
-      items.push(
-        html.div(
-          { class: "config-item", key: "cert-" + index },
-          html.div(
-            { class: "config-item-head" },
-            html.input({
-              type: "text",
-              class: "cert-name",
-              placeholder: "证书名，例如 website",
-              "aria-label": "证书分组名",
-              value: row.name,
-              onInput: function (event) {
-                updateCert(index, "name", event.target.value);
-              }
-            }),
-            selectInput(
-              "cert-challenge",
-              [
-                { value: "dns-01", label: "dns-01（DNS 验证）" },
-                { value: "http-01", label: "http-01（HTTP 验证）" },
-                { value: "tls-alpn-01", label: "tls-alpn-01（TLS-ALPN 验证）" }
-              ],
-              row.challenge,
-              "证书验证方式 challenge",
-              function (event) {
-                updateCert(index, "challenge", event.target.value);
-                refresh();
-              }
-            ),
-            html.button(
-              {
-                class: "secondary small",
-                type: "button",
-                onClick: function () {
-                  state.certRows.splice(index, 1);
-                  refresh();
-                }
-              },
-              "移除"
-            )
-          ),
-          field(
-            "zone（dns-01 必填）",
-            html.input({
-              type: "text",
-              class: "cert-zone",
-              placeholder: "DNS zone，例如 example.com",
-              "aria-label": "证书 zone",
-              value: row.zone,
-              onInput: function (event) {
-                updateCert(index, "zone", event.target.value);
-              }
-            }),
-            false,
-            null,
-            !isDns
-          ),
-          field(
-            "extra_domains（可选）",
-            html.input({
-              type: "text",
-              class: "cert-extra-domains",
-              placeholder: "额外 SAN 域名，逗号分隔（可选）",
-              "aria-label": "额外证书域名 extra_domains",
-              value: row.extraDomains,
-              onInput: function (event) {
-                updateCert(index, "extraDomains", event.target.value);
-              }
-            }),
-            false
-          ),
-          html.div(
-            { class: "config-subsection", hidden: !isDns },
-            html.h4("DNS 服务商"),
-            html.div(
-              { class: "form-grid" },
-              field(
-                "dns.type",
-                selectInput(
-                  "cert-dns-type",
-                  [
-                    { value: "aliyun", label: "阿里云 DNS（aliyun）" },
-                    { value: "dnspod", label: "DNSPod（dnspod）" }
-                  ],
-                  row.dnsType,
-                  "DNS 服务商类型",
-                  function (event) {
-                    updateCert(index, "dnsType", event.target.value);
-                    refresh();
-                  }
-                )
-              ),
-              field(
-                "dns.endpoint（可选）",
-                html.input({
-                  type: "text",
-                  class: "cert-dns-endpoint",
-                  placeholder: "API endpoint（可选）",
-                  "aria-label": "DNS API endpoint",
-                  value: row.dnsEndpoint,
-                  onInput: function (event) {
-                    updateCert(index, "dnsEndpoint", event.target.value);
-                  }
-                })
-              ),
-              field(
-                "dns.ttl（可选）",
-                html.input({
-                  type: "number",
-                  class: "cert-dns-ttl",
-                  placeholder: "60–86400，默认 600",
-                  "aria-label": "DNS TTL",
-                  min: "60",
-                  max: "86400",
-                  step: "1",
-                  value: row.dnsTtl,
-                  onInput: function (event) {
-                    updateCert(index, "dnsTtl", event.target.value);
-                  }
-                })
-              ),
-              html.div(
-                { class: "form-grid span-2", hidden: !aliyunVisible },
-                field(
-                  "dns.access_key_id",
-                  html.input({
-                    type: "text",
-                    class: "cert-dns-ak-id",
-                    placeholder: "阿里云 AccessKey ID",
-                    "aria-label": "阿里云 DNS AccessKey ID",
-                    value: row.dnsAkId,
-                    onInput: function (event) {
-                      updateCert(index, "dnsAkId", event.target.value);
-                    }
-                  })
-                ),
-                field(
-                  "dns.access_key_secret",
-                  html.input({
-                    type: "text",
-                    class: "cert-dns-ak-secret",
-                    placeholder: "阿里云 AccessKey Secret",
-                    "aria-label": "阿里云 DNS AccessKey Secret",
-                    value: row.dnsAkSecret,
-                    onInput: function (event) {
-                      updateCert(index, "dnsAkSecret", event.target.value);
-                    }
-                  })
-                )
-              ),
-              html.div(
-                { class: "form-grid span-2", hidden: !dnspodVisible },
-                field(
-                  "dns.secret_id",
-                  html.input({
-                    type: "text",
-                    class: "cert-dns-secret-id",
-                    placeholder: "DNSPod SecretId",
-                    "aria-label": "DNSPod SecretId",
-                    value: row.dnsSecretId,
-                    onInput: function (event) {
-                      updateCert(index, "dnsSecretId", event.target.value);
-                    }
-                  })
-                ),
-                field(
-                  "dns.secret_key",
-                  html.input({
-                    type: "text",
-                    class: "cert-dns-secret-key",
-                    placeholder: "DNSPod SecretKey",
-                    "aria-label": "DNSPod SecretKey",
-                    value: row.dnsSecretKey,
-                    onInput: function (event) {
-                      updateCert(index, "dnsSecretKey", event.target.value);
-                    }
-                  })
-                )
-              )
-            )
-          ),
-          html.div(
-            { class: "config-subsection" },
-            html.h4("证书部署"),
-            html.div(
-              { class: "form-grid" },
-              field(
-                "deploy.driver",
-                selectInput(
-                  "cert-deploy-driver",
-                  [
-                    { value: "local", label: "本地部署（local）" },
-                    { value: "aliyun-alb", label: "阿里云 ALB（aliyun-alb）" }
-                  ],
-                  row.deployDriver,
-                  "证书部署驱动",
-                  function (event) {
-                    updateCert(index, "deployDriver", event.target.value);
-                    refresh();
-                  }
-                )
-              ),
-              html.div(
-                { class: "form-grid span-2", hidden: !albVisible },
-                field(
-                  "deploy.listener_id",
-                  html.input({
-                    type: "text",
-                    class: "cert-deploy-listener",
-                    placeholder: "ALB listener_id",
-                    "aria-label": "ALB listener_id",
-                    value: row.deployListener,
-                    onInput: function (event) {
-                      updateCert(index, "deployListener", event.target.value);
-                    }
-                  })
-                ),
-                field(
-                  "deploy.region（可选）",
-                  html.input({
-                    type: "text",
-                    class: "cert-deploy-region",
-                    placeholder: "cn-hangzhou",
-                    "aria-label": "ALB region",
-                    value: row.deployRegion,
-                    onInput: function (event) {
-                      updateCert(index, "deployRegion", event.target.value);
-                    }
-                  })
-                ),
-                field(
-                  "deploy 默认证书",
-                  checkbox(
-                    "设为该 listener 的默认证书",
-                    "cert-deploy-default",
-                    null,
-                    row.deployDefault,
-                    function (event) {
-                      updateCert(index, "deployDefault", !!event.target.checked);
-                    }
-                  )
-                ),
-                field(
-                  "deploy.access_key_id",
-                  html.input({
-                    type: "text",
-                    class: "cert-deploy-ak-id",
-                    placeholder: "阿里云 AccessKey ID",
-                    "aria-label": "ALB AccessKey ID",
-                    value: row.deployAkId,
-                    onInput: function (event) {
-                      updateCert(index, "deployAkId", event.target.value);
-                    }
-                  })
-                ),
-                field(
-                  "deploy.access_key_secret",
-                  html.input({
-                    type: "text",
-                    class: "cert-deploy-ak-secret",
-                    placeholder: "阿里云 AccessKey Secret",
-                    "aria-label": "ALB AccessKey Secret",
-                    value: row.deployAkSecret,
-                    onInput: function (event) {
-                      updateCert(index, "deployAkSecret", event.target.value);
-                    }
-                  })
-                )
-              )
-            )
-          )
-        )
-      );
-    }
-    return html.div(
-      { class: "config-editor" },
+    html.div({ class: "config-editor" }, () => {
       html.p(
         { class: "muted config-empty", hidden: state.certRows.length > 0 },
         "未配置证书分组。"
-      ),
-      html.div({ class: "config-items" }, items),
+      );
+      html.div({ class: "config-items" }, () => {
+        for (let index = 0; index < state.certRows.length; index += 1) {
+          const row = state.certRows[index];
+          const isDns = row.challenge === "dns-01";
+          const aliyunVisible = row.dnsType === "aliyun";
+          const dnspodVisible = row.dnsType === "dnspod";
+          const albVisible = row.deployDriver === "aliyun-alb";
+          html.div(
+            { class: "config-item", key: "cert-" + index },
+            () => {
+              html.div({ class: "config-item-head" }, () => {
+                html.input({
+                  type: "text",
+                  class: "cert-name",
+                  placeholder: "证书名，例如 website",
+                  "aria-label": "证书分组名",
+                  value: row.name,
+                  onInput: function (event) {
+                    updateCert(index, "name", event.target.value);
+                  }
+                });
+                selectInput(
+                  "cert-challenge",
+                  [
+                    { value: "dns-01", label: "dns-01（DNS 验证）" },
+                    { value: "http-01", label: "http-01（HTTP 验证）" },
+                    { value: "tls-alpn-01", label: "tls-alpn-01（TLS-ALPN 验证）" }
+                  ],
+                  row.challenge,
+                  "证书验证方式 challenge",
+                  function (event) {
+                    updateCert(index, "challenge", event.target.value);
+                    refresh();
+                  }
+                );
+                html.button(
+                  {
+                    class: "secondary small",
+                    type: "button",
+                    onClick: function () {
+                      state.certRows.splice(index, 1);
+                      refresh();
+                    }
+                  },
+                  "移除"
+                );
+              });
+              field(
+                "zone（dns-01 必填）",
+                () => {
+                  html.input({
+                    type: "text",
+                    class: "cert-zone",
+                    placeholder: "DNS zone，例如 example.com",
+                    "aria-label": "证书 zone",
+                    value: row.zone,
+                    onInput: function (event) {
+                      updateCert(index, "zone", event.target.value);
+                    }
+                  });
+                },
+                false,
+                null,
+                !isDns
+              );
+              field(
+                "extra_domains（可选）",
+                () => {
+                  html.input({
+                    type: "text",
+                    class: "cert-extra-domains",
+                    placeholder: "额外 SAN 域名，逗号分隔（可选）",
+                    "aria-label": "额外证书域名 extra_domains",
+                    value: row.extraDomains,
+                    onInput: function (event) {
+                      updateCert(index, "extraDomains", event.target.value);
+                    }
+                  });
+                },
+                false
+              );
+              html.div(
+                { class: "config-subsection", hidden: !isDns },
+                () => {
+                  html.h4("DNS 服务商");
+                  html.div({ class: "form-grid" }, () => {
+                    field("dns.type", () => {
+                      selectInput(
+                        "cert-dns-type",
+                        [
+                          { value: "aliyun", label: "阿里云 DNS（aliyun）" },
+                          { value: "dnspod", label: "DNSPod（dnspod）" }
+                        ],
+                        row.dnsType,
+                        "DNS 服务商类型",
+                        function (event) {
+                          updateCert(index, "dnsType", event.target.value);
+                          refresh();
+                        }
+                      );
+                    });
+                    field(
+                      "dns.endpoint（可选）",
+                      () => {
+                        html.input({
+                          type: "text",
+                          class: "cert-dns-endpoint",
+                          placeholder: "API endpoint（可选）",
+                          "aria-label": "DNS API endpoint",
+                          value: row.dnsEndpoint,
+                          onInput: function (event) {
+                            updateCert(index, "dnsEndpoint", event.target.value);
+                          }
+                        });
+                      }
+                    );
+                    field(
+                      "dns.ttl（可选）",
+                      () => {
+                        html.input({
+                          type: "number",
+                          class: "cert-dns-ttl",
+                          placeholder: "60–86400，默认 600",
+                          "aria-label": "DNS TTL",
+                          min: "60",
+                          max: "86400",
+                          step: "1",
+                          value: row.dnsTtl,
+                          onInput: function (event) {
+                            updateCert(index, "dnsTtl", event.target.value);
+                          }
+                        });
+                      }
+                    );
+                    html.div(
+                      { class: "form-grid span-2", hidden: !aliyunVisible },
+                      () => {
+                        field("dns.access_key_id", () => {
+                          html.input({
+                            type: "text",
+                            class: "cert-dns-ak-id",
+                            placeholder: "阿里云 AccessKey ID",
+                            "aria-label": "阿里云 DNS AccessKey ID",
+                            value: row.dnsAkId,
+                            onInput: function (event) {
+                              updateCert(index, "dnsAkId", event.target.value);
+                            }
+                          });
+                        });
+                        field("dns.access_key_secret", () => {
+                          html.input({
+                            type: "text",
+                            class: "cert-dns-ak-secret",
+                            placeholder: "阿里云 AccessKey Secret",
+                            "aria-label": "阿里云 DNS AccessKey Secret",
+                            value: row.dnsAkSecret,
+                            onInput: function (event) {
+                              updateCert(index, "dnsAkSecret", event.target.value);
+                            }
+                          });
+                        });
+                      }
+                    );
+                    html.div(
+                      { class: "form-grid span-2", hidden: !dnspodVisible },
+                      () => {
+                        field("dns.secret_id", () => {
+                          html.input({
+                            type: "text",
+                            class: "cert-dns-secret-id",
+                            placeholder: "DNSPod SecretId",
+                            "aria-label": "DNSPod SecretId",
+                            value: row.dnsSecretId,
+                            onInput: function (event) {
+                              updateCert(index, "dnsSecretId", event.target.value);
+                            }
+                          });
+                        });
+                        field("dns.secret_key", () => {
+                          html.input({
+                            type: "text",
+                            class: "cert-dns-secret-key",
+                            placeholder: "DNSPod SecretKey",
+                            "aria-label": "DNSPod SecretKey",
+                            value: row.dnsSecretKey,
+                            onInput: function (event) {
+                              updateCert(index, "dnsSecretKey", event.target.value);
+                            }
+                          });
+                        });
+                      }
+                    );
+                  });
+                }
+              );
+              html.div({ class: "config-subsection" }, () => {
+                html.h4("证书部署");
+                html.div({ class: "form-grid" }, () => {
+                  field("deploy.driver", () => {
+                    selectInput(
+                      "cert-deploy-driver",
+                      [
+                        { value: "local", label: "本地部署（local）" },
+                        { value: "aliyun-alb", label: "阿里云 ALB（aliyun-alb）" }
+                      ],
+                      row.deployDriver,
+                      "证书部署驱动",
+                      function (event) {
+                        updateCert(index, "deployDriver", event.target.value);
+                        refresh();
+                      }
+                    );
+                  });
+                  html.div(
+                    { class: "form-grid span-2", hidden: !albVisible },
+                    () => {
+                      field("deploy.listener_id", () => {
+                        html.input({
+                          type: "text",
+                          class: "cert-deploy-listener",
+                          placeholder: "ALB listener_id",
+                          "aria-label": "ALB listener_id",
+                          value: row.deployListener,
+                          onInput: function (event) {
+                            updateCert(index, "deployListener", event.target.value);
+                          }
+                        });
+                      });
+                      field("deploy.region（可选）", () => {
+                        html.input({
+                          type: "text",
+                          class: "cert-deploy-region",
+                          placeholder: "cn-hangzhou",
+                          "aria-label": "ALB region",
+                          value: row.deployRegion,
+                          onInput: function (event) {
+                            updateCert(index, "deployRegion", event.target.value);
+                          }
+                        });
+                      });
+                      field("deploy 默认证书", () => {
+                        checkbox(
+                          "设为该 listener 的默认证书",
+                          "cert-deploy-default",
+                          null,
+                          row.deployDefault,
+                          function (event) {
+                            updateCert(index, "deployDefault", !!event.target.checked);
+                          }
+                        );
+                      });
+                      field("deploy.access_key_id", () => {
+                        html.input({
+                          type: "text",
+                          class: "cert-deploy-ak-id",
+                          placeholder: "阿里云 AccessKey ID",
+                          "aria-label": "ALB AccessKey ID",
+                          value: row.deployAkId,
+                          onInput: function (event) {
+                            updateCert(index, "deployAkId", event.target.value);
+                          }
+                        });
+                      });
+                      field("deploy.access_key_secret", () => {
+                        html.input({
+                          type: "text",
+                          class: "cert-deploy-ak-secret",
+                          placeholder: "阿里云 AccessKey Secret",
+                          "aria-label": "ALB AccessKey Secret",
+                          value: row.deployAkSecret,
+                          onInput: function (event) {
+                            updateCert(index, "deployAkSecret", event.target.value);
+                          }
+                        });
+                      });
+                    }
+                  );
+                });
+              });
+            }
+          );
+        }
+      });
       html.button(
         {
           class: "secondary small",
@@ -1049,164 +1054,163 @@ export function ConfigPage(props) {
           }
         },
         "添加证书分组"
-      )
-    );
+      );
+    });
   }
 
   function createDatabasesEditor() {
-    const items = [];
-    for (let index = 0; index < state.dbRows.length; index += 1) {
-      const row = state.dbRows[index];
-      items.push(
-        html.div(
-          { class: "config-item", key: "db-" + index },
-          html.div(
-            { class: "config-item-head" },
-            html.input({
-              type: "text",
-              class: "db-name",
-              placeholder: "连接名，例如 main",
-              "aria-label": "数据库连接名",
-              value: row.name,
-              onInput: function (event) {
-                updateDb(index, "name", event.target.value);
-              }
-            }),
-            selectInput(
-              "db-driver",
-              [
-                { value: "sqlite", label: "sqlite" },
-                { value: "mysql", label: "mysql" },
-                { value: "postgres", label: "postgres" }
-              ],
-              row.driver,
-              "数据库驱动",
-              function (event) {
-                updateDb(index, "driver", event.target.value);
-              }
-            ),
-            html.button(
-              {
-                class: "secondary small",
-                type: "button",
-                onClick: function () {
-                  state.dbRows.splice(index, 1);
-                  refresh();
-                }
-              },
-              "移除"
-            )
-          ),
-          html.div(
-            { class: "form-grid" },
-            field(
-              "dsn",
-              html.input({
-                type: "text",
-                class: "db-dsn",
-                placeholder: "sqlite://... / postgres://...",
-                "aria-label": "数据库 DSN",
-                value: row.dsn,
-                onInput: function (event) {
-                  updateDb(index, "dsn", event.target.value);
-                }
-              }),
-              true
-            ),
-            field(
-              "read_dsns（可选，每行一个）",
-              html.textarea({
-                class: "db-read-dsns",
-                rows: 2,
-                placeholder: "只读 DSN，每行一个（可选）",
-                "aria-label": "只读 DSN 列表",
-                value: row.readDsns,
-                onInput: function (event) {
-                  updateDb(index, "readDsns", event.target.value);
-                }
-              }),
-              true
-            ),
-            field(
-              "max_open_conns",
-              html.input({
-                type: "number",
-                class: "db-max-open",
-                placeholder: "默认 10",
-                "aria-label": "max_open_conns",
-                min: "1",
-                step: "1",
-                value: row.maxOpen,
-                onInput: function (event) {
-                  updateDb(index, "maxOpen", event.target.value);
-                }
-              })
-            ),
-            field(
-              "max_idle_conns",
-              html.input({
-                type: "number",
-                class: "db-max-idle",
-                placeholder: "默认 5",
-                "aria-label": "max_idle_conns",
-                min: "0",
-                step: "1",
-                value: row.maxIdle,
-                onInput: function (event) {
-                  updateDb(index, "maxIdle", event.target.value);
-                }
-              })
-            ),
-            field(
-              "conn_max_lifetime",
-              html.input({
-                type: "text",
-                class: "db-lifetime",
-                placeholder: "默认 30m",
-                "aria-label": "conn_max_lifetime",
-                value: row.lifetime,
-                onInput: function (event) {
-                  updateDb(index, "lifetime", event.target.value);
-                }
-              })
-            ),
-            field(
-              "conn_max_idle_time",
-              html.input({
-                type: "text",
-                class: "db-idle-time",
-                placeholder: "默认 5m",
-                "aria-label": "conn_max_idle_time",
-                value: row.idleTime,
-                onInput: function (event) {
-                  updateDb(index, "idleTime", event.target.value);
-                }
-              })
-            ),
-            field(
-              "默认连接",
-              checkbox(
-                "默认数据库连接",
-                "db-default",
-                null,
-                row.isDefault,
-                function (event) {
-                  updateDb(index, "isDefault", !!event.target.checked);
-                }
-              ),
-              true
-            )
-          )
-        )
-      );
-    }
-    return html.div(
-      { class: "config-editor" },
+    html.div({ class: "config-editor" }, () => {
       html.p(
         { class: "muted config-empty", hidden: state.dbRows.length > 0 },
         "未配置数据库连接。"
-      ),
-      html.div({ class: "config-items" }, items),
+      );
+      html.div({ class: "config-items" }, () => {
+        for (let index = 0; index < state.dbRows.length; index += 1) {
+          const row = state.dbRows[index];
+          html.div(
+            { class: "config-item", key: "db-" + index },
+            () => {
+              html.div({ class: "config-item-head" }, () => {
+                html.input({
+                  type: "text",
+                  class: "db-name",
+                  placeholder: "连接名，例如 main",
+                  "aria-label": "数据库连接名",
+                  value: row.name,
+                  onInput: function (event) {
+                    updateDb(index, "name", event.target.value);
+                  }
+                });
+                selectInput(
+                  "db-driver",
+                  [
+                    { value: "sqlite", label: "sqlite" },
+                    { value: "mysql", label: "mysql" },
+                    { value: "postgres", label: "postgres" }
+                  ],
+                  row.driver,
+                  "数据库驱动",
+                  function (event) {
+                    updateDb(index, "driver", event.target.value);
+                  }
+                );
+                html.button(
+                  {
+                    class: "secondary small",
+                    type: "button",
+                    onClick: function () {
+                      state.dbRows.splice(index, 1);
+                      refresh();
+                    }
+                  },
+                  "移除"
+                );
+              });
+              html.div({ class: "form-grid" }, () => {
+                field(
+                  "dsn",
+                  () => {
+                    html.input({
+                      type: "text",
+                      class: "db-dsn",
+                      placeholder: "sqlite://... / postgres://...",
+                      "aria-label": "数据库 DSN",
+                      value: row.dsn,
+                      onInput: function (event) {
+                        updateDb(index, "dsn", event.target.value);
+                      }
+                    });
+                  },
+                  true
+                );
+                field(
+                  "read_dsns（可选，每行一个）",
+                  () => {
+                    html.textarea({
+                      class: "db-read-dsns",
+                      rows: 2,
+                      placeholder: "只读 DSN，每行一个（可选）",
+                      "aria-label": "只读 DSN 列表",
+                      value: row.readDsns,
+                      onInput: function (event) {
+                        updateDb(index, "readDsns", event.target.value);
+                      }
+                    });
+                  },
+                  true
+                );
+                field("max_open_conns", () => {
+                  html.input({
+                    type: "number",
+                    class: "db-max-open",
+                    placeholder: "默认 10",
+                    "aria-label": "max_open_conns",
+                    min: "1",
+                    step: "1",
+                    value: row.maxOpen,
+                    onInput: function (event) {
+                      updateDb(index, "maxOpen", event.target.value);
+                    }
+                  });
+                });
+                field("max_idle_conns", () => {
+                  html.input({
+                    type: "number",
+                    class: "db-max-idle",
+                    placeholder: "默认 5",
+                    "aria-label": "max_idle_conns",
+                    min: "0",
+                    step: "1",
+                    value: row.maxIdle,
+                    onInput: function (event) {
+                      updateDb(index, "maxIdle", event.target.value);
+                    }
+                  });
+                });
+                field("conn_max_lifetime", () => {
+                  html.input({
+                    type: "text",
+                    class: "db-lifetime",
+                    placeholder: "默认 30m",
+                    "aria-label": "conn_max_lifetime",
+                    value: row.lifetime,
+                    onInput: function (event) {
+                      updateDb(index, "lifetime", event.target.value);
+                    }
+                  });
+                });
+                field("conn_max_idle_time", () => {
+                  html.input({
+                    type: "text",
+                    class: "db-idle-time",
+                    placeholder: "默认 5m",
+                    "aria-label": "conn_max_idle_time",
+                    value: row.idleTime,
+                    onInput: function (event) {
+                      updateDb(index, "idleTime", event.target.value);
+                    }
+                  });
+                });
+                field(
+                  "默认连接",
+                  () => {
+                    checkbox(
+                      "默认数据库连接",
+                      "db-default",
+                      null,
+                      row.isDefault,
+                      function (event) {
+                        updateDb(index, "isDefault", !!event.target.checked);
+                      }
+                    );
+                  },
+                  true
+                );
+              });
+            }
+          );
+        }
+      });
       html.button(
         {
           class: "secondary small",
@@ -1217,57 +1221,58 @@ export function ConfigPage(props) {
           }
         },
         "添加数据库连接"
-      )
-    );
+      );
+    });
   }
 
   function createKeyValueEditor() {
     const wasm = state.wasm;
-    return html.div(
-      { class: "config-kv-editor" },
+    html.div({ class: "config-kv-editor" }, () => {
       html.p(
         { class: "muted config-empty", hidden: wasm.envRows.length > 0 },
         "暂无环境变量。"
-      ),
-      html.div(
-        { class: "config-kv-rows" },
-        wasm.envRows.map(function (row, index) {
-          return html.div(
+      );
+      html.div({ class: "config-kv-rows" }, () => {
+        for (let index = 0; index < wasm.envRows.length; index += 1) {
+          const row = wasm.envRows[index];
+          html.div(
             { class: "config-kv-row", key: "env-" + index },
-            html.input({
-              type: "text",
-              class: "kv-key",
-              placeholder: "变量名，例如 APP_ENV",
-              "aria-label": "环境变量名",
-              value: row.key,
-              onInput: function (event) {
-                updateEnv(index, "key", event.target.value);
-              }
-            }),
-            html.input({
-              type: "text",
-              class: "kv-value",
-              placeholder: "变量值",
-              "aria-label": "环境变量值",
-              value: row.value,
-              onInput: function (event) {
-                updateEnv(index, "value", event.target.value);
-              }
-            }),
-            html.button(
-              {
-                class: "secondary small",
-                type: "button",
-                onClick: function () {
-                  wasm.envRows.splice(index, 1);
-                  refresh();
+            () => {
+              html.input({
+                type: "text",
+                class: "kv-key",
+                placeholder: "变量名，例如 APP_ENV",
+                "aria-label": "环境变量名",
+                value: row.key,
+                onInput: function (event) {
+                  updateEnv(index, "key", event.target.value);
                 }
-              },
-              "移除"
-            )
+              });
+              html.input({
+                type: "text",
+                class: "kv-value",
+                placeholder: "变量值",
+                "aria-label": "环境变量值",
+                value: row.value,
+                onInput: function (event) {
+                  updateEnv(index, "value", event.target.value);
+                }
+              });
+              html.button(
+                {
+                  class: "secondary small",
+                  type: "button",
+                  onClick: function () {
+                    wasm.envRows.splice(index, 1);
+                    refresh();
+                  }
+                },
+                "移除"
+              );
+            }
           );
-        })
-      ),
+        }
+      });
       html.button(
         {
           class: "secondary small",
@@ -1278,66 +1283,67 @@ export function ConfigPage(props) {
           }
         },
         "添加环境变量"
-      )
-    );
+      );
+    });
   }
 
   function createWasmMountsEditor() {
     const wasm = state.wasm;
-    return html.div(
-      { class: "config-editor" },
+    html.div({ class: "config-editor" }, () => {
       html.p(
         { class: "muted config-empty", hidden: wasm.mountRows.length > 0 },
         "未配置文件系统挂载。"
-      ),
-      html.div(
-        { class: "config-items" },
-        wasm.mountRows.map(function (row, index) {
-          return html.div(
+      );
+      html.div({ class: "config-items" }, () => {
+        for (let index = 0; index < wasm.mountRows.length; index += 1) {
+          const row = wasm.mountRows[index];
+          html.div(
             { class: "config-mount-row", key: "mount-" + index },
-            html.input({
-              type: "text",
-              class: "mount-guest",
-              placeholder: "容器路径，例如 /data",
-              "aria-label": "挂载 guest 路径",
-              value: row.guest,
-              onInput: function (event) {
-                updateMount(index, "guest", event.target.value);
-              }
-            }),
-            html.input({
-              type: "text",
-              class: "mount-path",
-              placeholder: "站点路径，例如 site:public 或 data:cache",
-              "aria-label": "挂载源路径",
-              value: row.path,
-              onInput: function (event) {
-                updateMount(index, "path", event.target.value);
-              }
-            }),
-            checkbox(
-              "可写（data: 挂载）",
-              "mount-writable",
-              null,
-              row.writable,
-              function (event) {
-                updateMount(index, "writable", !!event.target.checked);
-              }
-            ),
-            html.button(
-              {
-                class: "secondary small",
-                type: "button",
-                onClick: function () {
-                  wasm.mountRows.splice(index, 1);
-                  refresh();
+            () => {
+              html.input({
+                type: "text",
+                class: "mount-guest",
+                placeholder: "容器路径，例如 /data",
+                "aria-label": "挂载 guest 路径",
+                value: row.guest,
+                onInput: function (event) {
+                  updateMount(index, "guest", event.target.value);
                 }
-              },
-              "移除"
-            )
+              });
+              html.input({
+                type: "text",
+                class: "mount-path",
+                placeholder: "站点路径，例如 site:public 或 data:cache",
+                "aria-label": "挂载源路径",
+                value: row.path,
+                onInput: function (event) {
+                  updateMount(index, "path", event.target.value);
+                }
+              });
+              checkbox(
+                "可写（data: 挂载）",
+                "mount-writable",
+                null,
+                row.writable,
+                function (event) {
+                  updateMount(index, "writable", !!event.target.checked);
+                }
+              );
+              html.button(
+                {
+                  class: "secondary small",
+                  type: "button",
+                  onClick: function () {
+                    wasm.mountRows.splice(index, 1);
+                    refresh();
+                  }
+                },
+                "移除"
+              );
+            }
           );
-        })
-      ),
+        }
+      });
       html.button(
         {
           class: "secondary small",
@@ -1348,14 +1354,13 @@ export function ConfigPage(props) {
           }
         },
         "添加挂载"
-      )
-    );
+      );
+    });
   }
 
   function createWasmEditor() {
     const wasm = state.wasm;
-    return html.div(
-      { class: "config-editor" },
+    html.div({ class: "config-editor" }, () => {
       checkbox(
         "启用 wasm 配置段（WASM 站点使用）",
         "wasm-enabled",
@@ -1365,182 +1370,174 @@ export function ConfigPage(props) {
           state.wasmEnabled = !!event.target.checked;
           refresh();
         }
-      ),
+      );
       html.div(
         { class: "config-subsection", hidden: !state.wasmEnabled },
-        html.div(
-          { class: "form-grid" },
-          field(
-            "max_memory_bytes（可选）",
-            html.input({
-              type: "number",
-              class: "wasm-max-memory",
-              placeholder: "默认 67108864（64 MiB）",
-              "aria-label": "wasm.max_memory_bytes",
-              min: "1",
-              step: "1",
-              value: wasm.maxMemory,
-              onInput: function (event) {
-                wasm.maxMemory = event.target.value;
-              }
-            })
-          ),
-          field(
-            "fuel（可选）",
-            html.input({
-              type: "number",
-              class: "wasm-fuel",
-              placeholder: "可选，正整数",
-              "aria-label": "wasm.fuel",
-              min: "1",
-              step: "1",
-              value: wasm.fuel,
-              onInput: function (event) {
-                wasm.fuel = event.target.value;
-              }
-            })
-          ),
-          field(
-            "schedule_interval（可选）",
-            html.input({
-              type: "text",
-              class: "wasm-schedule",
-              placeholder: "例如 60s（100ms–1h）",
-              "aria-label": "wasm.schedule_interval",
-              value: wasm.schedule,
-              onInput: function (event) {
-                wasm.schedule = event.target.value;
-              }
-            })
-          ),
-          field(
-            "workers（可选）",
-            html.input({
-              type: "number",
-              class: "wasm-workers",
-              placeholder: "1–32，默认 1",
-              "aria-label": "wasm.workers",
-              min: "1",
-              max: "32",
-              step: "1",
-              value: wasm.workers,
-              onInput: function (event) {
-                wasm.workers = event.target.value;
-              }
-            })
-          )
-        ),
-        html.h4("环境变量 env"),
-        createKeyValueEditor(),
-        html.h4("文件系统挂载 fs.mounts"),
-        createWasmMountsEditor(),
-        html.h4("共享 KV shared_kv"),
-        checkbox(
-          "启用 shared_kv（站点内共享 KV 配置）",
-          "wasm-shared-kv-enabled",
-          null,
-          wasm.sharedKvEnabled,
-          function (event) {
-            wasm.sharedKvEnabled = !!event.target.checked;
-            refresh();
-          }
-        ),
-        html.div(
-          { class: "config-subsection", hidden: !wasm.sharedKvEnabled },
-          html.div(
-            { class: "form-grid" },
-            field(
-              "max_entries（可选）",
+        () => {
+          html.div({ class: "form-grid" }, () => {
+            field("max_memory_bytes（可选）", () => {
               html.input({
                 type: "number",
-                class: "wasm-kv-max-entries",
-                placeholder: "可选，正整数",
-                "aria-label": "shared_kv.max_entries",
+                class: "wasm-max-memory",
+                placeholder: "默认 67108864（64 MiB）",
+                "aria-label": "wasm.max_memory_bytes",
                 min: "1",
                 step: "1",
-                value: wasm.kvMaxEntries,
+                value: wasm.maxMemory,
                 onInput: function (event) {
-                  wasm.kvMaxEntries = event.target.value;
+                  wasm.maxMemory = event.target.value;
                 }
-              })
-            ),
-            field(
-              "max_bytes（可选）",
+              });
+            });
+            field("fuel（可选）", () => {
               html.input({
                 type: "number",
-                class: "wasm-kv-max-bytes",
+                class: "wasm-fuel",
                 placeholder: "可选，正整数",
-                "aria-label": "shared_kv.max_bytes",
+                "aria-label": "wasm.fuel",
                 min: "1",
                 step: "1",
-                value: wasm.kvMaxBytes,
+                value: wasm.fuel,
                 onInput: function (event) {
-                  wasm.kvMaxBytes = event.target.value;
+                  wasm.fuel = event.target.value;
                 }
-              })
-            ),
-            field(
-              "eviction",
-              selectInput(
-                "wasm-kv-eviction",
-                [
-                  { value: "tiny-lfu", label: "tiny-lfu（默认）" },
-                  { value: "lru", label: "lru" }
-                ],
-                wasm.kvEviction,
-                "shared_kv.eviction",
-                function (event) {
-                  wasm.kvEviction = event.target.value;
-                }
-              )
-            ),
-            field(
-              "default_ttl（可选）",
+              });
+            });
+            field("schedule_interval（可选）", () => {
               html.input({
                 type: "text",
-                class: "wasm-kv-default-ttl",
-                placeholder: "例如 60s（可选）",
-                "aria-label": "shared_kv.default_ttl",
-                value: wasm.kvDefaultTtl,
+                class: "wasm-schedule",
+                placeholder: "例如 60s（100ms–1h）",
+                "aria-label": "wasm.schedule_interval",
+                value: wasm.schedule,
                 onInput: function (event) {
-                  wasm.kvDefaultTtl = event.target.value;
+                  wasm.schedule = event.target.value;
                 }
-              })
-            ),
-            field(
-              "max_key_bytes（可选）",
+              });
+            });
+            field("workers（可选）", () => {
               html.input({
                 type: "number",
-                class: "wasm-kv-max-key-bytes",
-                placeholder: "可选，正整数",
-                "aria-label": "shared_kv.max_key_bytes",
+                class: "wasm-workers",
+                placeholder: "1–32，默认 1",
+                "aria-label": "wasm.workers",
                 min: "1",
+                max: "32",
                 step: "1",
-                value: wasm.kvMaxKeyBytes,
+                value: wasm.workers,
                 onInput: function (event) {
-                  wasm.kvMaxKeyBytes = event.target.value;
+                  wasm.workers = event.target.value;
                 }
-              })
-            ),
-            field(
-              "max_value_bytes（可选）",
-              html.input({
-                type: "number",
-                class: "wasm-kv-max-value-bytes",
-                placeholder: "可选，正整数",
-                "aria-label": "shared_kv.max_value_bytes",
-                min: "1",
-                step: "1",
-                value: wasm.kvMaxValueBytes,
-                onInput: function (event) {
-                  wasm.kvMaxValueBytes = event.target.value;
-                }
-              })
-            )
-          )
-        )
-      )
-    );
+              });
+            });
+          });
+          html.h4("环境变量 env");
+          createKeyValueEditor();
+          html.h4("文件系统挂载 fs.mounts");
+          createWasmMountsEditor();
+          html.h4("共享 KV shared_kv");
+          checkbox(
+            "启用 shared_kv（站点内共享 KV 配置）",
+            "wasm-shared-kv-enabled",
+            null,
+            wasm.sharedKvEnabled,
+            function (event) {
+              wasm.sharedKvEnabled = !!event.target.checked;
+              refresh();
+            }
+          );
+          html.div(
+            { class: "config-subsection", hidden: !wasm.sharedKvEnabled },
+            () => {
+              html.div({ class: "form-grid" }, () => {
+                field("max_entries（可选）", () => {
+                  html.input({
+                    type: "number",
+                    class: "wasm-kv-max-entries",
+                    placeholder: "可选，正整数",
+                    "aria-label": "shared_kv.max_entries",
+                    min: "1",
+                    step: "1",
+                    value: wasm.kvMaxEntries,
+                    onInput: function (event) {
+                      wasm.kvMaxEntries = event.target.value;
+                    }
+                  });
+                });
+                field("max_bytes（可选）", () => {
+                  html.input({
+                    type: "number",
+                    class: "wasm-kv-max-bytes",
+                    placeholder: "可选，正整数",
+                    "aria-label": "shared_kv.max_bytes",
+                    min: "1",
+                    step: "1",
+                    value: wasm.kvMaxBytes,
+                    onInput: function (event) {
+                      wasm.kvMaxBytes = event.target.value;
+                    }
+                  });
+                });
+                field("eviction", () => {
+                  selectInput(
+                    "wasm-kv-eviction",
+                    [
+                      { value: "tiny-lfu", label: "tiny-lfu（默认）" },
+                      { value: "lru", label: "lru" }
+                    ],
+                    wasm.kvEviction,
+                    "shared_kv.eviction",
+                    function (event) {
+                      wasm.kvEviction = event.target.value;
+                    }
+                  );
+                });
+                field("default_ttl（可选）", () => {
+                  html.input({
+                    type: "text",
+                    class: "wasm-kv-default-ttl",
+                    placeholder: "例如 60s（可选）",
+                    "aria-label": "shared_kv.default_ttl",
+                    value: wasm.kvDefaultTtl,
+                    onInput: function (event) {
+                      wasm.kvDefaultTtl = event.target.value;
+                    }
+                  });
+                });
+                field("max_key_bytes（可选）", () => {
+                  html.input({
+                    type: "number",
+                    class: "wasm-kv-max-key-bytes",
+                    placeholder: "可选，正整数",
+                    "aria-label": "shared_kv.max_key_bytes",
+                    min: "1",
+                    step: "1",
+                    value: wasm.kvMaxKeyBytes,
+                    onInput: function (event) {
+                      wasm.kvMaxKeyBytes = event.target.value;
+                    }
+                  });
+                });
+                field("max_value_bytes（可选）", () => {
+                  html.input({
+                    type: "number",
+                    class: "wasm-kv-max-value-bytes",
+                    placeholder: "可选，正整数",
+                    "aria-label": "shared_kv.max_value_bytes",
+                    min: "1",
+                    step: "1",
+                    value: wasm.kvMaxValueBytes,
+                    onInput: function (event) {
+                      wasm.kvMaxValueBytes = event.target.value;
+                    }
+                  });
+                });
+              });
+            }
+          );
+        }
+      );
+    });
   }
 
   const siteId = currentSiteId();
@@ -1550,273 +1547,288 @@ export function ConfigPage(props) {
       ? { kind: "error", text: state.loadError }
       : state.notice;
 
-  return html.div(
-    html.div(
-      { class: "page-head" },
-      html.div(
-        { class: "page-head-main" },
-        html.p({ class: "eyebrow" }, "站点配置"),
-        html.h1("站点配置：" + siteId),
+  return html.div({}, () => {
+    html.div({ class: "page-head" }, () => {
+      html.div({ class: "page-head-main" }, () => {
+        html.p({ class: "eyebrow" }, "站点配置");
+        html.h1("站点配置：" + siteId);
         html.p(
           { class: "page-sub" },
           state.loadError
             ? "读取站点配置失败。"
             : "可视化维护基础字段、域名、证书、数据库与 WASM 配置，或在下方直接维护完整 site.toml。"
-        )
-      ),
-      link("/", { class: "back-link" }, "← 返回站点列表"),
+        );
+      });
+      link("/", { class: "back-link" }, "← 返回站点列表");
       link(
         "/sites/" + encoded + "/files",
         { class: "button-link secondary" },
         "源码管理"
-      )
-    ),
-    state.loading
-      ? html.p({ class: "muted" }, "正在加载配置…")
-      : state.loadError
-        ? renderMessages(message)
-        : html.div(
-            html.p(
-              { class: "meta-line" },
-              html.span({ class: "meta-item" }, "入口：" + state.entryKind),
-              html.span(
-                { class: "meta-item mono" },
-                "revision：" + (state.revision || "—")
-              )
-            ),
-            renderMessages(message),
-            html.div(
-              { class: "tabs", role: "tablist" },
-              html.button(
-                {
-                  class: "tab" + (state.activeTab === "visual" ? " active" : ""),
-                  type: "button",
-                  role: "tab",
-                  "aria-selected": state.activeTab === "visual" ? "true" : "false",
-                  onClick: function () {
-                    switchTab("visual");
-                  }
-                },
-                "基础配置"
-              ),
-              html.button(
-                {
-                  class: "tab" + (state.activeTab === "raw" ? " active" : ""),
-                  type: "button",
-                  role: "tab",
-                  "aria-selected": state.activeTab === "raw" ? "true" : "false",
-                  onClick: function () {
-                    switchTab("raw");
-                  }
-                },
-                "原始 TOML"
-              ),
-              html.button(
-                {
-                  class: "tab" + (state.activeTab === "danger" ? " active" : ""),
-                  type: "button",
-                  role: "tab",
-                  "aria-selected": state.activeTab === "danger" ? "true" : "false",
-                  onClick: function () {
-                    switchTab("danger");
-                  }
-                },
-                "危险操作"
-              )
-            ),
-            state.activeTab === "visual"
-              ? html.section(
-                  { class: "card" },
-                  html.h2("可视化配置"),
-                  html.form(
-                    {
-                      class: "form-grid",
-                      novalidate: true,
-                      onSubmit: saveVisual
-                    },
-                    field(
-                      "base_url",
-                      html.input({
-                        id: "config-base-url",
-                        type: "text",
-                        placeholder: "https://example.com",
-                        value: state.baseUrl,
-                        onInput: function (event) {
-                          state.baseUrl = event.target.value;
-                        }
-                      }),
-                      false,
-                      "config-base-url"
-                    ),
-                    field(
-                      "runtime_timeout",
-                      html.input({
-                        id: "config-timeout",
-                        type: "text",
-                        placeholder: "2s",
-                        value: state.timeout,
-                        onInput: function (event) {
-                          state.timeout = event.target.value;
-                        }
-                      }),
-                      false,
-                      "config-timeout"
-                    ),
-                    field(
-                      "默认站点",
-                      checkbox(
-                        "设为默认站点（default）",
-                        null,
-                        "config-default",
-                        state.isDefault,
-                        function (event) {
-                          state.isDefault = !!event.target.checked;
-                        }
-                      )
-                    ),
-                    field(
-                      "domains（host / path / certificate）",
-                      createDomainsEditor(),
-                      true
-                    ),
-                    sectionHeading(
-                      "证书与 TLS 部署",
-                      "对应 [certificates.<name>]，需通过 domains 的 certificate 字段绑定；dns-01 需要 zone、DNS 服务商与部署方式。"
-                    ),
-                    field(
-                      "certificates（可选）",
-                      createCertificatesEditor(),
-                      true
-                    ),
-                    sectionHeading(
-                      "数据库连接",
-                      "对应 [databases.<name>]，支持 sqlite、mysql、postgres；最多一个默认连接，仅一个连接时自动作为默认。"
-                    ),
-                    field(
-                      "databases（可选）",
-                      createDatabasesEditor(),
-                      true
-                    ),
-                    state.entryKind === "wasm"
-                      ? sectionHeading(
-                          "WASM 运行时",
-                          "对应 [wasm]；挂载源使用 site: 或 data: 相对路径，[wasm] 仅允许出现在 WASM 站点。"
-                        )
-                      : null,
-                    state.entryKind === "wasm"
-                      ? field("wasm（可选）", createWasmEditor(), true)
-                      : null,
-                    sectionHeading(
-                      "自定义配置 settings",
-                      "对应 [settings]，需为合法 JSON 对象；保存时保留其余未在表单中展示的 TOML 配置段。"
-                    ),
-                    field(
-                      "settings（JSON 对象）",
-                      html.textarea({
-                        id: "config-settings",
-                        rows: 8,
-                        placeholder: "{}",
-                        value: state.settingsText,
-                        onInput: function (event) {
-                          state.settingsText = event.target.value;
-                        }
-                      }),
-                      true,
-                      "config-settings"
-                    ),
-                    html.div(
-                      { class: "form-actions" },
-                      html.button(
-                        {
-                          type: "submit",
-                          disabled: state.savingVisual
-                        },
-                        "保存配置"
-                      )
-                    )
-                  )
-                )
-              : null,
-            state.activeTab === "raw"
-              ? html.section(
-                  { class: "card" },
-                  html.h2("高级：原始 site.toml"),
-                  html.p(
-                    { class: "muted" },
-                    "直接编辑完整 site.toml 会保留注释与高级配置段；保存后可视化表单将按新内容刷新。"
-                  ),
-                  html.form(
-                    {
-                      class: "stack-form",
-                      novalidate: true,
-                      onSubmit: saveRaw
-                    },
-                    html.textarea({
-                      id: "config-raw-toml",
-                      class: "code-input",
-                      rows: 16,
-                      spellcheck: false,
-                      value: state.configToml,
+      );
+    });
+    if (state.loading) {
+      html.p({ class: "muted" }, "正在加载配置…");
+    } else if (state.loadError) {
+      renderMessages(message);
+    } else {
+      html.div({}, () => {
+        html.p({ class: "meta-line" }, () => {
+          html.span({ class: "meta-item" }, "入口：" + state.entryKind);
+          html.span(
+            { class: "meta-item mono" },
+            "revision：" + (state.revision || "—")
+          );
+        });
+        renderMessages(message);
+        html.div({ class: "tabs", role: "tablist" }, () => {
+          html.button(
+            {
+              class: "tab" + (state.activeTab === "visual" ? " active" : ""),
+              type: "button",
+              role: "tab",
+              "aria-selected": state.activeTab === "visual" ? "true" : "false",
+              onClick: function () {
+                switchTab("visual");
+              }
+            },
+            "基础配置"
+          );
+          html.button(
+            {
+              class: "tab" + (state.activeTab === "raw" ? " active" : ""),
+              type: "button",
+              role: "tab",
+              "aria-selected": state.activeTab === "raw" ? "true" : "false",
+              onClick: function () {
+                switchTab("raw");
+              }
+            },
+            "原始 TOML"
+          );
+          html.button(
+            {
+              class: "tab" + (state.activeTab === "danger" ? " active" : ""),
+              type: "button",
+              role: "tab",
+              "aria-selected": state.activeTab === "danger" ? "true" : "false",
+              onClick: function () {
+                switchTab("danger");
+              }
+            },
+            "危险操作"
+          );
+        });
+        if (state.activeTab === "visual") {
+          html.section({ class: "card" }, () => {
+            html.h2("可视化配置");
+            html.form(
+              {
+                class: "form-grid",
+                novalidate: true,
+                onSubmit: saveVisual
+              },
+              () => {
+                field(
+                  "base_url",
+                  () => {
+                    html.input({
+                      id: "config-base-url",
+                      type: "text",
+                      placeholder: "https://example.com",
+                      value: state.baseUrl,
                       onInput: function (event) {
-                        state.configToml = event.target.value;
+                        state.baseUrl = event.target.value;
                       }
-                    }),
-                    html.div(
-                      { class: "form-actions" },
-                      html.button(
-                        {
-                          type: "submit",
-                          disabled: state.savingRaw
-                        },
-                        "保存原始 TOML"
-                      )
-                    )
-                  )
-                )
-              : null,
-            state.activeTab === "danger"
-              ? html.section(
-                  { class: "card danger-zone" },
-                  html.h2("删除站点"),
-                  html.p(
-                    { class: "muted" },
-                    "删除会将站点移出 sites_root 并停止其路由。请输入要删除的站点 ID 以确认。"
-                  ),
-                  html.form(
-                    {
-                      class: "stack-form",
-                      novalidate: true,
-                      onSubmit: deleteSite
+                    });
+                  },
+                  false,
+                  "config-base-url"
+                );
+                field(
+                  "runtime_timeout",
+                  () => {
+                    html.input({
+                      id: "config-timeout",
+                      type: "text",
+                      placeholder: "2s",
+                      value: state.timeout,
+                      onInput: function (event) {
+                        state.timeout = event.target.value;
+                      }
+                    });
+                  },
+                  false,
+                  "config-timeout"
+                );
+                field("默认站点", () => {
+                  checkbox(
+                    "设为默认站点（default）",
+                    null,
+                    "config-default",
+                    state.isDefault,
+                    function (event) {
+                      state.isDefault = !!event.target.checked;
+                    }
+                  );
+                });
+                field(
+                  "domains（host / path / certificate）",
+                  () => {
+                    createDomainsEditor();
+                  },
+                  true
+                );
+                sectionHeading(
+                  "证书与 TLS 部署",
+                  "对应 [certificates.<name>]，需通过 domains 的 certificate 字段绑定；dns-01 需要 zone、DNS 服务商与部署方式。"
+                );
+                field(
+                  "certificates（可选）",
+                  () => {
+                    createCertificatesEditor();
+                  },
+                  true
+                );
+                sectionHeading(
+                  "数据库连接",
+                  "对应 [databases.<name>]，支持 sqlite、mysql、postgres；最多一个默认连接，仅一个连接时自动作为默认。"
+                );
+                field(
+                  "databases（可选）",
+                  () => {
+                    createDatabasesEditor();
+                  },
+                  true
+                );
+                if (state.entryKind === "wasm") {
+                  sectionHeading(
+                    "WASM 运行时",
+                    "对应 [wasm]；挂载源使用 site: 或 data: 相对路径，[wasm] 仅允许出现在 WASM 站点。"
+                  );
+                }
+                if (state.entryKind === "wasm") {
+                  field(
+                    "wasm（可选）",
+                    () => {
+                      createWasmEditor();
                     },
-                    field(
-                      "输入站点 ID 确认删除",
-                      html.input({
-                        id: "delete-confirm-id",
-                        type: "text",
-                        autocomplete: "off",
-                        placeholder: siteId,
-                        value: state.deleteConfirm,
-                        onInput: function (event) {
-                          state.deleteConfirm = event.target.value;
-                        }
-                      }),
-                      false,
-                      "delete-confirm-id"
-                    ),
-                    html.div(
-                      { class: "form-actions" },
-                      html.button(
-                        {
-                          class: "danger",
-                          type: "submit",
-                          disabled: state.deleting
-                        },
-                        "删除站点"
-                      )
-                    )
-                  )
-                )
-              : null
-          )
-  );
+                    true
+                  );
+                }
+                sectionHeading(
+                  "自定义配置 settings",
+                  "对应 [settings]，需为合法 JSON 对象；保存时保留其余未在表单中展示的 TOML 配置段。"
+                );
+                field(
+                  "settings（JSON 对象）",
+                  () => {
+                    html.textarea({
+                      id: "config-settings",
+                      rows: 8,
+                      placeholder: "{}",
+                      value: state.settingsText,
+                      onInput: function (event) {
+                        state.settingsText = event.target.value;
+                      }
+                    });
+                  },
+                  true,
+                  "config-settings"
+                );
+                html.div({ class: "form-actions" }, () => {
+                  html.button(
+                    {
+                      type: "submit",
+                      disabled: state.savingVisual
+                    },
+                    "保存配置"
+                  );
+                });
+              }
+            );
+          });
+        } else if (state.activeTab === "raw") {
+          html.section({ class: "card" }, () => {
+            html.h2("高级：原始 site.toml");
+            html.p(
+              { class: "muted" },
+              "直接编辑完整 site.toml 会保留注释与高级配置段；保存后可视化表单将按新内容刷新。"
+            );
+            html.form(
+              {
+                class: "stack-form",
+                novalidate: true,
+                onSubmit: saveRaw
+              },
+              () => {
+                html.textarea({
+                  id: "config-raw-toml",
+                  class: "code-input",
+                  rows: 16,
+                  spellcheck: false,
+                  value: state.configToml,
+                  onInput: function (event) {
+                    state.configToml = event.target.value;
+                  }
+                });
+                html.div({ class: "form-actions" }, () => {
+                  html.button(
+                    {
+                      type: "submit",
+                      disabled: state.savingRaw
+                    },
+                    "保存原始 TOML"
+                  );
+                });
+              }
+            );
+          });
+        } else if (state.activeTab === "danger") {
+          html.section({ class: "card danger-zone" }, () => {
+            html.h2("删除站点");
+            html.p(
+              { class: "muted" },
+              "删除会将站点移出 sites_root 并停止其路由。请输入要删除的站点 ID 以确认。"
+            );
+            html.form(
+              {
+                class: "stack-form",
+                novalidate: true,
+                onSubmit: deleteSite
+              },
+              () => {
+                field(
+                  "输入站点 ID 确认删除",
+                  () => {
+                    html.input({
+                      id: "delete-confirm-id",
+                      type: "text",
+                      autocomplete: "off",
+                      placeholder: siteId,
+                      value: state.deleteConfirm,
+                      onInput: function (event) {
+                        state.deleteConfirm = event.target.value;
+                      }
+                    });
+                  },
+                  false,
+                  "delete-confirm-id"
+                );
+                html.div({ class: "form-actions" }, () => {
+                  html.button(
+                    {
+                      class: "danger",
+                      type: "submit",
+                      disabled: state.deleting
+                    },
+                    "删除站点"
+                  );
+                });
+              }
+            );
+          });
+        }
+      });
+    }
+  });
 }

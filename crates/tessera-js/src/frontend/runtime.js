@@ -593,19 +593,80 @@ function resolveComponentProps(rawProps) {
   return out;
 }
 
-function createElement(tag, args) {
-  let props = {};
-  let childArgs = args;
-  if (args.length > 0 && isPlainObject(args[0]) && !isVNode(args[0])) {
-    props = resolveProps(args[0]);
-    childArgs = args.slice(1);
+const renderCollectors = [];
+
+function currentCollector() {
+  return renderCollectors.length > 0
+    ? renderCollectors[renderCollectors.length - 1]
+    : null;
+}
+
+function emitOrReturn(vnode) {
+  const collector = currentCollector();
+  if (collector !== null) {
+    collector.push(vnode);
+    return undefined;
   }
+  return vnode;
+}
+
+function splitRenderArgs(args, apiName) {
+  if (args.length > 2) {
+    throw new TypeError(apiName + " accepts at most (props, render)");
+  }
+  if (args.length === 0) {
+    return { props: {}, hasRender: false, render: undefined };
+  }
+  const first = args[0];
+  if (
+    (isPlainObject(first) && !isVNode(first)) ||
+    first === null ||
+    first === undefined
+  ) {
+    const props = isPlainObject(first) && !isVNode(first) ? first : {};
+    if (args.length > 1) {
+      return { props: props, hasRender: true, render: args[1] };
+    }
+    return { props: props, hasRender: false, render: undefined };
+  }
+  if (args.length > 1) {
+    throw new TypeError(
+      apiName + " props must be a plain object when render is provided"
+    );
+  }
+  return { props: {}, hasRender: true, render: first };
+}
+
+function collectRenderValues(render, hasRender, apiName) {
+  if (!hasRender) {
+    return [];
+  }
+  if (typeof render === "function" && !isReactiveValue(render)) {
+    const collected = [];
+    renderCollectors.push(collected);
+    try {
+      const returned = render();
+      if (returned !== undefined) {
+        collected.push(returned);
+      }
+    } finally {
+      renderCollectors.pop();
+    }
+    return collected;
+  }
+  return [render];
+}
+
+function makeElementVNode(tag, rawProps, render, hasRender, apiName) {
+  const props = resolveProps(rawProps || {});
   let key = null;
   if (props.key !== undefined && props.key !== null) {
     key = props.key;
   }
   delete props.key;
-  const children = normalizeChildren(childArgs);
+  const children = normalizeChildren(
+    collectRenderValues(render, hasRender, apiName)
+  );
   const vnode = {
     type: "element",
     tag: tag,
@@ -617,27 +678,25 @@ function createElement(tag, args) {
   return vnode;
 }
 
-function createComponent(fn, args) {
-  let props = {};
-  let childArgs = args;
-  if (args.length > 0 && isPlainObject(args[0]) && !isVNode(args[0])) {
-    props = resolveComponentProps(args[0]);
-    childArgs = args.slice(1);
+function makeComponentVNode(fn, rawProps, render, hasRender, apiName) {
+  if (typeof fn !== "function") {
+    throw new TypeError(apiName + " expects a component function");
   }
+  const props = resolveComponentProps(rawProps || {});
   let key = null;
   if (props.key !== undefined && props.key !== null) {
     key = props.key;
   }
   delete props.key;
-  let children;
-  if (childArgs.length > 0) {
-    children = normalizeChildren(childArgs);
-  } else if (props.children !== undefined) {
-    children = normalizeChildren([props.children]);
+  let childValues;
+  if (hasRender) {
+    childValues = collectRenderValues(render, true, apiName);
+  } else if (rawProps && rawProps.children !== undefined) {
+    childValues = [rawProps.children];
   } else {
-    children = [];
+    childValues = [];
   }
-  props.children = children;
+  props.children = normalizeChildren(childValues);
   const vnode = {
     type: "component",
     fn: fn,
@@ -648,69 +707,114 @@ function createComponent(fn, args) {
   return vnode;
 }
 
-function htmlInvoke(tagOrComponent, args) {
-  if (typeof tagOrComponent === "function") {
-    return createComponent(tagOrComponent, args);
+function makeFragmentVNode(rawProps, render, hasRender, apiName) {
+  const options = rawProps || {};
+  const optionKeys = Object.keys(options);
+  for (let i = 0; i < optionKeys.length; i++) {
+    if (optionKeys[i] !== "key") {
+      throw new TypeError(apiName + " only accepts a key option");
+    }
   }
-  if (typeof tagOrComponent === "string") {
-    return createElement(tagOrComponent, args);
+  let key = null;
+  if (options.key !== undefined && options.key !== null) {
+    key = isReactiveValue(options.key) ? options.key() : options.key;
   }
-  throw new TypeError("html() expects a tag name or a component function");
+  const vnode = {
+    type: "fragment",
+    children: normalizeChildren(
+      collectRenderValues(render, hasRender, apiName)
+    ),
+    key: key
+  };
+  vnode[VNODE] = true;
+  return vnode;
+}
+
+function buildElementTag(tag, args, apiName) {
+  const parsed = splitRenderArgs(args, apiName);
+  const vnode = makeElementVNode(
+    tag,
+    parsed.props,
+    parsed.render,
+    parsed.hasRender,
+    apiName
+  );
+  return emitOrReturn(vnode);
+}
+
+function buildComponentTag(Component, args, apiName) {
+  const parsed = splitRenderArgs(args, apiName);
+  const vnode = makeComponentVNode(
+    Component,
+    parsed.props,
+    parsed.render,
+    parsed.hasRender,
+    apiName
+  );
+  return emitOrReturn(vnode);
+}
+
+function buildFragmentTag(args, apiName) {
+  const parsed = splitRenderArgs(args, apiName);
+  const vnode = makeFragmentVNode(
+    parsed.props,
+    parsed.render,
+    parsed.hasRender,
+    apiName
+  );
+  return emitOrReturn(vnode);
+}
+
+function buildTextChild(value) {
+  const collector = currentCollector();
+  if (collector !== null) {
+    collector.push(value);
+    return undefined;
+  }
+  return value;
 }
 
 const tagFactories = new Map();
 
-export const html = new Proxy(htmlInvoke, {
-  get: function (target, prop, receiver) {
-    if (typeof prop !== "string") {
-      return Reflect.get(target, prop, receiver);
-    }
-    if (prop === "fragment") {
-      return function fragment() {
-        const args = Array.prototype.slice.call(arguments);
-        let key = null;
-        let children = args;
-        if (args.length > 0 && isPlainObject(args[0]) && !isVNode(args[0])) {
-          const options = args[0];
-          const optionKeys = Object.keys(options);
-          for (let i = 0; i < optionKeys.length; i++) {
-            if (optionKeys[i] !== "key") {
-              throw new TypeError("fragment only accepts a key option");
-            }
-          }
-          if (options.key !== undefined && options.key !== null) {
-            key = options.key;
-          }
-          children = args.slice(1);
-        }
-        const vnode = {
-          type: "fragment",
-          children: normalizeChildren(children),
-          key: key
-        };
-        vnode[VNODE] = true;
-        return vnode;
-      };
-    }
-    if (prop === "then") {
-      return undefined;
-    }
-    let factory = tagFactories.get(prop);
-    if (factory === undefined) {
-      factory = function () {
-        return createElement(prop, Array.prototype.slice.call(arguments));
-      };
-      tagFactories.set(prop, factory);
-    }
-    return factory;
+export const html = new Proxy(
+  function htmlInvoke(Component) {
+    const args = Array.prototype.slice.call(arguments, 1);
+    return buildComponentTag(Component, args, "html(Component)");
   },
-  apply: function (target, thisArg, args) {
-    if (args.length === 0) {
-      throw new TypeError("html() expects a tag name or a component function");
+  {
+    get: function (target, prop, receiver) {
+      if (typeof prop !== "string") {
+        return Reflect.get(target, prop, receiver);
+      }
+      if (prop === "then") {
+        return undefined;
+      }
+      if (prop === "text") {
+        return buildTextChild;
+      }
+      if (prop === "fragment") {
+        return function fragment() {
+          return buildFragmentTag(
+            Array.prototype.slice.call(arguments),
+            "html.fragment"
+          );
+        };
+      }
+      let factory = tagFactories.get(prop);
+      if (factory === undefined) {
+        factory = function () {
+          return buildElementTag(
+            prop,
+            Array.prototype.slice.call(arguments),
+            "html." + prop
+          );
+        };
+        tagFactories.set(prop, factory);
+      }
+      return factory;
     }
-    return htmlInvoke(args[0], args.slice(1));
   }
-});
+);
 
 /* ---------------------------------------------------------------------------
  * Component hooks
@@ -1504,19 +1608,21 @@ export function navigate(to, options) {
 
 export function link(to) {
   const args = Array.prototype.slice.call(arguments, 1);
-  let extra = {};
-  let children = args;
-  if (args.length > 0 && isPlainObject(args[0]) && !isVNode(args[0])) {
-    extra = args[0];
-    children = args.slice(1);
-  }
+  const parsed = splitRenderArgs(args, "link");
   const props = {};
-  const keys = Object.keys(extra);
+  const keys = Object.keys(parsed.props);
   for (let i = 0; i < keys.length; i++) {
-    props[keys[i]] = extra[keys[i]];
+    props[keys[i]] = parsed.props[keys[i]];
   }
   props.href = buildHref(to);
-  return createElement("a", [props].concat(children));
+  const vnode = makeElementVNode(
+    "a",
+    props,
+    parsed.render,
+    parsed.hasRender,
+    "link"
+  );
+  return emitOrReturn(vnode);
 }
 
 function normalizePathSegments(path) {
@@ -1622,7 +1728,13 @@ export function router(routes, sharedProps) {
     props.path = location.path;
     props.search = location.search || "";
     if (typeof route.component === "function") {
-      return html(route.component, props);
+      return makeComponentVNode(
+        route.component,
+        props,
+        undefined,
+        false,
+        "router"
+      );
     }
     return route.component;
   }

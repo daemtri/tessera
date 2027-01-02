@@ -154,53 +154,48 @@ function copyText(text, onDone, onFail) {
   }
 }
 
-function field(labelText, control, wide, id) {
-  return html.div(
-    { class: wide ? "field span-2" : "field" },
-    html.label({ class: "field-label", for: id || null }, labelText),
-    control
-  );
+function field(labelText, controlFn, wide, id) {
+  html.div({ class: wide ? "field span-2" : "field" }, () => {
+    html.label({ class: "field-label", for: id || null }, labelText);
+    controlFn();
+  });
 }
 
 function checkbox(labelText, inputClass, id, checked, onChange) {
-  return html.label(
-    { class: "checkbox" },
+  html.label({ class: "checkbox" }, () => {
     html.input({
       class: inputClass || null,
       id: id || null,
       type: "checkbox",
       checked: checked === true,
       onChange: onChange
-    }),
-    html.span(labelText)
-  );
+    });
+    html.span(labelText);
+  });
 }
 
 function renderMessages(notice) {
-  return html.div(
-    { class: "messages" },
-    notice
-      ? html.div(
-          {
-            class:
-              "notice " +
-              (notice.kind === "error" ? "notice-error" : "notice-success"),
-            role: notice.kind === "error" ? "alert" : null
-          },
-          notice.text
-        )
-      : null
-  );
+  html.div({ class: "messages" }, () => {
+    if (notice) {
+      html.div(
+        {
+          class:
+            "notice " +
+            (notice.kind === "error" ? "notice-error" : "notice-success"),
+          role: notice.kind === "error" ? "alert" : null
+        },
+        notice.text
+      );
+    }
+  });
 }
 
 function renderDomainsEditor(rows, onUpdate, onAdd, onRemove) {
-  return html.div(
-    { class: "domains-editor" },
-    html.div(
-      { class: "domain-rows" },
-      rows.map(function (row, index) {
-        return html.div(
-          { class: "domain-row", key: "domain-" + index },
+  html.div({ class: "domains-editor" }, () => {
+    html.div({ class: "domain-rows" }, () => {
+      for (let index = 0; index < rows.length; index += 1) {
+        const row = rows[index];
+        html.div({ class: "domain-row", key: "domain-" + index }, () => {
           html.input({
             type: "text",
             class: "domain-host",
@@ -210,7 +205,7 @@ function renderDomainsEditor(rows, onUpdate, onAdd, onRemove) {
             onInput: function (event) {
               onUpdate(index, "host", event.target.value);
             }
-          }),
+          });
           html.input({
             type: "text",
             class: "domain-path",
@@ -220,7 +215,7 @@ function renderDomainsEditor(rows, onUpdate, onAdd, onRemove) {
             onInput: function (event) {
               onUpdate(index, "path", event.target.value);
             }
-          }),
+          });
           html.input({
             type: "text",
             class: "domain-cert",
@@ -230,7 +225,7 @@ function renderDomainsEditor(rows, onUpdate, onAdd, onRemove) {
             onInput: function (event) {
               onUpdate(index, "certificate", event.target.value);
             }
-          }),
+          });
           html.button(
             {
               class: "secondary small",
@@ -240,15 +235,15 @@ function renderDomainsEditor(rows, onUpdate, onAdd, onRemove) {
               }
             },
             "移除"
-          )
-        );
-      })
-    ),
+          );
+        });
+      }
+    });
     html.button(
       { class: "secondary small", type: "button", onClick: onAdd },
       "添加域名"
-    )
-  );
+    );
+  });
 }
 
 function renderSkeleton() {
@@ -260,61 +255,63 @@ function renderSkeleton() {
     "col-status",
     "col-actions"
   ];
-  const rows = [];
-  for (let r = 0; r < 5; r += 1) {
-    const actionButtons = [];
-    for (let b = 0; b < 2; b += 1) {
-      actionButtons.push(
-        html.span({ class: "skeleton-button", key: "skeleton-button-" + b })
-      );
-    }
-    rows.push(
-      html.tr(
-        { key: "skeleton-row-" + r },
-        html.td(
-          html.div(
-            { class: "skeleton-site" },
-            html.span({ class: "skeleton-square" }),
-            html.div(
-              { class: "skeleton-stack" },
-              html.span({ class: "skeleton-line w-60" }),
-              html.span({ class: "skeleton-line w-35" })
-            )
-          )
-        ),
-        html.td(html.span({ class: "skeleton-line w-85" })),
-        html.td(
-          html.span({ class: "skeleton-line w-70" }),
-          html.span({ class: "skeleton-line w-45" })
-        ),
-        html.td(html.span({ class: "skeleton-pill" })),
-        html.td(html.span({ class: "skeleton-pill" })),
-        html.td(html.div({ class: "skeleton-actions" }, actionButtons))
-      )
-    );
-  }
-  return html.div(
-    { class: "sites-table-wrap skeleton-wrap" },
-    html.table(
-      { class: "sites-table skeleton-table" },
-      html.colgroup(
-        widths.map(function (widthClass, index) {
-          return html.col({ class: widthClass, key: "skel-col-" + index });
-        })
-      ),
-      html.thead(
-        html.tr(
-          html.th("站点"),
-          html.th("BASE_URL"),
-          html.th("DOMAINS"),
-          html.th("入口"),
-          html.th("状态"),
-          html.th("操作")
-        )
-      ),
-      html.tbody(rows)
-    )
-  );
+  html.div({ class: "sites-table-wrap skeleton-wrap" }, () => {
+    html.table({ class: "sites-table skeleton-table" }, () => {
+      html.colgroup(() => {
+        for (let index = 0; index < widths.length; index += 1) {
+          html.col({ class: widths[index], key: "skel-col-" + index });
+        }
+      });
+      html.thead(() => {
+        html.tr(() => {
+          html.th("站点");
+          html.th("BASE_URL");
+          html.th("DOMAINS");
+          html.th("入口");
+          html.th("状态");
+          html.th("操作");
+        });
+      });
+      html.tbody(() => {
+        for (let r = 0; r < 5; r += 1) {
+          html.tr({ key: "skeleton-row-" + r }, () => {
+            html.td(() => {
+              html.div({ class: "skeleton-site" }, () => {
+                html.span({ class: "skeleton-square" });
+                html.div({ class: "skeleton-stack" }, () => {
+                  html.span({ class: "skeleton-line w-60" });
+                  html.span({ class: "skeleton-line w-35" });
+                });
+              });
+            });
+            html.td(() => {
+              html.span({ class: "skeleton-line w-85" });
+            });
+            html.td(() => {
+              html.span({ class: "skeleton-line w-70" });
+              html.span({ class: "skeleton-line w-45" });
+            });
+            html.td(() => {
+              html.span({ class: "skeleton-pill" });
+            });
+            html.td(() => {
+              html.span({ class: "skeleton-pill" });
+            });
+            html.td(() => {
+              html.div({ class: "skeleton-actions" }, () => {
+                for (let b = 0; b < 2; b += 1) {
+                  html.span({
+                    class: "skeleton-button",
+                    key: "skeleton-button-" + b
+                  });
+                }
+              });
+            });
+          });
+        }
+      });
+    });
+  });
 }
 
 function formatErrorLegacy(err) {
@@ -587,134 +584,128 @@ export function SitesPage() {
   const currentNotice = state.notice;
   const showSearch = state.hasLoaded && total > 0;
 
-  let tableContent;
-  if (state.loading && !state.hasLoaded) {
-    tableContent = renderSkeleton();
-  } else if (state.error && !state.hasLoaded) {
-    tableContent = html.div(
-      { class: "state-panel state-error" },
-      html.div({ class: "state-icon state-icon-error" }, icon("alert")),
-      html.h3("加载站点列表失败"),
-      html.p(state.error || "请求失败，请稍后重试。"),
-      html.button(
-        { class: "wb-button primary", type: "button", onClick: loadList },
-        icon("refresh"),
-        "重试"
-      )
-    );
-  } else if (total === 0) {
-    tableContent = html.div(
-      { class: "state-panel state-empty" },
-      html.div({ class: "state-icon" }, icon("box")),
-      html.h3("暂无授权站点"),
-      html.p("创建第一个站点后，将在这里管理配置、域名与源码。"),
-      html.button(
-        { class: "wb-button primary", type: "button", onClick: openCreate },
-        icon("plus"),
-        "新建站点"
-      )
-    );
-  } else if (visible.length === 0) {
-    tableContent = html.div(
-      { class: "state-panel state-empty" },
-      html.div({ class: "state-icon" }, icon("search")),
-      html.h3("没有匹配的站点"),
-      html.p("没有找到与 “" + query + "” 匹配的 ID 或域名。"),
-      html.button(
-        { class: "wb-button secondary", type: "button", onClick: clearFilter },
-        "清除筛选"
-      )
-    );
-  } else {
-    tableContent = html.div(
-      { class: "sites-table-wrap" },
-      html.table(
-        { class: "sites-table" },
-        html.colgroup(
-          html.col({ class: "col-site" }),
-          html.col({ class: "col-url" }),
-          html.col({ class: "col-domains" }),
-          html.col({ class: "col-entry" }),
-          html.col({ class: "col-status" }),
-          html.col({ class: "col-actions" })
-        ),
-        html.thead(
-          html.tr(
-            html.th("站点"),
-            html.th("BASE_URL"),
-            html.th("DOMAINS"),
-            html.th("入口"),
-            html.th("状态"),
-            html.th("操作")
-          )
-        ),
-        html.tbody(
-          visible.map(function (item) {
-            const site = item.site || {};
-            const id = typeof site.id === "string" ? site.id : "";
-            const encoded = encodeURIComponent(id);
-            const url = typeof site.base_url === "string" ? site.base_url.trim() : "";
-            const entryKind =
-              typeof site.entry_kind === "string" ? site.entry_kind.trim() : "";
-            const domains = Array.isArray(site.domains) ? site.domains : [];
-            const domainLines = [];
-            for (let d = 0; d < domains.length; d += 1) {
-              const domain = domains[d];
-              if (!domain || typeof domain !== "object") {
-                continue;
+  function buildTableContent() {
+    if (state.loading && !state.hasLoaded) {
+      renderSkeleton();
+    } else if (state.error && !state.hasLoaded) {
+      html.div({ class: "state-panel state-error" }, () => {
+        html.div({ class: "state-icon state-icon-error" }, () => {
+          icon("alert");
+        });
+        html.h3("加载站点列表失败");
+        html.p(state.error || "请求失败，请稍后重试。");
+        html.button(
+          { class: "wb-button primary", type: "button", onClick: loadList },
+          () => {
+            icon("refresh");
+            html.text("重试");
+          }
+        );
+      });
+    } else if (total === 0) {
+      html.div({ class: "state-panel state-empty" }, () => {
+        html.div({ class: "state-icon" }, () => {
+          icon("box");
+        });
+        html.h3("暂无授权站点");
+        html.p("创建第一个站点后，将在这里管理配置、域名与源码。");
+        html.button(
+          { class: "wb-button primary", type: "button", onClick: openCreate },
+          () => {
+            icon("plus");
+            html.text("新建站点");
+          }
+        );
+      });
+    } else if (visible.length === 0) {
+      html.div({ class: "state-panel state-empty" }, () => {
+        html.div({ class: "state-icon" }, () => {
+          icon("search");
+        });
+        html.h3("没有匹配的站点");
+        html.p("没有找到与 “" + query + "” 匹配的 ID 或域名。");
+        html.button(
+          { class: "wb-button secondary", type: "button", onClick: clearFilter },
+          "清除筛选"
+        );
+      });
+    } else {
+      html.div({ class: "sites-table-wrap" }, () => {
+        html.table({ class: "sites-table" }, () => {
+          html.colgroup(() => {
+            html.col({ class: "col-site" });
+            html.col({ class: "col-url" });
+            html.col({ class: "col-domains" });
+            html.col({ class: "col-entry" });
+            html.col({ class: "col-status" });
+            html.col({ class: "col-actions" });
+          });
+          html.thead(() => {
+            html.tr(() => {
+              html.th("站点");
+              html.th("BASE_URL");
+              html.th("DOMAINS");
+              html.th("入口");
+              html.th("状态");
+              html.th("操作");
+            });
+          });
+          html.tbody(() => {
+            for (let itemIndex = 0; itemIndex < visible.length; itemIndex += 1) {
+              const item = visible[itemIndex];
+              const site = item.site || {};
+              const id = typeof site.id === "string" ? site.id : "";
+              const encoded = encodeURIComponent(id);
+              const url = typeof site.base_url === "string" ? site.base_url.trim() : "";
+              const entryKind =
+                typeof site.entry_kind === "string" ? site.entry_kind.trim() : "";
+              const domains = Array.isArray(site.domains) ? site.domains : [];
+              const domainLines = [];
+              for (let d = 0; d < domains.length; d += 1) {
+                const domain = domains[d];
+                if (!domain || typeof domain !== "object") {
+                  continue;
+                }
+                const host = typeof domain.host === "string" ? domain.host.trim() : "";
+                let path = typeof domain.path === "string" ? domain.path.trim() : "";
+                if (!path) {
+                  path = "/";
+                }
+                if (path.charAt(0) !== "/") {
+                  path = "/" + path;
+                }
+                const certificate =
+                  typeof domain.certificate === "string"
+                    ? domain.certificate.trim()
+                    : "";
+                if (!host && !certificate) {
+                  continue;
+                }
+                domainLines.push({
+                  index: d,
+                  host: host,
+                  path: path,
+                  certificate: certificate
+                });
               }
-              const host = typeof domain.host === "string" ? domain.host.trim() : "";
-              let path = typeof domain.path === "string" ? domain.path.trim() : "";
-              if (!path) {
-                path = "/";
-              }
-              if (path.charAt(0) !== "/") {
-                path = "/" + path;
-              }
-              const certificate =
-                typeof domain.certificate === "string"
-                  ? domain.certificate.trim()
-                  : "";
-              if (!host && !certificate) {
-                continue;
-              }
-              domainLines.push(
-                html.div(
-                  { class: "domain-line", key: "domain-line-" + d },
-                  host ? html.span({ class: "domain-host" }, host) : null,
-                  html.span({ class: "domain-path mono" }, path),
-                  certificate
-                    ? html.span(
-                        { class: "domain-cert", title: "证书分组：" + certificate },
-                        icon("key"),
-                        certificate
-                      )
-                    : null
-                )
-              );
-            }
-            const copied = state.copiedUrl === url && url.length > 0;
-            const canCopy = url.length > 0;
-            return html.tr(
-              { key: id || "site-" + item.index },
-              html.td(
-                html.div(
-                  { class: "site-cell" },
-                  html.span({ class: "site-mark" }, siteInitials(id)),
-                  html.div(
-                    { class: "site-cell-info" },
-                    html.span({ class: "site-id" }, id || "—"),
-                    html.span(
-                      { class: "site-no mono" },
-                      "NO. " + String(item.index + 1).padStart(2, "0")
-                    )
-                  )
-                )
-              ),
-              html.td(
-                url
-                  ? html.div(
-                      { class: "base-url-cell" },
+              const copied = state.copiedUrl === url && url.length > 0;
+              const canCopy = url.length > 0;
+              html.tr({ key: id || "site-" + item.index }, () => {
+                html.td(() => {
+                  html.div({ class: "site-cell" }, () => {
+                    html.span({ class: "site-mark" }, siteInitials(id));
+                    html.div({ class: "site-cell-info" }, () => {
+                      html.span({ class: "site-id" }, id || "—");
+                      html.span(
+                        { class: "site-no mono" },
+                        "NO. " + String(item.index + 1).padStart(2, "0")
+                      );
+                    });
+                  });
+                });
+                html.td(() => {
+                  if (url) {
+                    html.div({ class: "base-url-cell" }, () => {
                       html.a(
                         {
                           class: "base-url-link mono",
@@ -724,7 +715,7 @@ export function SitesPage() {
                           title: url
                         },
                         url
-                      ),
+                      );
                       html.button(
                         {
                           class: "copy-button" + (copied ? " is-copied" : ""),
@@ -741,98 +732,136 @@ export function SitesPage() {
                             handleCopyUrl(url);
                           }
                         },
-                        icon(copied ? "check" : "copy")
-                      )
-                    )
-                  : html.span({ class: "muted" }, "—")
-              ),
-              html.td(
-                domainLines.length > 0
-                  ? html.div({ class: "domain-list" }, domainLines)
-                  : html.span({ class: "muted" }, "—")
-              ),
-              html.td(
-                entryKind
-                  ? html.span({ class: "entry-pill" }, icon("code"), html.span(entryKind.toUpperCase()))
-                  : html.span({ class: "muted" }, "—")
-              ),
-              html.td(
-                html.div(
-                  { class: "status-cell" },
-                  site.valid === true
-                    ? html.span(
-                        { class: "status-pill status-ok" },
-                        html.span({ class: "status-dot" }),
-                        "有效"
-                      )
-                    : html.span(
-                        { class: "status-pill status-bad" },
-                        html.span({ class: "status-dot" }),
-                        "无效"
-                      ),
-                  site.valid === true
-                    ? null
-                    : html.div(
+                        () => {
+                          icon(copied ? "check" : "copy");
+                        }
+                      );
+                    });
+                  } else {
+                    html.span({ class: "muted" }, "—");
+                  }
+                });
+                html.td(() => {
+                  if (domainLines.length > 0) {
+                    html.div({ class: "domain-list" }, () => {
+                      for (const line of domainLines) {
+                        html.div(
+                          { class: "domain-line", key: "domain-line-" + line.index },
+                          () => {
+                            if (line.host) {
+                              html.span({ class: "domain-host" }, line.host);
+                            }
+                            html.span({ class: "domain-path mono" }, line.path);
+                            if (line.certificate) {
+                              html.span(
+                                {
+                                  class: "domain-cert",
+                                  title: "证书分组：" + line.certificate
+                                },
+                                () => {
+                                  icon("key");
+                                  html.text(line.certificate);
+                                }
+                              );
+                            }
+                          }
+                        );
+                      }
+                    });
+                  } else {
+                    html.span({ class: "muted" }, "—");
+                  }
+                });
+                html.td(() => {
+                  if (entryKind) {
+                    html.span({ class: "entry-pill" }, () => {
+                      icon("code");
+                      html.span(entryKind.toUpperCase());
+                    });
+                  } else {
+                    html.span({ class: "muted" }, "—");
+                  }
+                });
+                html.td(() => {
+                  html.div({ class: "status-cell" }, () => {
+                    if (site.valid === true) {
+                      html.span({ class: "status-pill status-ok" }, () => {
+                        html.span({ class: "status-dot" });
+                        html.text("有效");
+                      });
+                    } else {
+                      html.span({ class: "status-pill status-bad" }, () => {
+                        html.span({ class: "status-dot" });
+                        html.text("无效");
+                      });
+                    }
+                    if (site.valid !== true) {
+                      html.div(
                         { class: "status-detail" },
                         typeof site.error === "string" && site.error.length > 0
                           ? site.error
                           : "配置无效"
-                      )
-                )
-              ),
-              html.td(
-                id
-                  ? html.div(
-                      { class: "row-actions" },
+                      );
+                    }
+                  });
+                });
+                html.td(() => {
+                  if (id) {
+                    html.div({ class: "row-actions" }, () => {
                       link(
                         "/sites/" + encoded + "/config",
                         { class: "table-action" },
-                        icon("sliders"),
-                        html.span("配置")
-                      ),
-                      site.valid === true
-                        ? link(
-                            "/sites/" + encoded + "/files",
-                            { class: "table-action" },
-                            icon("code"),
-                            html.span("源码")
-                          )
-                        : html.span(
-                            {
-                              class: "row-unavailable",
-                              title: "站点配置无效，无法打开源码管理"
-                            },
-                            "源码不可用"
-                          )
-                    )
-                  : html.span({ class: "muted" }, "—")
-              )
-            );
-          })
-        )
-      )
-    );
+                        () => {
+                          icon("sliders");
+                          html.span("配置");
+                        }
+                      );
+                      if (site.valid === true) {
+                        link(
+                          "/sites/" + encoded + "/files",
+                          { class: "table-action" },
+                          () => {
+                            icon("code");
+                            html.span("源码");
+                          }
+                        );
+                      } else {
+                        html.span(
+                          {
+                            class: "row-unavailable",
+                            title: "站点配置无效，无法打开源码管理"
+                          },
+                          "源码不可用"
+                        );
+                      }
+                    });
+                  } else {
+                    html.span({ class: "muted" }, "—");
+                  }
+                });
+              });
+            }
+          });
+        });
+      });
+    }
   }
 
-  return html.div(
-    html.div(
-      { class: "sites-page-header" },
-      html.div(
-        { class: "sites-head-copy" },
-        html.nav(
-          { class: "page-breadcrumb", "aria-label": "面包屑" },
-          html.span("管理后台"),
-          html.span({ class: "crumb-slash" }, "/"),
-          html.span({ class: "crumb-current" }, "站点管理")
-        ),
-        html.h1({ class: "sites-title" }, "站点管理"),
+  return html.div(() => {
+    html.div({ class: "sites-page-header" }, () => {
+      html.div({ class: "sites-head-copy" }, () => {
+        html.nav({ class: "page-breadcrumb", "aria-label": "面包屑" }, () => {
+          html.span("管理后台");
+          html.span({ class: "crumb-slash" }, "/");
+          html.span({ class: "crumb-current" }, "站点管理");
+        });
+        html.h1({ class: "sites-title" }, "站点管理");
         html.p(
           { class: "sites-subtitle" },
           "管理已授权站点的配置、域名与源码，保存前会自动校验完整站点快照。"
-        )
-      ),
-      html.div(
-        { class: "sites-header-actions" },
+        );
+      });
+      html.div({ class: "sites-header-actions" }, () => {
         html.button(
           {
             class:
@@ -844,64 +873,72 @@ export function SitesPage() {
             disabled: state.loading,
             onClick: loadList
           },
-          icon("refresh"),
-          html.span(state.loading ? "刷新中…" : "刷新列表")
-        ),
+          () => {
+            icon("refresh");
+            html.span(state.loading ? "刷新中…" : "刷新列表");
+          }
+        );
         html.button(
           {
             class: "wb-button primary sites-new",
             type: "button",
             onClick: openCreate
           },
-          icon("plus"),
-          "新建站点"
-        )
-      )
-    ),
-    state.createOpen ? null : renderMessages(currentNotice),
-    html.section(
-      { class: "metric-bar", "aria-label": "站点概览" },
-      html.div(
-        { class: "metric-item metric-total" },
-        html.span({ class: "metric-icon" }, icon("globe")),
-        html.div(
-          { class: "metric-text" },
-          html.span({ class: "metric-label" }, "授权站点"),
+          () => {
+            icon("plus");
+            html.text("新建站点");
+          }
+        );
+      });
+    });
+    if (!state.createOpen) {
+      renderMessages(currentNotice);
+    }
+    html.section({ class: "metric-bar", "aria-label": "站点概览" }, () => {
+      html.div({ class: "metric-item metric-total" }, () => {
+        html.span({ class: "metric-icon" }, () => {
+          icon("globe");
+        });
+        html.div({ class: "metric-text" }, () => {
+          html.span({ class: "metric-label" }, "授权站点");
           html.span(
             { class: "metric-value" },
             state.hasLoaded ? String(total) : "—"
-          )
-        )
-      ),
-      html.div(
-        { class: "metric-item metric-ok" },
-        html.span({ class: "metric-icon" }, icon("checkCircle")),
-        html.div(
-          { class: "metric-text" },
-          html.span({ class: "metric-label" }, "运行正常"),
+          );
+        });
+      });
+      html.div({ class: "metric-item metric-ok" }, () => {
+        html.span({ class: "metric-icon" }, () => {
+          icon("checkCircle");
+        });
+        html.div({ class: "metric-text" }, () => {
+          html.span({ class: "metric-label" }, "运行正常");
           html.span(
             { class: "metric-value" },
             state.hasLoaded ? String(healthy) : "—"
-          )
-        )
-      ),
+          );
+        });
+      });
       html.div(
         {
           class:
             "metric-item " +
             (invalid > 0 && state.hasLoaded ? "metric-warn" : "metric-neutral")
         },
-        html.span({ class: "metric-icon" }, icon("alert")),
-        html.div(
-          { class: "metric-text" },
-          html.span({ class: "metric-label" }, "需要处理"),
-          html.span(
-            { class: "metric-value" },
-            state.hasLoaded ? String(invalid) : "—"
-          )
-        )
-      )
-    ),
+        () => {
+          html.span({ class: "metric-icon" }, () => {
+            icon("alert");
+          });
+          html.div({ class: "metric-text" }, () => {
+            html.span({ class: "metric-label" }, "需要处理");
+            html.span(
+              { class: "metric-value" },
+              state.hasLoaded ? String(invalid) : "—"
+            );
+          });
+        }
+      );
+    });
     html.section(
       {
         class:
@@ -909,98 +946,101 @@ export function SitesPage() {
           (state.loading && state.hasLoaded ? " is-refreshing" : ""),
         "aria-busy": state.loading ? "true" : "false"
       },
-      html.div({ class: "list-progress" }),
-      html.div(
-        { class: "sites-panel-head" },
-        html.div(
-          { class: "sites-panel-title" },
-          html.h2("授权站点"),
-          html.span(
-            { class: "count-badge" },
-            state.hasLoaded ? String(total) : "—"
-          )
-        ),
-        html.div(
-          { class: "list-search", hidden: !showSearch },
-          icon("search"),
-          html.input({
-            id: "site-filter-input",
-            class: "list-search-input",
-            type: "text",
-            placeholder: "按 ID 或域名筛选…",
-            "aria-label": "按 ID 或域名筛选站点",
-            disabled: state.loading && !state.hasLoaded,
-            value: state.filter,
-            onInput: function (event) {
-              state.filter = event.target.value;
-              refresh();
-            },
-            onKeyDown: function (event) {
-              if (event.key === "Escape" && state.filter.length > 0) {
-                if (typeof event.preventDefault === "function") {
-                  event.preventDefault();
-                }
-                state.filter = "";
+      () => {
+        html.div({ class: "list-progress" });
+        html.div({ class: "sites-panel-head" }, () => {
+          html.div({ class: "sites-panel-title" }, () => {
+            html.h2("授权站点");
+            html.span(
+              { class: "count-badge" },
+              state.hasLoaded ? String(total) : "—"
+            );
+          });
+          html.div({ class: "list-search", hidden: !showSearch }, () => {
+            icon("search");
+            html.input({
+              id: "site-filter-input",
+              class: "list-search-input",
+              type: "text",
+              placeholder: "按 ID 或域名筛选…",
+              "aria-label": "按 ID 或域名筛选站点",
+              disabled: state.loading && !state.hasLoaded,
+              value: state.filter,
+              onInput: function (event) {
+                state.filter = event.target.value;
                 refresh();
+              },
+              onKeyDown: function (event) {
+                if (event.key === "Escape" && state.filter.length > 0) {
+                  if (typeof event.preventDefault === "function") {
+                    event.preventDefault();
+                  }
+                  state.filter = "";
+                  refresh();
+                }
               }
-            }
-          }),
-          html.button(
-            {
-              class: "search-clear",
-              type: "button",
-              title: "清空筛选",
-              "aria-label": "清空筛选",
-              hidden: state.filter.length === 0,
-              onClick: clearFilter
-            },
-            icon("x")
-          )
-        )
-      ),
-      state.error && state.hasLoaded
-        ? html.div(
-            { class: "inline-error" },
-            html.div(
-              { class: "inline-error-main" },
-              icon("alert"),
-              html.div(
-                { class: "inline-error-text" },
-                html.strong("刷新失败"),
-                html.span(state.error)
-              )
-            ),
+            });
+            html.button(
+              {
+                class: "search-clear",
+                type: "button",
+                title: "清空筛选",
+                "aria-label": "清空筛选",
+                hidden: state.filter.length === 0,
+                onClick: clearFilter
+              },
+              () => {
+                icon("x");
+              }
+            );
+          });
+        });
+        if (state.error && state.hasLoaded) {
+          html.div({ class: "inline-error" }, () => {
+            html.div({ class: "inline-error-main" }, () => {
+              icon("alert");
+              html.div({ class: "inline-error-text" }, () => {
+                html.strong("刷新失败");
+                html.span(state.error);
+              });
+            });
             html.button(
               { class: "wb-button secondary small", type: "button", onClick: loadList },
-              "重试",
-              icon("refresh")
-            )
-          )
-        : null,
-      html.div({ class: "sites-table-area" }, tableContent)
-    ),
+              () => {
+                html.text("重试");
+                icon("refresh");
+              }
+            );
+          });
+        }
+        html.div({ class: "sites-table-area" }, () => {
+          buildTableContent();
+        });
+      }
+    );
     html.div(
       {
         class: "copy-toast" + (state.toast ? " visible" : ""),
         role: "status"
       },
       state.toast
-    ),
-    state.createOpen
-      ? html.div(
-          {
-            class: "modal-backdrop",
-            onClick: function (event) {
-              if (event.target === event.currentTarget) {
-                closeCreate();
-              }
-            },
-            onKeyDown: function (event) {
-              if (event.key === "Escape") {
-                closeCreate();
-              }
+    );
+    if (state.createOpen) {
+      html.div(
+        {
+          class: "modal-backdrop",
+          onClick: function (event) {
+            if (event.target === event.currentTarget) {
+              closeCreate();
             }
           },
+          onKeyDown: function (event) {
+            if (event.key === "Escape") {
+              closeCreate();
+            }
+          }
+        },
+        () => {
           html.div(
             {
               class: "modal",
@@ -1008,129 +1048,140 @@ export function SitesPage() {
               "aria-modal": "true",
               "aria-labelledby": "new-site-title"
             },
-            html.div(
-              { class: "modal-head" },
-              html.h2({ id: "new-site-title" }, "新建站点"),
-              html.button(
-                {
-                  class: "icon-button",
-                  type: "button",
-                  "aria-label": "关闭",
-                  onClick: closeCreate
-                },
-                "×"
-              )
-            ),
-            html.div(
-              { class: "modal-body" },
-              html.p(
-                { class: "modal-sub" },
-                "创建一个新的 JS 站点并生成 starter index.js；证书、数据库与 WASM 配置可在创建后进入站点配置维护。"
-              ),
-              renderMessages(currentNotice),
-              html.form(
-                {
-                  class: "form-grid",
-                  novalidate: true,
-                  onSubmit: submitCreate
-                },
-                field(
-                  "站点 ID",
-                  html.input({
-                    id: "new-site-id",
-                    type: "text",
-                    placeholder: "site-id",
-                    required: true,
-                    value: state.create.id,
-                    onInput: function (event) {
-                      state.create.id = event.target.value;
-                    }
-                  }),
-                  false,
-                  "new-site-id"
-                ),
-                field(
-                  "base_url",
-                  html.input({
-                    id: "new-site-base-url",
-                    type: "text",
-                    placeholder: "https://example.com",
-                    required: true,
-                    value: state.create.baseUrl,
-                    onInput: function (event) {
-                      state.create.baseUrl = event.target.value;
-                    }
-                  }),
-                  false,
-                  "new-site-base-url"
-                ),
-                field(
-                  "runtime_timeout",
-                  html.input({
-                    id: "new-site-timeout",
-                    type: "text",
-                    placeholder: "2s",
-                    value: state.create.timeout,
-                    onInput: function (event) {
-                      state.create.timeout = event.target.value;
-                    }
-                  }),
-                  false,
-                  "new-site-timeout"
-                ),
-                field(
-                  "默认站点",
-                  checkbox(
-                    "设为默认站点（default）",
-                    null,
-                    "new-site-default",
-                    state.create.default,
-                    function (event) {
-                      state.create.default = !!event.target.checked;
-                    }
-                  )
-                ),
-                field(
-                  "domains（host / path / certificate）",
-                  renderDomainsEditor(
-                    state.create.domains,
-                    updateCreateDomain,
-                    addCreateDomain,
-                    removeCreateDomain
-                  ),
-                  true
-                ),
-                field(
-                  "settings（JSON 对象）",
-                  html.textarea({
-                    id: "new-site-settings",
-                    rows: 6,
-                    placeholder: "{}",
-                    value: state.create.settingsText,
-                    onInput: function (event) {
-                      state.create.settingsText = event.target.value;
-                    }
-                  }),
-                  true,
-                  "new-site-settings"
-                ),
-                html.div(
-                  { class: "form-actions" },
-                  html.button(
-                    { type: "submit", disabled: state.creating },
-                    state.creating ? "创建中…" : "创建站点"
-                  ),
-                  html.button(
-                    { class: "secondary", type: "button", onClick: closeCreate },
-                    "取消"
-                  )
-                )
-              )
-            )
-          )
-        )
-      : null
-  );
+            () => {
+              html.div({ class: "modal-head" }, () => {
+                html.h2({ id: "new-site-title" }, "新建站点");
+                html.button(
+                  {
+                    class: "icon-button",
+                    type: "button",
+                    "aria-label": "关闭",
+                    onClick: closeCreate
+                  },
+                  "×"
+                );
+              });
+              html.div({ class: "modal-body" }, () => {
+                html.p(
+                  { class: "modal-sub" },
+                  "创建一个新的 JS 站点并生成 starter index.js；证书、数据库与 WASM 配置可在创建后进入站点配置维护。"
+                );
+                renderMessages(currentNotice);
+                html.form(
+                  {
+                    class: "form-grid",
+                    novalidate: true,
+                    onSubmit: submitCreate
+                  },
+                  () => {
+                    field(
+                      "站点 ID",
+                      () => {
+                        html.input({
+                          id: "new-site-id",
+                          type: "text",
+                          placeholder: "site-id",
+                          required: true,
+                          value: state.create.id,
+                          onInput: function (event) {
+                            state.create.id = event.target.value;
+                          }
+                        });
+                      },
+                      false,
+                      "new-site-id"
+                    );
+                    field(
+                      "base_url",
+                      () => {
+                        html.input({
+                          id: "new-site-base-url",
+                          type: "text",
+                          placeholder: "https://example.com",
+                          required: true,
+                          value: state.create.baseUrl,
+                          onInput: function (event) {
+                            state.create.baseUrl = event.target.value;
+                          }
+                        });
+                      },
+                      false,
+                      "new-site-base-url"
+                    );
+                    field(
+                      "runtime_timeout",
+                      () => {
+                        html.input({
+                          id: "new-site-timeout",
+                          type: "text",
+                          placeholder: "2s",
+                          value: state.create.timeout,
+                          onInput: function (event) {
+                            state.create.timeout = event.target.value;
+                          }
+                        });
+                      },
+                      false,
+                      "new-site-timeout"
+                    );
+                    field("默认站点", () => {
+                      checkbox(
+                        "设为默认站点（default）",
+                        null,
+                        "new-site-default",
+                        state.create.default,
+                        function (event) {
+                          state.create.default = !!event.target.checked;
+                        }
+                      );
+                    });
+                    field(
+                      "domains（host / path / certificate）",
+                      () => {
+                        renderDomainsEditor(
+                          state.create.domains,
+                          updateCreateDomain,
+                          addCreateDomain,
+                          removeCreateDomain
+                        );
+                      },
+                      true
+                    );
+                    field(
+                      "settings（JSON 对象）",
+                      () => {
+                        html.textarea({
+                          id: "new-site-settings",
+                          rows: 6,
+                          placeholder: "{}",
+                          value: state.create.settingsText,
+                          onInput: function (event) {
+                            state.create.settingsText = event.target.value;
+                          }
+                        });
+                      },
+                      true,
+                      "new-site-settings"
+                    );
+                    html.div({ class: "form-actions" }, () => {
+                      html.button(
+                        { type: "submit", disabled: state.creating },
+                        state.creating ? "创建中…" : "创建站点"
+                      );
+                      html.button(
+                        { class: "secondary", type: "button", onClick: closeCreate },
+                        "取消"
+                      );
+                    });
+                  }
+                );
+              });
+            }
+          );
+        }
+      );
+    }
+  });
 }
 
 export { formatDomains };

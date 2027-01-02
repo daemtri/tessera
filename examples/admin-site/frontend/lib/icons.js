@@ -106,17 +106,15 @@ const ICONS = {
 };
 
 function renderShapes(shapes) {
-  const out = [];
   for (let i = 0; i < shapes.length; i += 1) {
     const tag = shapes[i][0];
     const attrs = shapes[i][1];
-    out.push(html[tag](attrs));
+    html[tag](attrs);
   }
-  return out;
 }
 
 function svgBox(shapes) {
-  return html.svg(
+  html.svg(
     {
       viewBox: "0 0 24 24",
       fill: "none",
@@ -125,23 +123,29 @@ function svgBox(shapes) {
       "stroke-linecap": "round",
       "stroke-linejoin": "round"
     },
-    renderShapes(shapes)
+    () => {
+      renderShapes(shapes);
+    }
   );
 }
 
 export function icon(name, className) {
-  return html.span(
+  html.span(
     {
       class: "icon" + (className ? " " + className : ""),
       "aria-hidden": "true"
     },
-    svgBox(ICONS[name] || [])
+    () => {
+      svgBox(ICONS[name] || []);
+    }
   );
 }
 
 export function brandMark() {
-  return html.span(
+  html.span(
     { class: "brand-mark", "aria-hidden": "true" },
-    svgBox(BRAND_SHAPES)
+    () => {
+      svgBox(BRAND_SHAPES);
+    }
   );
 }

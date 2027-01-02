@@ -56,31 +56,55 @@ const Home = (props) => {
   const count = useSignal(2);
   const name = signal("Ada");
   const doubled = computed(function () { return count() * 2; });
-  return html.section({ class: ["home", { active: true }] },
-    html.h1("Home ", props.who),
-    html.p({ id: "count" }, "count=", count, ", doubled=", doubled),
-    html.input({ id: "name", model: name, placeholder: "Name" }),
-    html.div({ style: { color: "red", marginTop: 4 } }, "style"),
-    html(Child, { value: name })
-  );
+  return html.section({ class: ["home", { active: true }] }, () => {
+    html.h1(() => {
+      html.text("Home ");
+      html.text(props.who);
+    });
+    html.p({ id: "count" }, () => {
+      html.text("count=");
+      html.text(count);
+      html.text(", doubled=");
+      html.text(doubled);
+    });
+    html.input({ id: "name", model: name, placeholder: "Name" });
+    html.div({ style: { color: "red", marginTop: 4 } }, "style");
+    html(Child, { value: name });
+  });
 };
 
 function Child(props) {
   const label = useSignal("child");
-  return html.span({ id: "child" }, props.value, "/", label);
+  return html.span({ id: "child" }, () => {
+    html.text(props.value);
+    html.text("/");
+    html.text(label);
+  });
 }
 
 const routes = {
   "/": Home,
-  "/about/:id": (props) => html.div({ id: "about" }, "about ", props.params.id, " q=", props.query.q || "", " who=", props.who),
+  "/about/:id": (props) => html.div({ id: "about" }, () => {
+    html.text("about ");
+    html.text(props.params.id);
+    html.text(" q=");
+    html.text(props.query.q || "");
+    html.text(" who=");
+    html.text(props.who);
+  }),
   "*": () => html.div({ id: "missing" }, "not found")
 };
 
 export default function App(props) {
-  return html.div({ id: "shell" },
-    html.nav(link("/", "Home"), link("/about/7?q=hi", "About")),
-    html.main(router(routes, { who: props.who }))
-  );
+  return html.div({ id: "shell" }, () => {
+    html.nav(() => {
+      link("/", "Home");
+      link("/about/7?q=hi", "About");
+    });
+    html.main(() => {
+      html.text(router(routes, { who: props.who }));
+    });
+  });
 }
 "#
     .to_string()
@@ -277,18 +301,18 @@ export default function App() {
   const checked = signal(true);
   const picked = signal("b");
   const text = signal("line <1>");
-  return html.form(
-    html.input({ type: "checkbox", id: "cb", model: checked }),
-    html.input({ type: "radio", name: "r", value: "a", id: "ra", model: signal("b") }),
-    html.input({ type: "radio", name: "r", value: "b", id: "rb", model: signal("b") }),
-    html.textarea({ id: "ta", model: text }),
-    html.select({ id: "sel", model: picked },
-      html.option({ value: "a" }, "A"),
-      html.option({ value: "b" }, "B")
-    ),
-    html.div({ id: "esc", title: "a\"b", "data-x": true }, "<script>&"),
-    html.input({ disabled: true, readOnly: true, id: "dis" })
-  );
+  return html.form(() => {
+    html.input({ type: "checkbox", id: "cb", model: checked });
+    html.input({ type: "radio", name: "r", value: "a", id: "ra", model: signal("b") });
+    html.input({ type: "radio", name: "r", value: "b", id: "rb", model: signal("b") });
+    html.textarea({ id: "ta", model: text });
+    html.select({ id: "sel", model: picked }, () => {
+      html.option({ value: "a" }, "A");
+      html.option({ value: "b" }, "B");
+    });
+    html.div({ id: "esc", title: "a\"b", "data-x": true }, "<script>&");
+    html.input({ disabled: true, readOnly: true, id: "dis" });
+  });
 }
 "#,
     );
@@ -340,7 +364,9 @@ async fn frontend_respects_base_path_and_asset_internal_paths() {
         &dir.path().join("frontend/index.js"),
         r#"import { html, link } from "tessera";
 export default function App() {
-  return html.div(link("/about", "About"));
+  return html.div(() => {
+    link("/about", "About");
+  });
 }
 "#,
     );

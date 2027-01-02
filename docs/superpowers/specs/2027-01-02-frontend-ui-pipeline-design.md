@@ -31,13 +31,15 @@ sites/<id>/
 
 ## 运行时 `"tessera"`（内置单文件 ESM）
 
-- `html`：可调用 Proxy。`html.div(...)`；`html(App, props, ...children)`；`html.fragment({ key? }, ...children)`。
+- `html`：标签构建器 Proxy。`html.div(props?, render?)`；`html(Component, props?, render?)`；`html.fragment(props?, render?)`；`html.text(value)`。
   - props：`class`/`style`、`onXxx` 事件、布尔/普通属性、`model`；Signal/Computed 自动解包并追踪。
-  - 子节点：字符串/数字、VNode、数组、函数（Signal/Computed/thunk），相邻文本合并。
+  - 子节点：`render` 为普通闭包时，在闭包内调用的标签/组件/`link` 自动追加到当前父收集器（闭包内构建调用返回 `undefined`；根调用返回 VNode）；`render` 也可为单个字符串/数字/Signal/VNode。闭包支持原生 `if/else/for/switch`，不再支持多子节点参数或 VNode 数组拼装；单个元素最多接受 `(props, render)`。
+  - `html.text(value)` 追加动态子值（文本、Signal、VNode）。
+  - 组件 children：`html(Component, props, () => { ... })` 收集为 `props.children`。
 - Signal：`signal(initial)`（`.set`/`.update`/`.peek`）、`computed(fn)`、`effect(fn)`、`batch(fn)`、`untrack(fn)`、`flushSync(fn?)`。
 - Hooks：`useSignal(initial)`（SSR 序列化、水合恢复）、`useMemo(fn, deps?)`、`useEffect(fn, deps?)`（仅客户端、清理函数）。
-- 双向绑定：`html.input({ model })`（文本/checkbox/radio）、`textarea`、`select`；`bind(signal, extraProps?)`；组件 `props.model` 透传 Signal。
-- 路由：`router(routes, sharedProps?)`（`:param`、`*` 通配、对象/数组路由表）、`link(to, props?, ...children)`（自动带 basePath）、`navigate(to, { replace? })`；自动拦截同源站内 `<a>` 点击与 `popstate`。
+- 双向绑定：`html.input({ model })`（文本/checkbox/radio）、`html.textarea({ model })`、`html.select({ model })`；`bind(signal, extraProps?)`；组件 `props.model` 透传 Signal。
+- 路由：`router(routes, sharedProps?)`（`:param`、`*` 通配、对象/数组路由表）、`link(to, props?, render?)`（闭包/单文本子节点，自动带 basePath）、`navigate(to, { replace? })`；自动拦截同源站内 `<a>` 点击与 `popstate`。
 - 入口：`createRoot(target)`（`render`/`hydrate`/`unmount`）、`mount`、`hydrate`、`start(App)`。
 
 ## 渲染与水合

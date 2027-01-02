@@ -66,25 +66,102 @@ function assertSignalReactivity() {
   eq(source.peek(), 5, "signal peek");
 }
 
+function assertClosureBuilderSyntax() {
+  resetApp();
+  const show = signal(true);
+  const label = signal("value");
+  const items = signal([
+    { id: "a", name: "A" },
+    { id: "b", name: "B" }
+  ]);
+  const rowIds = [];
+  const App = () => html.div({ id: "builder" }, () => {
+    html.h1("title");
+    if (show()) {
+      html.p({ id: "yes" }, "yes");
+    } else {
+      html.p({ id: "no" }, "no");
+    }
+    html.ul({ id: "items" }, () => {
+      for (const item of items()) {
+        rowIds.push(item.id);
+        html.li({ id: "item-" + item.id, key: item.id }, item.name);
+      }
+    });
+    html.span({ id: "frag-host" }, () => {
+      html.fragment({ key: "frag" }, () => {
+        html.b("x");
+        html.i("y");
+      });
+    });
+    html.p({ id: "sig" }, label);
+    html.div({ id: "dynamic" }, () => {
+      html.text("count=");
+      html.text(items().length);
+    });
+  });
+  const root = createRoot("#app").render(App);
+  eq(textOf("yes"), "yes", "if branch rendered");
+  eq(document.getElementById("no"), null, "else branch not rendered");
+  eq(rowIds.join(","), "a,b", "for loop runs inside closure");
+  eq(textOf("item-a"), "A");
+  eq(textOf("sig"), "value", "reactive signal passed as child value");
+  eq(textOf("dynamic"), "count=2", "html.text appends dynamic values");
+  eq(document.getElementById("frag-host").textContent, "xy", "fragment closure collects children");
+  label.set("changed");
+  flushSync();
+  eq(textOf("sig"), "changed", "reactive signal child value updates");
+  show.set(false);
+  flushSync();
+  eq(document.getElementById("yes"), null, "if branch removed on rerender");
+  eq(textOf("no"), "no", "else branch rendered on rerender");
+
+  let rejected = false;
+  try {
+    html.div({}, "a", "b");
+  } catch (err) {
+    rejected = err instanceof TypeError;
+  }
+  eq(rejected, true, "multiple child arguments must be rejected");
+  rejected = false;
+  try {
+    html.div("a", "b");
+  } catch (err) {
+    rejected = err instanceof TypeError;
+  }
+  eq(rejected, true, "second argument without props must be rejected");
+  rejected = false;
+  try {
+    link("/", "a", "b");
+  } catch (err) {
+    rejected = err instanceof TypeError;
+  }
+  eq(rejected, true, "link must reject multiple children");
+  root.unmount();
+}
+
 function assertMountAndTwoWayBinding() {
   resetApp();
   const name = signal("Ada");
   const enabled = signal(false);
   const count = signal(0);
-  const Child = (props) => html.input(bind(props.model, { id: "child-input" }));
+  const Child = (props) => html.input({ ...bind(props.model), id: "child-input" });
   const App = () => {
     const scoped = useSignal(10);
     const memo = useMemo(() => count() * 3, [count()]);
-    return html.div({ id: "box", class: ["box", { open: count() % 2 === 0 }] },
-      html.h1({ id: "title" }, "Hi ", name),
-      html.input(bind(name, { id: "name-input" })),
-      html(Child, { model: name }),
-      html.input({ id: "toggle", type: "checkbox", model: enabled }),
-      html.p({ id: "count" }, count),
-      html.p({ id: "scoped" }, scoped),
-      html.p({ id: "memo" }, memo),
-      html.button({ id: "inc", onClick: () => count.update((v) => v + 1) }, "+")
-    );
+    return html.div({ id: "box", class: ["box", { open: count() % 2 === 0 }] }, () => {
+      html.h1({ id: "title" }, () => {
+        html.text("Hi ");
+        html.text(name);
+      });
+      html.input({ ...bind(name), id: "name-input" });
+      html(Child, { model: name });
+      html.input({ id: "toggle", type: "checkbox", model: enabled });
+      html.p({ id: "count" }, count);
+      html.p({ id: "scoped" }, scoped);
+      html.p({ id: "memo" }, memo);
+      html.button({ id: "inc", onClick: () => count.update((v) => v + 1) }, "+");
+    });
   };
   const root = createRoot("#app").render(App);
   eq(textOf("title"), "Hi Ada");
@@ -158,10 +235,14 @@ function assertKeyedListAndFragment() {
     { id: "b", text: "B" },
     { id: "c", text: "C" }
   ]);
-  const List = () => html.ul({ id: "list" },
-    items().map((item) => html.li({ key: item.id, id: "li-" + item.id }, item.text)),
-    html.fragment({ key: "extra" }, html.span({ id: "extra" }, "X"))
-  );
+  const List = () => html.ul({ id: "list" }, () => {
+    for (const item of items()) {
+      html.li({ key: item.id, id: "li-" + item.id }, item.text);
+    }
+    html.fragment({ key: "extra" }, () => {
+      html.span({ id: "extra" }, "X");
+    });
+  });
   createRoot("#app").render(List);
   const list = document.getElementById("list");
   function liTexts() {
@@ -199,16 +280,25 @@ function assertRouterAndNavigation() {
   resetApp();
   const routes = {
     "/": () => html.div({ id: "route" }, "home"),
-    "/about/:id": (props) => html.div({ id: "route" }, "about=", props.params.id, ",q=", props.query.q || "", ",who=", props.who),
+    "/about/:id": (props) => html.div({ id: "route" }, () => {
+      html.text("about=");
+      html.text(props.params.id);
+      html.text(",q=");
+      html.text(props.query.q || "");
+      html.text(",who=");
+      html.text(props.who);
+    }),
     "*": () => html.div({ id: "route" }, "missing")
   };
-  const App = (props) => html.div(
-    html.nav(
-      link("/about/7?q=hi", { id: "about-link" }, "About"),
-      link("/", { id: "home-link" }, "Home")
-    ),
-    html.main(router(routes, props))
-  );
+  const App = (props) => html.div(() => {
+    html.nav(() => {
+      link("/about/7?q=hi", { id: "about-link" }, "About");
+      link("/", { id: "home-link" }, "Home");
+    });
+    html.main(() => {
+      html.text(router(routes, props));
+    });
+  });
   createRoot("#app").render(App, { who: "Bob" });
   eq(textOf("route"), "home");
   const aboutLink = document.getElementById("about-link");
@@ -241,14 +331,21 @@ function hydrationComponent(props) {
       globalThis.__hydrate_cleanups = (globalThis.__hydrate_cleanups || 0) + 1;
     };
   }, []);
-  return html.div({ id: "hydrated" },
-    html.h2({ id: "heading" }, "About ", props.params.id, " q=", props.query.q || "", " who=", props.who),
-    html.p({ id: "num" }, count),
-    html.button({ id: "bump", onClick: () => count.set(count() + 1) }, "+"),
-    html.input({ id: "label-input", model: label }),
-    html.p({ id: "label" }, label),
-    link("/", { id: "back-link" }, "Home")
-  );
+  return html.div({ id: "hydrated" }, () => {
+    html.h2({ id: "heading" }, () => {
+      html.text("About ");
+      html.text(props.params.id);
+      html.text(" q=");
+      html.text(props.query.q || "");
+      html.text(" who=");
+      html.text(props.who);
+    });
+    html.p({ id: "num" }, count);
+    html.button({ id: "bump", onClick: () => count.set(count() + 1) }, "+");
+    html.input({ id: "label-input", model: label });
+    html.p({ id: "label" }, label);
+    link("/", { id: "back-link" }, "Home");
+  });
 }
 
 const hydrationRoutes = {
@@ -257,7 +354,11 @@ const hydrationRoutes = {
 };
 
 function HydrationApp(props) {
-  return html.div({ id: "root5" }, html.main(router(hydrationRoutes, props)));
+  return html.div({ id: "root5" }, () => {
+    html.main(() => {
+      html.text(router(hydrationRoutes, props));
+    });
+  });
 }
 
 function assertHydrationReusesDomAndState() {
@@ -363,6 +464,7 @@ function assertCsrMount() {
 
 try {
   assertSignalReactivity();
+  assertClosureBuilderSyntax();
   assertMountAndTwoWayBinding();
   assertEffectLifecycle();
   assertKeyedListAndFragment();

@@ -657,7 +657,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(
             &dir.path().join("frontend/index.js"),
-            "import { html } from \"tessera\";\nimport { util } from \"./lib/util.js\";\nexport default function App() { return html.div(util()); }\n",
+            "import { html } from \"tessera\";\nimport { util } from \"./lib/util.js\";\nexport default function App() { return html.div(() => { html.text(util()); }); }\n",
         );
         write(
             &dir.path().join("frontend/lib/util.js"),

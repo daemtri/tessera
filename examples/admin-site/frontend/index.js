@@ -6,20 +6,18 @@ import { ConfigPage } from "./lib/config.js";
 import { FilesPage } from "./lib/files.js";
 
 function NotFoundPage() {
-  return html.div(
-    html.div(
-      { class: "page-head" },
-      html.div(
-        { class: "page-head-main" },
-        html.p({ class: "eyebrow" }, "404"),
-        html.h1("页面不存在"),
-        html.p({ class: "page-sub" }, "请从左侧导航选择站点列表，或返回站点管理首页。")
-      )
-    ),
-    html.p(
-      html.a({ class: "button-link", href: "/" }, "返回站点列表")
-    )
-  );
+  return html.div(() => {
+    html.div({ class: "page-head" }, () => {
+      html.div({ class: "page-head-main" }, () => {
+        html.p({ class: "eyebrow" }, "404");
+        html.h1("页面不存在");
+        html.p({ class: "page-sub" }, "请从左侧导航选择站点列表，或返回站点管理首页。");
+      });
+    });
+    html.p(() => {
+      html.a({ class: "button-link", href: "/" }, "返回站点列表");
+    });
+  });
 }
 
 function withShell(Component) {
@@ -30,7 +28,9 @@ function withShell(Component) {
         path: props.path,
         siteId: props.params && props.params.id ? props.params.id : ""
       },
-      html(Component, props)
+      () => {
+        html(Component, props);
+      }
     );
   };
 }

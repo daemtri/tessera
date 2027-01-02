@@ -475,14 +475,12 @@ function tokenize(code, language) {
 
 export function highlightCode(code, language) {
   const tokens = tokenize(code, language);
-  const out = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const item = tokens[i];
     if (typeof item === "string") {
-      out.push(item);
+      html.text(item);
     } else {
-      out.push(html.span({ class: item.cls, key: "tok-" + i }, item.text));
+      html.span({ class: item.cls, key: "tok-" + i }, item.text);
     }
   }
-  return out;
 }

@@ -434,7 +434,7 @@ app.proxy("/api", {
 
 ### 前端声明式 UI（`frontend/`）
 
-`frontend/` 是一条**独立于 `templates/` 模板引擎**的前端页面方案：用纯 JS 声明式 API 写组件与页面，不需要 JSX/模板语法转换，也不依赖 Node.js。
+`frontend/` 是一条**独立于 `templates/` 模板引擎**的前端页面方案：用纯 JS 声明式 API 写组件与页面，不需要 JSX/模板语法转换，也不依赖 Node.js。标签通过 `html.div` / `html.span` 等构建，子节点使用闭包收集，可以直接在闭包中写原生 `if / else / for / switch`，不再使用多子节点参数或数组。
 
 ```js
 // frontend/index.js（原生 ESM；默认导出根组件）
@@ -445,22 +445,40 @@ const routes = {
     const count = useSignal(0);
     const name = signal("Ada");
     const doubled = computed(() => count() * 2);
-    return html.section({ class: ["card", { active: count() % 2 === 0 }] },
-      html.h1("Hello, ", name),
-      html.input({ model: name, placeholder: "你的名字" }), // 双向绑定
-      html.p("count = ", count, ", doubled = ", doubled),
-      html.button({ onClick: () => count.update((n) => n + 1) }, "+1")
-    );
+    return html.section({ class: ["card", { active: count() % 2 === 0 }] }, () => {
+      html.h1(() => {
+        html.text("Hello, ");
+        html.text(name);
+      });
+      html.input({ model: name, placeholder: "你的名字" }); // 双向绑定
+      html.p(() => {
+        html.text("count = ");
+        html.text(count);
+        html.text(", doubled = ");
+        html.text(doubled);
+      });
+      html.button({ onClick: () => count.update((n) => n + 1) }, "+1");
+    });
   },
-  "/about/:id": (props) => html.p("About ", props.params.id, " q=", props.query.q || ""),
+  "/about/:id": (props) => html.p(() => {
+    html.text("About ");
+    html.text(props.params.id);
+    html.text(" q=");
+    html.text(props.query.q || "");
+  }),
   "*": () => html.p("Not Found")
 };
 
 export default function App(props) {
-  return html.div(
-    html.nav(link("/", "Home"), link("/about/7", "About")),
-    html.main(router(routes, props))
-  );
+  return html.div(() => {
+    html.nav(() => {
+      link("/", "Home");
+      link("/about/7", "About");
+    });
+    html.main(() => {
+      html.text(router(routes, props));
+    });
+  });
 }
 ```
 
@@ -472,11 +490,11 @@ app.notFound(function (ctx) { return ctx.page({ title: "Not Found" }); }); // SP
 ```
 
 - **运行时 API（模块名 `"tessera"`，由 Tessera 内置）**
-  - `html`：可调用 Proxy 标签工厂。`html.div(...)`、`html(App, props, ...children)` 渲染组件、`html.fragment(...)` 返回片段；支持 `class`/`style`（对象或字符串）、事件 `onClick`/`onInput` 等、布尔/普通属性。Signal/Computed 作为子节点或属性值时自动解包并追踪。
+  - `html`：标签构建器 Proxy。元素写法为 `html.div(props?, render?)`：`render` 为普通闭包时，在闭包内调用的 `html.*` / `link` / `html(Component, ...)` 会自动追加为当前父节点的子节点（闭包内这些构建调用返回 `undefined`；无活动父节点时返回 VNode）；`render` 也可以是单个字符串/数字/Signal/VNode 子节点。闭包内可使用原生 `if / else / for / switch`，不再支持多子节点参数和数组拼装。`html.text(value)` 追加动态文本/值，`html.fragment(() => { ... })`（或 `html.fragment({ key }, () => { ... })`）收集多个根/片段节点。组件写法为 `html(Component, props?, render?)`。支持 `class`/`style`（对象或字符串）、事件 `onClick`/`onInput` 等、布尔/普通属性；Signal/Computed 作为子节点或属性值时自动解包并追踪。
   - 响应式：`signal(initial)`（可调用读取，`.set` / `.update` / `.peek`）、`computed(fn)`、`effect(fn)`、`batch(fn)`、`untrack(fn)`、`flushSync(fn?)`。
-  - 双向绑定：`html.input({ model: name })`（文本/复选框/单选框）、`html.textarea({ model: text })`、`html.select({ model: value }, ...)`；`bind(signal, extraProps?)` 返回可展开的 `{ model }` 属性对象；组件可用 `props.model` 透传同一个 Signal。
+  - 双向绑定：`html.input({ model: name })` 使用 `{ model: signal }` 属性（文本/复选框/单选框）、`html.textarea({ model: text })`、`html.select({ model: value }, () => { ...options... })`；`bind(signal, extraProps?)` 返回可展开的 `{ model }` 属性对象；组件可用 `props.model` 透传同一个 Signal。
   - 组件 Hook：`useSignal(initial)`（SSR 收集状态、水合恢复）、`useMemo(fn, deps?)`、`useEffect(fn, deps?)`（仅客户端运行，支持清理函数）。
-  - 路由：`router(routes, sharedProps?)` 支持 `:param` 与 `*` 通配；路由组件接收 `{ params, query, path, search, ...sharedProps }`。`link(to, props?, ...children)` 生成站内链接并自动带 `baseURL` 路径；`navigate(to, { replace? })` 编程式跳转；客户端自动拦截同源站内 `<a>` 点击（History API + `popstate`）。
+  - 路由：`router(routes, sharedProps?)` 支持 `:param` 与 `*` 通配；路由组件接收 `{ params, query, path, search, ...sharedProps }`。`link(to, props?, render?)` 与元素标签同样使用闭包/单文本子节点并自动带 `baseURL` 路径；`navigate(to, { replace? })` 编程式跳转；客户端自动拦截同源站内 `<a>` 点击（History API + `popstate`）。
   - 手动入口：`createRoot(target).render(App, props?)` / `.hydrate(...)` / `.unmount()`、`mount(App, target, props?)`、`hydrate(App, target, props?)`；HTML 壳自动调用 `start(App)`。
 - **同构 SSR + 水合**：`ctx.page` 在 Boa 中执行同一份 `frontend/` 源码并输出首屏 HTML（组件边界注释标记）与 Hook 状态；浏览器加载同一份源码（原生 ESM + import map）复用服务端 DOM 并恢复状态，结构不匹配时自动回退为客户端挂载。SSR 不执行 `effect`/`useEffect`。
 - **编译与资源**：站点加载（含热重载、`tessera check`）时自动扫描 `frontend/**/*.js`，校验 ESM 语法与导入图；相对导入必须写 `.js` 后缀，裸导入仅支持 `"tessera"`，符号链接/越界路径被拒绝。`frontend/index.css` 若存在会作为全局样式自动注入。
