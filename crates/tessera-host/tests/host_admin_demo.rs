@@ -845,9 +845,87 @@ async fn demo_admin_site_api_rejects_self_and_honors_flags() {
     assert_eq!(updated_json["ok"], json!(true));
     let new_revision = updated_json["data"]["revision"]
         .as_str()
-        .expect("new revision");
+        .expect("new revision")
+        .to_string();
     assert_eq!(new_revision.len(), 64);
     assert_ne!(new_revision, initial_revision);
+
+    let advanced_reply = get(
+        &app,
+        ADMIN_HOST,
+        "/api/site?site_id=managed",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(advanced_reply.status, StatusCode::OK);
+    let advanced_json = advanced_reply.json();
+    assert!(advanced_json["data"]["draft"]["databases"].is_object());
+    assert!(advanced_json["data"]["draft"]["certificates"].is_object());
+    assert!(advanced_json["data"]["draft"]["wasm"].is_null());
+    let mut advanced_draft = advanced_json["data"]["draft"].clone();
+    advanced_draft["domains"][0]["certificate"] = json!("web");
+    advanced_draft["certificates"] = json!({
+        "web": {
+            "challenge": "http-01",
+            "zone": null,
+            "extra_domains": [],
+            "dns": null,
+            "deploy": { "driver": "local" },
+        }
+    });
+    advanced_draft["databases"] = json!({
+        "main": {
+            "driver": "sqlite",
+            "dsn": "sqlite://managed.db",
+            "read_dsns": [],
+            "default": true,
+            "max_open_conns": 10,
+            "max_idle_conns": 5,
+            "conn_max_lifetime": "30m",
+            "conn_max_idle_time": "5m",
+        }
+    });
+    let advanced_update = post_json(
+        &app,
+        ADMIN_HOST,
+        "/api/site/config",
+        &headers,
+        &json!({
+            "site_id": "managed",
+            "draft": advanced_draft,
+            "expected_revision": new_revision,
+        }),
+    )
+    .await;
+    assert_eq!(
+        advanced_update.status,
+        StatusCode::OK,
+        "body={}",
+        advanced_update.text()
+    );
+    let advanced_after = get(
+        &app,
+        ADMIN_HOST,
+        "/api/site?site_id=managed",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    let advanced_after_json = advanced_after.json();
+    let config_toml = advanced_after_json["data"]["config_toml"]
+        .as_str()
+        .expect("config_toml");
+    assert!(
+        config_toml.contains("[certificates.web]") && config_toml.contains("[databases.main]"),
+        "advanced config sections should be saved: {config_toml}"
+    );
+    assert_eq!(
+        advanced_after_json["data"]["draft"]["certificates"]["web"]["challenge"],
+        json!("http-01")
+    );
+    assert_eq!(
+        advanced_after_json["data"]["draft"]["databases"]["main"]["dsn"],
+        json!("sqlite://managed.db")
+    );
 
     host.shutdown();
 }
@@ -929,8 +1007,11 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
         assert!(html.contains(asset), "index page missing {asset}: {html}");
     }
     assert!(
-        html.contains("/assets/admin.css?v=8") && html.contains("/assets/sites.js?v=8"),
-        "index page must cache-bust updated admin.css and sites.js: {html}"
+        html.contains("/assets/admin.css?v=12")
+            && html.contains("/assets/sites.js?v=10")
+            && html.contains("/assets/files.js?v=10")
+            && html.contains("/assets/admin.js?v=9"),
+        "index page must cache-bust updated admin assets: {html}"
     );
     assert_no_inline_scripts(&html);
     assert!(
@@ -958,6 +1039,19 @@ async fn admin_ui_pages_and_assets_are_served_without_inline_script() {
         "host / path / certificate",
         "path: path",
         "path !== \"/\"",
+        "sites-panel",
+        "metric-bar",
+        "copyText",
+        "list-search-input",
+        "createCertificatesEditor",
+        "createDatabasesEditor",
+        "createWasmEditor",
+        "extra_domains",
+        "listener_id",
+        "conn_max_lifetime",
+        "schedule_interval",
+        "shared_kv",
+        "site:public",
     ] {
         assert!(
             sites_source.contains(needle),
@@ -1050,6 +1144,13 @@ async fn admin_file_manager_assets_cover_upload_contract() {
         "512 * 1024",
         "file.slice",
         "btoa",
+        "tree-children",
+        "code-gutter",
+        "code-highlight",
+        "find-bar",
+        "highlightCode",
+        "editor-tab",
+        "Ctrl+S",
     ] {
         assert!(
             files_source.contains(needle),

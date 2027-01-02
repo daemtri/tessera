@@ -8,10 +8,16 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, OpenOptions};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tessera_config::{DomainConfig, SiteConfig, SiteEntryKind, parse_site_config};
+use tessera_config::{
+    CertificateChallenge, DeployConfig, DomainConfig, SharedKvEvictionPolicy, SiteConfig,
+    SiteEntryKind, WasmMountSource, parse_site_config,
+};
 use tessera_js::sites::SitesError;
 
-use super::config::{DomainDraft, SiteDraft, draft_to_toml, revision_of_toml};
+use super::config::{
+    CertificateDraft, DatabaseDraft, DeployDraft, DnsDraft, DomainDraft, SharedKvDraft, SiteDraft,
+    WasmDraft, WasmFsDraft, WasmMountDraft, draft_to_toml, revision_of_toml,
+};
 use super::policy::{
     MAX_PATH_BYTES, MAX_PATH_SEGMENTS, is_editable_file, is_valid_segment, validate_site_file_path,
     validate_site_id,
@@ -125,21 +131,7 @@ impl SitesWorkspace {
             .get("runtime_timeout")
             .and_then(|value| value.as_str())
             .map(str::to_string);
-        let draft = SiteDraft {
-            base_url: config.base_url,
-            default: config.default,
-            runtime_timeout,
-            domains: config
-                .domains
-                .iter()
-                .map(|domain| DomainDraft {
-                    host: domain.host.clone(),
-                    path: Some(domain.path.clone()),
-                    certificate: domain.certificate.clone(),
-                })
-                .collect(),
-            settings: config.settings,
-        };
+        let draft = draft_from_config(config, &raw_toml, runtime_timeout);
         let draft = serde_json::to_value(&draft)
             .map_err(|_| SitesError::new("io_error", "无法序列化站点草稿"))?;
         Ok(json!({
@@ -1039,6 +1031,191 @@ fn entry_kind_str(kind: SiteEntryKind) -> &'static str {
     }
 }
 
+fn non_empty_secret(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn raw_str_at(root: &toml::Value, keys: &[&str]) -> Option<String> {
+    let mut value = root;
+    for key in keys {
+        value = value.as_table()?.get(*key)?;
+    }
+    value.as_str().map(str::to_string)
+}
+
+fn raw_u64_at(root: &toml::Value, keys: &[&str]) -> Option<u64> {
+    let mut value = root;
+    for key in keys {
+        value = value.as_table()?.get(*key)?;
+    }
+    value
+        .as_integer()
+        .and_then(|number| u64::try_from(number).ok())
+}
+
+fn draft_from_config(
+    config: SiteConfig,
+    raw_toml: &toml::Value,
+    runtime_timeout: Option<String>,
+) -> SiteDraft {
+    let certificates = config
+        .certificates
+        .iter()
+        .map(|(name, certificate)| {
+            let (zone, dns) = match &certificate.challenge {
+                CertificateChallenge::Dns01 { zone, dns } => (
+                    Some(zone.clone()),
+                    Some(DnsDraft {
+                        dns_type: Some(dns.provider.clone()),
+                        access_key_id: non_empty_secret(&dns.access_key_id),
+                        access_key_secret: non_empty_secret(&dns.access_key_secret),
+                        secret_id: non_empty_secret(&dns.secret_id),
+                        secret_key: non_empty_secret(&dns.secret_key),
+                        endpoint: dns.endpoint.clone(),
+                        ttl: Some(dns.ttl),
+                    }),
+                ),
+                CertificateChallenge::Http01 | CertificateChallenge::TlsAlpn01 => (None, None),
+            };
+            let deploy = match &certificate.deploy {
+                DeployConfig::Local => DeployDraft {
+                    driver: Some("local".to_string()),
+                    listener_id: None,
+                    region: None,
+                    default: None,
+                    access_key_id: None,
+                    access_key_secret: None,
+                },
+                DeployConfig::AliyunAlb {
+                    listener_id,
+                    region,
+                    default,
+                    access_key_id,
+                    access_key_secret,
+                } => DeployDraft {
+                    driver: Some("aliyun-alb".to_string()),
+                    listener_id: Some(listener_id.clone()),
+                    region: Some(region.clone()),
+                    default: Some(*default),
+                    access_key_id: non_empty_secret(access_key_id),
+                    access_key_secret: non_empty_secret(access_key_secret),
+                },
+            };
+            (
+                name.clone(),
+                CertificateDraft {
+                    challenge: Some(certificate.challenge.method().to_string()),
+                    zone,
+                    extra_domains: certificate.extra_domains.clone(),
+                    dns,
+                    deploy: Some(deploy),
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let databases = config
+        .databases
+        .iter()
+        .map(|(name, database)| {
+            let conn_max_lifetime =
+                raw_str_at(raw_toml, &["databases", name.as_str(), "conn_max_lifetime"]);
+            let conn_max_idle_time = raw_str_at(
+                raw_toml,
+                &["databases", name.as_str(), "conn_max_idle_time"],
+            );
+            (
+                name.clone(),
+                DatabaseDraft {
+                    driver: Some(database.driver.clone()),
+                    dsn: Some(database.dsn.clone()),
+                    read_dsns: database.read_dsns.clone(),
+                    default: Some(database.default),
+                    max_open_conns: Some(database.max_open_conns),
+                    max_idle_conns: Some(database.max_idle_conns),
+                    conn_max_lifetime,
+                    conn_max_idle_time,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let wasm = config.wasm.as_ref().map(|wasm| {
+        let schedule_interval = raw_str_at(raw_toml, &["wasm", "schedule_interval"]);
+        let mounts = wasm
+            .mounts
+            .iter()
+            .map(|mount| WasmMountDraft {
+                guest: Some(mount.guest.clone()),
+                path: Some(format!(
+                    "{}{}",
+                    match mount.source {
+                        WasmMountSource::Site => "site:",
+                        WasmMountSource::Data => "data:",
+                    },
+                    mount.path.to_string_lossy().replace('\\', "/")
+                )),
+                writable: mount.writable,
+            })
+            .collect::<Vec<_>>();
+        let shared_kv = wasm.shared_kv.as_ref().map(|kv| {
+            let default_ttl = raw_str_at(raw_toml, &["wasm", "shared_kv", "default_ttl"]);
+            SharedKvDraft {
+                max_entries: kv.max_entries,
+                max_bytes: kv.max_bytes,
+                eviction: Some(
+                    match kv.eviction {
+                        SharedKvEvictionPolicy::Lru => "lru",
+                        SharedKvEvictionPolicy::TinyLfu => "tiny-lfu",
+                    }
+                    .to_string(),
+                ),
+                default_ttl,
+                max_key_bytes: kv.max_key_bytes,
+                max_value_bytes: kv.max_value_bytes,
+            }
+        });
+        WasmDraft {
+            max_memory_bytes: raw_u64_at(raw_toml, &["wasm", "max_memory_bytes"]),
+            fuel: wasm.fuel,
+            schedule_interval,
+            workers: raw_u64_at(raw_toml, &["wasm", "workers"])
+                .and_then(|value| u32::try_from(value).ok()),
+            env: wasm.env.clone(),
+            fs: if mounts.is_empty() {
+                None
+            } else {
+                Some(WasmFsDraft { mounts })
+            },
+            shared_kv,
+        }
+    });
+
+    SiteDraft {
+        base_url: config.base_url,
+        default: config.default,
+        runtime_timeout,
+        domains: config
+            .domains
+            .iter()
+            .map(|domain| DomainDraft {
+                host: domain.host.clone(),
+                path: Some(domain.path.clone()),
+                certificate: domain.certificate.clone(),
+            })
+            .collect(),
+        settings: config.settings,
+        certificates: Some(certificates),
+        databases: Some(databases),
+        wasm,
+    }
+}
+
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
@@ -1099,6 +1276,9 @@ mod tests {
                     )
                 })
                 .collect(),
+            certificates: None,
+            databases: None,
+            wasm: None,
         }
     }
 
@@ -1145,6 +1325,9 @@ mod tests {
                 })
                 .collect(),
             settings: serde_json::Map::new(),
+            certificates: None,
+            databases: None,
+            wasm: None,
         }
     }
 
@@ -1224,7 +1407,10 @@ mod tests {
                 .unwrap()
                 .contains("[databases.main]")
         );
-        assert!(get["draft"].get("databases").is_none());
+        assert_eq!(get["draft"]["databases"]["main"]["driver"], "sqlite");
+        assert_eq!(get["draft"]["databases"]["main"]["dsn"], "sqlite://a.db");
+        assert!(get["draft"]["certificates"].as_object().unwrap().is_empty());
+        assert!(get["draft"]["wasm"].is_null());
         assert!(get.get("databases").is_none());
 
         let files = workspace.files_list("a").unwrap();
@@ -1545,6 +1731,9 @@ title = "before"
             ],
             settings: serde_json::from_value(json!({"title": "after", "nested": {"n": 1}}))
                 .unwrap(),
+            certificates: None,
+            databases: None,
+            wasm: None,
         };
         let updated = workspace
             .sites_update_config("app", update, &old_revision)
@@ -1598,6 +1787,315 @@ title = "before"
             std::fs::read(site_dir.join("site.toml")).unwrap(),
             config_toml.as_bytes()
         );
+    }
+
+    #[test]
+    fn draft_round_trips_certificates_databases_and_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        write_site_toml(
+            &sites_root,
+            "full",
+            r#"base_url = "https://full.example.com"
+default = false
+runtime_timeout = "2s"
+
+[[domains]]
+host = "full.example.com"
+certificate = "web"
+
+[[domains]]
+host = "api.example.com"
+certificate = "api"
+
+[certificates.web]
+challenge = "dns-01"
+zone = "example.com"
+extra_domains = ["static.example.com"]
+
+[certificates.web.dns]
+type = "aliyun"
+access_key_id = "dns-id"
+access_key_secret = "dns-secret"
+endpoint = "https://alidns.example.com"
+ttl = 900
+
+[certificates.web.deploy]
+driver = "aliyun-alb"
+listener_id = "lsn-123"
+region = "cn-hangzhou"
+default = true
+access_key_id = "alb-id"
+access_key_secret = "alb-secret"
+
+[certificates.api]
+challenge = "http-01"
+
+[certificates.api.deploy]
+driver = "local"
+
+[databases.main]
+driver = "postgres"
+dsn = "postgres://main"
+read_dsns = ["postgres://read1", "postgres://read2"]
+default = true
+max_open_conns = 20
+max_idle_conns = 4
+conn_max_lifetime = "15m"
+conn_max_idle_time = "90s"
+
+[databases.cache]
+driver = "sqlite"
+dsn = "sqlite://cache.db"
+
+[settings]
+title = "full"
+"#,
+        );
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+        let get = workspace.sites_get("full").unwrap();
+        let draft_json = get["draft"].clone();
+
+        assert_eq!(draft_json["certificates"]["web"]["challenge"], "dns-01");
+        assert_eq!(draft_json["certificates"]["web"]["zone"], "example.com");
+        assert_eq!(
+            draft_json["certificates"]["web"]["extra_domains"][0],
+            "static.example.com"
+        );
+        assert_eq!(draft_json["certificates"]["web"]["dns"]["type"], "aliyun");
+        assert_eq!(
+            draft_json["certificates"]["web"]["dns"]["access_key_secret"],
+            "dns-secret"
+        );
+        assert_eq!(draft_json["certificates"]["web"]["dns"]["ttl"], 900);
+        assert_eq!(
+            draft_json["certificates"]["web"]["deploy"]["driver"],
+            "aliyun-alb"
+        );
+        assert_eq!(
+            draft_json["certificates"]["web"]["deploy"]["listener_id"],
+            "lsn-123"
+        );
+        assert_eq!(
+            draft_json["certificates"]["web"]["deploy"]["access_key_secret"],
+            "alb-secret"
+        );
+        assert_eq!(draft_json["certificates"]["api"]["challenge"], "http-01");
+        assert!(draft_json["certificates"]["api"]["zone"].is_null());
+        assert!(draft_json["certificates"]["api"]["dns"].is_null());
+        assert_eq!(
+            draft_json["certificates"]["api"]["deploy"]["driver"],
+            "local"
+        );
+        assert_eq!(
+            draft_json["databases"]["main"]["read_dsns"][1],
+            "postgres://read2"
+        );
+        assert_eq!(draft_json["databases"]["main"]["max_open_conns"], 20);
+        assert_eq!(draft_json["databases"]["main"]["max_idle_conns"], 4);
+        assert_eq!(draft_json["databases"]["main"]["conn_max_lifetime"], "15m");
+        assert_eq!(draft_json["databases"]["main"]["conn_max_idle_time"], "90s");
+        assert_eq!(draft_json["databases"]["cache"]["driver"], "sqlite");
+        assert!(draft_json["wasm"].is_null());
+
+        let mut edited = draft_json;
+        edited["certificates"]["web"]["extra_domains"] = json!(["cdn.example.com"]);
+        edited["certificates"]["web"]["dns"]["ttl"] = json!(1200);
+        edited["certificates"]["web"]["deploy"]["listener_id"] = json!("lsn-999");
+        edited["certificates"]["web"]["deploy"]["access_key_secret"] = json!("new-alb-secret");
+        edited["databases"]["main"]["driver"] = json!("mysql");
+        edited["databases"]["main"]["dsn"] = json!("mysql://main2");
+        edited["databases"]["main"]["read_dsns"] = json!(["mysql://read"]);
+        edited["databases"]["main"]["max_open_conns"] = json!(30);
+        edited["databases"]["main"]["max_idle_conns"] = json!(6);
+        edited["databases"]["main"]["conn_max_lifetime"] = json!("1h");
+        edited["databases"]["main"]["conn_max_idle_time"] = json!("2m");
+        edited["settings"]["nested"] = json!({"ok": true});
+
+        let update: SiteDraft = serde_json::from_value(edited).unwrap();
+        let revision = get["revision"].as_str().unwrap();
+        workspace
+            .sites_update_config("full", update, revision)
+            .unwrap();
+
+        let config_toml = std::fs::read_to_string(sites_root.join("full/site.toml")).unwrap();
+        assert!(config_toml.contains("[certificates.web]"), "{config_toml}");
+        assert!(config_toml.contains("[databases.main]"), "{config_toml}");
+        let loaded = load_site_config(&sites_root.join("full")).unwrap();
+        assert_eq!(loaded.config.certificates.len(), 2);
+        assert_eq!(
+            loaded.config.certificates["web"].extra_domains,
+            ["cdn.example.com"]
+        );
+        match &loaded.config.certificates["web"].challenge {
+            tessera_config::CertificateChallenge::Dns01 { zone, dns } => {
+                assert_eq!(zone, "example.com");
+                assert_eq!(dns.provider, "aliyun");
+                assert_eq!(dns.access_key_id, "dns-id");
+                assert_eq!(dns.access_key_secret, "dns-secret");
+                assert_eq!(dns.endpoint.as_deref(), Some("https://alidns.example.com"));
+                assert_eq!(dns.ttl, 1200);
+            }
+            other => panic!("expected dns-01 challenge, got {other:?}"),
+        }
+        match &loaded.config.certificates["web"].deploy {
+            tessera_config::DeployConfig::AliyunAlb {
+                listener_id,
+                region,
+                default,
+                access_key_id,
+                access_key_secret,
+            } => {
+                assert_eq!(listener_id, "lsn-999");
+                assert_eq!(region, "cn-hangzhou");
+                assert!(*default);
+                assert_eq!(access_key_id, "alb-id");
+                assert_eq!(access_key_secret, "new-alb-secret");
+            }
+            other => panic!("expected aliyun-alb deploy, got {other:?}"),
+        }
+        assert!(matches!(
+            loaded.config.certificates["api"].challenge,
+            tessera_config::CertificateChallenge::Http01
+        ));
+        assert!(matches!(
+            loaded.config.certificates["api"].deploy,
+            tessera_config::DeployConfig::Local
+        ));
+
+        let main_db = &loaded.config.databases["main"];
+        assert_eq!(main_db.driver, "mysql");
+        assert_eq!(main_db.dsn, "mysql://main2");
+        assert_eq!(main_db.read_dsns, ["mysql://read"]);
+        assert!(main_db.default);
+        assert_eq!(main_db.max_open_conns, 30);
+        assert_eq!(main_db.max_idle_conns, 6);
+        assert_eq!(
+            main_db.conn_max_lifetime,
+            std::time::Duration::from_secs(3600)
+        );
+        assert_eq!(
+            main_db.conn_max_idle_time,
+            std::time::Duration::from_secs(120)
+        );
+        assert!(!loaded.config.databases["cache"].default);
+        assert_eq!(loaded.config.settings["title"], "full");
+        assert_eq!(loaded.config.settings["nested"]["ok"], true);
+    }
+
+    #[test]
+    fn draft_round_trips_wasm_runtime_config() {
+        let root = tempfile::tempdir().unwrap();
+        let sites_root = root.path().join("sites");
+        let data_dir = root.path().join("data");
+        let site_dir = sites_root.join("edge");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(
+            site_dir.join("site.toml"),
+            r#"base_url = "https://edge.example.com"
+[[domains]]
+host = "edge.example.com"
+
+[wasm]
+max_memory_bytes = 1048576
+fuel = 500000
+schedule_interval = "5m"
+workers = 2
+
+[wasm.env]
+APP_ENV = "production"
+
+[wasm.fs]
+mounts = [
+  { guest = "/public", path = "site:public", writable = false },
+  { guest = "/data", path = "data:cache", writable = true },
+]
+
+[wasm.shared_kv]
+max_entries = 100
+max_bytes = 4096
+eviction = "tiny-lfu"
+default_ttl = "2m"
+max_key_bytes = 32
+max_value_bytes = 512
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            site_dir.join("index.wasm"),
+            &include_bytes!("../../../tessera-wasm/tests/fixtures/wasi_scheduler_guest.wasm")[..],
+        )
+        .unwrap();
+        let workspace = SitesWorkspace::new(sites_root.clone(), data_dir);
+        let get = workspace.sites_get("edge").unwrap();
+        assert_eq!(get["entry_kind"], "wasm");
+        let draft_json = get["draft"].clone();
+
+        assert_eq!(draft_json["wasm"]["max_memory_bytes"], 1048576);
+        assert_eq!(draft_json["wasm"]["fuel"], 500000);
+        assert_eq!(draft_json["wasm"]["schedule_interval"], "5m");
+        assert_eq!(draft_json["wasm"]["workers"], 2);
+        assert_eq!(draft_json["wasm"]["env"]["APP_ENV"], "production");
+        assert_eq!(draft_json["wasm"]["fs"]["mounts"][0]["guest"], "/public");
+        assert_eq!(draft_json["wasm"]["fs"]["mounts"][0]["path"], "site:public");
+        assert_eq!(draft_json["wasm"]["fs"]["mounts"][0]["writable"], false);
+        assert_eq!(draft_json["wasm"]["fs"]["mounts"][1]["path"], "data:cache");
+        assert_eq!(draft_json["wasm"]["fs"]["mounts"][1]["writable"], true);
+        assert_eq!(draft_json["wasm"]["shared_kv"]["max_entries"], 100);
+        assert_eq!(draft_json["wasm"]["shared_kv"]["eviction"], "tiny-lfu");
+        assert_eq!(draft_json["wasm"]["shared_kv"]["default_ttl"], "2m");
+        assert_eq!(draft_json["wasm"]["shared_kv"]["max_key_bytes"], 32);
+        assert_eq!(draft_json["wasm"]["shared_kv"]["max_value_bytes"], 512);
+
+        let mut edited = draft_json;
+        edited["wasm"]["max_memory_bytes"] = json!(2097152);
+        edited["wasm"]["fuel"] = json!(750000);
+        edited["wasm"]["schedule_interval"] = json!("10m");
+        edited["wasm"]["workers"] = json!(4);
+        edited["wasm"]["env"]["APP_MODE"] = json!("test");
+        edited["wasm"]["fs"]["mounts"][1]["path"] = json!("data:tmp");
+        edited["wasm"]["fs"]["mounts"][1]["writable"] = json!(false);
+        edited["wasm"]["shared_kv"]["max_entries"] = json!(200);
+        edited["wasm"]["shared_kv"]["max_bytes"] = json!(8192);
+        edited["wasm"]["shared_kv"]["eviction"] = json!("lru");
+        edited["wasm"]["shared_kv"]["default_ttl"] = json!("5m");
+        edited["wasm"]["shared_kv"]["max_key_bytes"] = json!(64);
+        edited["wasm"]["shared_kv"]["max_value_bytes"] = json!(1024);
+
+        let update: SiteDraft = serde_json::from_value(edited).unwrap();
+        let revision = get["revision"].as_str().unwrap();
+        workspace
+            .sites_update_config("edge", update, revision)
+            .unwrap();
+
+        let loaded = load_site_config(&site_dir).unwrap();
+        let wasm = loaded.config.wasm.expect("wasm config");
+        assert_eq!(wasm.max_memory_bytes, 2097152);
+        assert_eq!(wasm.fuel, Some(750000));
+        assert_eq!(
+            wasm.schedule_interval,
+            Some(std::time::Duration::from_secs(600))
+        );
+        assert_eq!(wasm.workers, 4);
+        assert_eq!(wasm.env["APP_ENV"], "production");
+        assert_eq!(wasm.env["APP_MODE"], "test");
+        assert_eq!(wasm.mounts.len(), 2);
+        assert_eq!(wasm.mounts[0].guest, "/public");
+        assert_eq!(wasm.mounts[0].source, WasmMountSource::Site);
+        assert_eq!(wasm.mounts[0].path, Path::new("public"));
+        assert!(!wasm.mounts[0].writable);
+        assert_eq!(wasm.mounts[1].guest, "/data");
+        assert_eq!(wasm.mounts[1].source, WasmMountSource::Data);
+        assert_eq!(wasm.mounts[1].path, Path::new("tmp"));
+        assert!(!wasm.mounts[1].writable);
+        let kv = wasm.shared_kv.expect("shared_kv config");
+        assert_eq!(kv.max_entries, Some(200));
+        assert_eq!(kv.max_bytes, Some(8192));
+        assert_eq!(kv.eviction, SharedKvEvictionPolicy::Lru);
+        assert_eq!(kv.default_ttl, Some(std::time::Duration::from_secs(300)));
+        assert_eq!(kv.max_key_bytes, Some(64));
+        assert_eq!(kv.max_value_bytes, Some(1024));
     }
 
     #[test]
@@ -2272,6 +2770,9 @@ driver = "local"
                         certificate: None,
                     }],
                     settings: serde_json::from_value(json!({ "title": title })).unwrap(),
+                    certificates: None,
+                    databases: None,
+                    wasm: None,
                 };
                 workspace.sites_update_config("app", draft, &revision)
             }));

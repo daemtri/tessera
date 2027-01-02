@@ -4,6 +4,7 @@
   var appRoot = document.getElementById("app");
   var viewRoot = null;
   var sitesLink = null;
+  var siteContext = null;
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -52,6 +53,29 @@
     );
   }
 
+  function brandIcon() {
+    var mark = el("span", "brand-mark");
+    mark.setAttribute("aria-hidden", "true");
+    mark.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+      '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/>' +
+      '<rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/>' +
+      '<rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>' +
+      '<path d="M13.5 17h7M17 13.5v7"/>' +
+      "</svg>";
+    return mark;
+  }
+
+  function svgIcon(className, markup) {
+    var span = el("span", "icon" + (className ? " " + className : ""));
+    span.setAttribute("aria-hidden", "true");
+    span.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+      markup +
+      "</svg>";
+    return span;
+  }
+
   function ensureShell() {
     if (viewRoot) {
       return viewRoot;
@@ -63,27 +87,54 @@
     var sidebar = el("aside", "topbar");
     var brand = el("a", "brand");
     brand.href = "#/sites";
-    brand.appendChild(el("span", "brand-mark", "T"));
+    brand.appendChild(brandIcon());
     var wordmark = el("span", "brand-wordmark");
     wordmark.appendChild(el("span", "brand-name", "Tessera"));
     wordmark.appendChild(el("span", "brand-sub", "站点管理后台"));
     brand.appendChild(wordmark);
 
+    var navGroup = el("div", "rail-group");
+    navGroup.appendChild(el("p", "rail-label", "工作区"));
     var nav = el("nav", "nav");
     sitesLink = el("a", "nav-link");
     sitesLink.href = "#/sites";
+    sitesLink.appendChild(
+      svgIcon(
+        "nav-icon",
+        '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M7 14h4"/>'
+      )
+    );
     sitesLink.appendChild(el("span", "nav-label", "站点列表"));
     nav.appendChild(sitesLink);
+    navGroup.appendChild(nav);
+
+    siteContext = el("div", "sidebar-context");
+    siteContext.hidden = true;
 
     var railFooter = el("div", "rail-footer");
-    railFooter.appendChild(el("p", "rail-tag", "控制台"));
-    var logoutButton = el("button", "secondary rail-logout", "退出登录");
+    var accountCard = el("div", "account-card");
+    var avatar = el("span", "account-avatar", "A");
+    avatar.setAttribute("aria-hidden", "true");
+    var accountText = el("span", "account-text", "已登录 · 管理员");
+    var logoutButton = el("button", "rail-logout", "");
     logoutButton.type = "button";
+    logoutButton.title = "退出登录";
+    logoutButton.appendChild(
+      svgIcon(
+        "logout-icon",
+        '<path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M15 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/>'
+      )
+    );
+    logoutButton.appendChild(el("span", null, "退出登录"));
     logoutButton.addEventListener("click", logout);
-    railFooter.appendChild(logoutButton);
+    accountCard.appendChild(avatar);
+    accountCard.appendChild(accountText);
+    accountCard.appendChild(logoutButton);
+    railFooter.appendChild(accountCard);
 
     sidebar.appendChild(brand);
-    sidebar.appendChild(nav);
+    sidebar.appendChild(navGroup);
+    sidebar.appendChild(siteContext);
     sidebar.appendChild(railFooter);
 
     var main = el("main", "content");
@@ -96,12 +147,37 @@
     return viewRoot;
   }
 
-  function updateNav() {
+  function updateNav(route) {
     if (!sitesLink) {
       return;
     }
-    sitesLink.className = "nav-link active";
-    sitesLink.setAttribute("aria-current", "page");
+    var onSites = route.name === "sites";
+    sitesLink.className = "nav-link" + (onSites ? " active" : "");
+    if (onSites) {
+      sitesLink.setAttribute("aria-current", "page");
+    } else {
+      sitesLink.removeAttribute("aria-current");
+    }
+    siteContext.textContent = "";
+    if (!route.id) {
+      siteContext.hidden = true;
+      return;
+    }
+    siteContext.hidden = false;
+    siteContext.appendChild(el("p", "rail-label", "当前站点"));
+    var siteCard = el("div", "sidebar-site-card");
+    siteCard.appendChild(el("span", "sidebar-site-dot"));
+    siteCard.appendChild(el("span", "sidebar-site-id mono", route.id));
+    siteContext.appendChild(siteCard);
+    var links = el("div", "sidebar-site-links");
+    var encoded = encodeURIComponent(route.id);
+    var configLink = el("a", "sidebar-site-link" + (route.name === "config" ? " active" : ""), "站点配置");
+    configLink.href = "#/sites/" + encoded + "/config";
+    var filesLink = el("a", "sidebar-site-link" + (route.name === "files" ? " active" : ""), "源码管理");
+    filesLink.href = "#/sites/" + encoded + "/files";
+    links.appendChild(configLink);
+    links.appendChild(filesLink);
+    siteContext.appendChild(links);
   }
 
   function render() {
@@ -111,7 +187,9 @@
     var route = parseRoute(window.location.hash);
     var view = ensureShell();
     view.textContent = "";
-    updateNav();
+    view.className = "content" + (route.name === "files" ? " view-files" : "");
+    document.body.classList.toggle("route-files", route.name === "files");
+    updateNav(route);
 
     if (route.name === "config") {
       if (window.TesseraAdminSites && typeof window.TesseraAdminSites.renderConfig === "function") {
