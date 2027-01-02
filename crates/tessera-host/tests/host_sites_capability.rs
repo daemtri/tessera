@@ -45,6 +45,8 @@ fn host_config(
         watch_debounce: Duration::from_millis(50),
         capabilities,
         acme_challenges: None,
+        https_listen: None,
+        tls_alpn_challenges: None,
     }
 }
 

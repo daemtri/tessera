@@ -27,10 +27,16 @@ pub trait AcmeChallengeLookup: Send + Sync + std::fmt::Debug {
     fn lookup(&self, token: &str) -> Option<String>;
 }
 
+/// Read-only lookup for active ACME TLS-ALPN-01 challenge digests.
+pub trait TlsAlpnChallengeLookup: Send + Sync + std::fmt::Debug {
+    fn lookup(&self, domain: &str) -> Option<[u8; 32]>;
+}
+
 /// Host-level configuration assembled from `config.toml` and CLI overrides.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub listen: SocketAddr,
+    pub https_listen: Option<SocketAddr>,
     pub base_url: Option<String>,
     pub sites_root: PathBuf,
     pub data_dir: PathBuf,
@@ -39,6 +45,7 @@ pub struct HostConfig {
     pub watch_debounce: Duration,
     pub capabilities: CapabilitiesConfig,
     pub acme_challenges: Option<Arc<dyn AcmeChallengeLookup>>,
+    pub tls_alpn_challenges: Option<Arc<dyn TlsAlpnChallengeLookup>>,
 }
 
 /// Errors returned while building or running the host.
@@ -118,6 +125,32 @@ impl Host {
             tracing::info!(listen = %addr, "tessera host listening");
         }
 
+        let https_listener = match self.config.https_listen {
+            Some(addr) => {
+                let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
+                    HostError::Bind(format!("failed to bind https {addr}: {err}"))
+                })?;
+                if let Ok(actual) = listener.local_addr() {
+                    tracing::info!(listen = %actual, "tessera https listening");
+                }
+                let tls_config = tls::build_tls_server_config(
+                    self.registry.clone(),
+                    self.config.tls_alpn_challenges.clone(),
+                )
+                .map_err(HostError::Config)?;
+                Some((listener, tokio_rustls::TlsAcceptor::from(tls_config)))
+            }
+            None => None,
+        };
+        let (https_shutdown_tx, https_shutdown_rx) = tokio::sync::watch::channel(false);
+        let https_task = https_listener.map(|(listener, acceptor)| {
+            let router = self.router();
+            let rx = https_shutdown_rx;
+            tokio::spawn(async move {
+                tls::serve_https(listener, acceptor, router, rx).await;
+            })
+        });
+
         let notify = Arc::new(tokio::sync::Notify::new());
         let notify_graceful = notify.clone();
         let graceful = async move {
@@ -137,8 +170,10 @@ impl Host {
         let watcher = self.watcher.clone();
         let cleanup_registry = registry.clone();
         let cleanup_watcher = watcher.clone();
+        let cleanup_https = https_shutdown_tx.clone();
         let cleanup = async move {
             notify.notified().await;
+            let _ = cleanup_https.send(true);
             cleanup_registry.shutdown();
             stop_watcher(&cleanup_watcher);
         };
@@ -169,6 +204,17 @@ impl Host {
 
         // Idempotent cleanup; also covers the server ending without a signal
         // and guarantees everything is stopped before serve returns.
+        let _ = https_shutdown_tx.send(true);
+        if let Some(mut handle) = https_task {
+            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(error = %err, "https task failed"),
+                Err(_) => {
+                    handle.abort();
+                    tracing::warn!("https shutdown timed out; aborting");
+                }
+            }
+        }
         registry.shutdown();
         stop_watcher(&watcher);
         result.map_err(|err| HostError::Io(format!("server error: {err}")))
@@ -211,6 +257,8 @@ mod tests {
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
             acme_challenges: None,
+            https_listen: None,
+            tls_alpn_challenges: None,
         })
         .unwrap();
         assert!(host.watcher.lock().unwrap().is_some());
@@ -253,6 +301,8 @@ mod tests {
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
             acme_challenges: None,
+            https_listen: None,
+            tls_alpn_challenges: None,
         })
         .unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -312,6 +362,8 @@ mod tests {
             watch_debounce: Duration::from_millis(50),
             capabilities: Default::default(),
             acme_challenges: None,
+            https_listen: None,
+            tls_alpn_challenges: None,
         })
         .unwrap();
         let registry = host.registry.clone();

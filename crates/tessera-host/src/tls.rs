@@ -1,10 +1,26 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use axum::Router;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls_pki_types::CertificateDer;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+
+use crate::TlsAlpnChallengeLookup;
+use crate::registry::SiteRegistry;
+use crate::router::normalize_host;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -91,6 +107,154 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Option<Arc<Certified
     let provider = rustls::crypto::ring::default_provider();
     let certified = CertifiedKey::from_der(certs, key, &provider).ok()?;
     Some(Arc::new(certified))
+}
+
+struct AcmeTlsResolver {
+    registry: Arc<SiteRegistry>,
+    tls_alpn_challenges: Option<Arc<dyn TlsAlpnChallengeLookup>>,
+    local_cache: LocalCertCache,
+}
+
+impl fmt::Debug for AcmeTlsResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcmeTlsResolver")
+            .field("has_tls_alpn", &self.tls_alpn_challenges.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolvesServerCert for AcmeTlsResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let domain = normalize_host(client_hello.server_name()?);
+        if domain.is_empty() {
+            return None;
+        }
+        let offers_acme = client_hello.alpn().is_some_and(|mut protocols| {
+            protocols.any(|protocol| protocol == b"acme-tls/1")
+        });
+        if offers_acme {
+            let lookup = self.tls_alpn_challenges.as_ref()?;
+            let digest = lookup.lookup(&domain)?;
+            return build_acme_challenge_key(&domain, &digest).ok();
+        }
+        let dir = self.registry.local_certificate_dir_for(&domain)?;
+        self.local_cache.load(&dir)
+    }
+}
+
+fn build_acme_challenge_key(
+    domain: &str,
+    digest: &[u8; 32],
+) -> Result<Arc<CertifiedKey>, String> {
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|err| err.to_string())?;
+    let mut params = rcgen::CertificateParams::new(vec![domain.to_string()])
+        .map_err(|err| err.to_string())?;
+    params
+        .custom_extensions
+        .push(rcgen::CustomExtension::new_acme_identifier(digest));
+    let cert = params.self_signed(&key_pair).map_err(|err| err.to_string())?;
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+        key_der,
+    ))
+    .map_err(|err| err.to_string())?;
+    Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
+}
+
+#[allow(deprecated)]
+pub(crate) fn build_tls_server_config(
+    registry: Arc<SiteRegistry>,
+    tls_alpn_challenges: Option<Arc<dyn TlsAlpnChallengeLookup>>,
+) -> Result<Arc<ServerConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let resolver = Arc::new(AcmeTlsResolver {
+        registry,
+        tls_alpn_challenges,
+        local_cache: LocalCertCache::new(),
+    });
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| err.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![
+        b"acme-tls/1".to_vec(),
+        b"h2".to_vec(),
+        b"http/1.1".to_vec(),
+    ];
+    Ok(Arc::new(config))
+}
+
+pub(crate) async fn serve_https(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((tcp, peer)) = accepted else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let router = router.clone();
+                let conn_shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    handle_tls_connection(tcp, peer, acceptor, router, conn_shutdown).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_tls_connection(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "https tls handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("https tls handshake timed out");
+            return;
+        }
+    };
+    if tls.get_ref().1.alpn_protocol() == Some(b"acme-tls/1") {
+        return;
+    }
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let router = router.clone();
+        async move {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            router
+                .oneshot(req.map(axum::body::Body::new))
+                .await
+        }
+    });
+    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = &mut conn => {}
+        _ = shutdown.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
+        }
+    }
 }
 
 #[cfg(test)]

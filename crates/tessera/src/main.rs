@@ -247,6 +247,8 @@ async fn serve_command(args: ServeArgs) -> Result<(), String> {
             std::sync::Arc::new(StoreLookup(http01_challenges.clone()))
                 as std::sync::Arc<dyn tessera_host::AcmeChallengeLookup>
         }),
+        https_listen: None,
+        tls_alpn_challenges: None,
     };
     let host = build_host(config).map_err(|err| err.to_string())?;
     tracing::info!(

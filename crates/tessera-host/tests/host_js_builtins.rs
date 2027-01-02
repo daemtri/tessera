@@ -24,6 +24,8 @@ fn host_config(root: &Path, sites: PathBuf) -> tessera_host::HostConfig {
         watch_debounce: Duration::from_millis(50),
         capabilities: Default::default(),
         acme_challenges: None,
+        https_listen: None,
+        tls_alpn_challenges: None,
     }
 }
 
