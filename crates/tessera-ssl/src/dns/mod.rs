@@ -33,7 +33,12 @@ pub(crate) struct DefaultDnsProviderFactory;
 
 impl DnsProviderFactory for DefaultDnsProviderFactory {
     fn create(&self, target: &SslTarget) -> Result<Arc<dyn DnsProvider>, SslError> {
-        match target.dns.provider.trim().to_ascii_lowercase().as_str() {
+        let tessera_config::CertificateChallenge::Dns01 { dns, .. } = &target.challenge else {
+            return Err(SslError::Dns(
+                "dns provider requested for http-01 target".to_string(),
+            ));
+        };
+        match dns.provider.trim().to_ascii_lowercase().as_str() {
             "aliyun" => Ok(Arc::new(aliyun::AliyunDnsProvider::from_target(target)?)),
             "dnspod" => Ok(Arc::new(dnspod::DnspodProvider::from_target(target)?)),
             other => Err(SslError::Dns(format!("unsupported DNS provider: {other}"))),
@@ -43,7 +48,7 @@ impl DnsProviderFactory for DefaultDnsProviderFactory {
 
 #[cfg(test)]
 mod tests {
-    use tessera_config::{DeployConfig, DnsConfig};
+    use tessera_config::{CertificateChallenge, DeployConfig, DnsConfig};
 
     use super::*;
 
@@ -59,17 +64,39 @@ mod tests {
             site_id: "site".to_string(),
             name: "cert".to_string(),
             domains: vec!["example.com".to_string()],
-            zone: "example.com".to_string(),
-            dns: DnsConfig {
-                provider: provider.to_string(),
-                access_key_id: access_key_id.to_string(),
-                access_key_secret: access_key_secret.to_string(),
-                secret_id: secret_id.to_string(),
-                secret_key: secret_key.to_string(),
-                endpoint: None,
-                ttl: 0,
+            challenge: CertificateChallenge::Dns01 {
+                zone: "example.com".to_string(),
+                dns: DnsConfig {
+                    provider: provider.to_string(),
+                    access_key_id: access_key_id.to_string(),
+                    access_key_secret: access_key_secret.to_string(),
+                    secret_id: secret_id.to_string(),
+                    secret_key: secret_key.to_string(),
+                    endpoint: None,
+                    ttl: 0,
+                },
             },
             deploy: DeployConfig::Local,
+        }
+    }
+
+    #[test]
+    fn default_factory_rejects_http01_target() {
+        let target = SslTarget {
+            id: "site/cert".to_string(),
+            site_id: "site".to_string(),
+            name: "cert".to_string(),
+            domains: vec!["example.com".to_string()],
+            challenge: CertificateChallenge::Http01,
+            deploy: DeployConfig::Local,
+        };
+        let err = DefaultDnsProviderFactory
+            .create(&target)
+            .err()
+            .expect("http-01 target must not build a DNS provider");
+        match err {
+            SslError::Dns(message) => assert!(message.contains("http-01")),
+            other => panic!("unexpected error variant: {other}"),
         }
     }
 

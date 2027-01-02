@@ -484,14 +484,19 @@ pub(crate) struct AliyunDnsProvider {
 
 impl AliyunDnsProvider {
     pub fn from_target(target: &SslTarget) -> Result<Self, SslError> {
-        if !target.dns.provider.eq_ignore_ascii_case("aliyun") {
+        let tessera_config::CertificateChallenge::Dns01 { dns, .. } = &target.challenge else {
+            return Err(SslError::Dns(
+                "http-01 targets do not use a DNS provider".to_string(),
+            ));
+        };
+        if !dns.provider.eq_ignore_ascii_case("aliyun") {
             return Err(SslError::Dns(format!(
                 "unsupported DNS provider for aliyun: {}",
-                target.dns.provider.trim()
+                dns.provider.trim()
             )));
         }
-        let access_key_id = target.dns.access_key_id.trim();
-        let access_key_secret = target.dns.access_key_secret.trim();
+        let access_key_id = dns.access_key_id.trim();
+        let access_key_secret = dns.access_key_secret.trim();
         if access_key_id.is_empty() || access_key_secret.is_empty() {
             return Err(SslError::Dns(
                 "aliyun DNS provider requires access_key_id and access_key_secret".to_string(),
@@ -501,13 +506,9 @@ impl AliyunDnsProvider {
             access_key_id,
             access_key_secret,
             DEFAULT_ALB_REGION,
-            target.dns.endpoint.as_deref(),
+            dns.endpoint.as_deref(),
         )?;
-        let ttl = if target.dns.ttl == 0 {
-            DEFAULT_TTL
-        } else {
-            target.dns.ttl
-        };
+        let ttl = if dns.ttl == 0 { DEFAULT_TTL } else { dns.ttl };
         Ok(Self { client, ttl })
     }
 
@@ -718,15 +719,17 @@ mod tests {
             site_id: "site".to_string(),
             name: "cert".to_string(),
             domains: vec!["example.com".to_string()],
-            zone: "example.com".to_string(),
-            dns: DnsConfig {
-                provider: provider.to_string(),
-                access_key_id: access_key_id.to_string(),
-                access_key_secret: access_key_secret.to_string(),
-                secret_id: String::new(),
-                secret_key: String::new(),
-                endpoint: endpoint.map(str::to_string),
-                ttl,
+            challenge: tessera_config::CertificateChallenge::Dns01 {
+                zone: "example.com".to_string(),
+                dns: DnsConfig {
+                    provider: provider.to_string(),
+                    access_key_id: access_key_id.to_string(),
+                    access_key_secret: access_key_secret.to_string(),
+                    secret_id: String::new(),
+                    secret_key: String::new(),
+                    endpoint: endpoint.map(str::to_string),
+                    ttl,
+                },
             },
             deploy: DeployConfig::Local,
         }

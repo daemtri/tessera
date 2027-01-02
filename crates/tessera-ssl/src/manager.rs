@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tessera_config::DeployConfig;
+use tessera_config::{CertificateChallenge, DeployConfig};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio_util::sync::CancellationToken;
 
-use crate::acme::{AcmeIssuer, AcmeIssuerConfig, CertificateIssuer};
+use crate::acme::{AcmeIssuer, AcmeIssuerConfig, CertificateIssuer, IssueChallenge};
 use crate::deploy::{DefaultDeployerFactory, DeployerFactory};
 use crate::dns::{DefaultDnsProviderFactory, DnsProviderFactory};
 use crate::state::{SslCertState, SslStateFile, load_state, save_state};
@@ -151,7 +151,8 @@ impl SslManager {
             {
                 tracing::error!(
                     certificate = %target.id,
-                    dns_provider = %target.dns.provider,
+                    challenge = %target.challenge.method(),
+                    dns_provider = %challenge_dns_provider(target),
                     deploy_driver = deploy_driver_name(&target.deploy),
                     error = %message,
                     "SSL certificate processing failed"
@@ -213,23 +214,39 @@ impl SslManager {
             }
         }
 
-        let dns = self
-            .deps
-            .dns_factory
-            .create(target)
-            .map_err(|err| stage_error("dns provider", err))?;
-        let issued = self
-            .deps
-            .issuer
-            .issue(
-                dns.as_ref(),
-                &target.zone,
-                &target.domains,
-                target.dns.ttl,
-                cancel,
-            )
-            .await
-            .map_err(|err| stage_error("issue certificate", err))?;
+        let (issued, dns_provider) = match &target.challenge {
+            CertificateChallenge::Dns01 { zone, dns } => {
+                let provider = self
+                    .deps
+                    .dns_factory
+                    .create(target)
+                    .map_err(|err| stage_error("dns provider", err))?;
+                let issued = self
+                    .deps
+                    .issuer
+                    .issue(
+                        IssueChallenge::Dns01 {
+                            dns: provider.as_ref(),
+                            zone: zone.as_str(),
+                            ttl: dns.ttl,
+                        },
+                        &target.domains,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|err| stage_error("issue certificate", err))?;
+                (issued, dns.provider.as_str())
+            }
+            CertificateChallenge::Http01 => {
+                let issued = self
+                    .deps
+                    .issuer
+                    .issue(IssueChallenge::Http01, &target.domains, cancel)
+                    .await
+                    .map_err(|err| stage_error("issue certificate", err))?;
+                (issued, "-")
+            }
+        };
         let new_id = deployer
             .provision(target, &issued)
             .await
@@ -256,7 +273,8 @@ impl SslManager {
         let domains = target.domains.join(",");
         tracing::info!(
             certificate = %target.id,
-            dns_provider = %target.dns.provider,
+            challenge = %target.challenge.method(),
+            dns_provider = %dns_provider,
             deploy_driver = %driver,
             domains = %domains,
             cert_identifier = %new_id,
@@ -301,6 +319,13 @@ fn stage_error(context: &str, err: SslError) -> (String, String) {
 
 fn is_default_alb(deploy: &DeployConfig) -> bool {
     matches!(deploy, DeployConfig::AliyunAlb { default: true, .. })
+}
+
+fn challenge_dns_provider(target: &SslTarget) -> &str {
+    match &target.challenge {
+        CertificateChallenge::Dns01 { dns, .. } => dns.provider.as_str(),
+        CertificateChallenge::Http01 => "-",
+    }
 }
 
 fn deploy_driver_name(deploy: &DeployConfig) -> &'static str {
@@ -400,7 +425,7 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     use async_trait::async_trait;
-    use tessera_config::{DeployConfig, DnsConfig};
+    use tessera_config::{CertificateChallenge, DeployConfig, DnsConfig};
     use time::format_description::well_known::Rfc3339;
     use time::{Duration as TimeDuration, OffsetDateTime};
     use tokio::sync::Semaphore;
@@ -408,7 +433,7 @@ mod tests {
 
     use super::*;
     use crate::SslError;
-    use crate::acme::CertificateIssuer;
+    use crate::acme::{CertificateIssuer, IssueChallenge};
     use crate::deploy::{CertificateDeployer, DeployerFactory, IssuedCertificate};
     use crate::dns::{DnsProvider, DnsProviderFactory};
     use crate::state::{SslCertState, SslStateFile, load_state, save_state};
@@ -431,10 +456,15 @@ mod tests {
         issued_at: OffsetDateTime,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum IssuedVia {
+        Dns01 { zone: String, ttl: u32 },
+        Http01,
+    }
+
     struct IssueCall {
-        zone: String,
+        via: IssuedVia,
         domains: Vec<String>,
-        ttl: u32,
     }
 
     struct FakeIssuer {
@@ -448,25 +478,39 @@ mod tests {
     impl CertificateIssuer for FakeIssuer {
         async fn issue(
             &self,
-            _dns: &dyn DnsProvider,
-            zone: &str,
+            challenge: IssueChallenge<'_>,
             domains: &[String],
-            ttl: u32,
             _cancel: &CancellationToken,
         ) -> Result<IssuedCertificate, SslError> {
-            self.events
-                .lock()
-                .expect("events lock")
-                .push(format!("issue:{zone}"));
+            let via = match challenge {
+                IssueChallenge::Dns01 { zone, ttl, .. } => {
+                    self.events
+                        .lock()
+                        .expect("events lock")
+                        .push(format!("issue:{zone}"));
+                    IssuedVia::Dns01 {
+                        zone: zone.to_string(),
+                        ttl,
+                    }
+                }
+                IssueChallenge::Http01 => {
+                    self.events
+                        .lock()
+                        .expect("events lock")
+                        .push("issue:http-01".to_string());
+                    IssuedVia::Http01
+                }
+            };
             self.calls
                 .lock()
                 .expect("issuer calls lock")
                 .push(IssueCall {
-                    zone: zone.to_string(),
+                    via: via.clone(),
                     domains: domains.to_vec(),
-                    ttl,
                 });
-            if let Some(message) = self.fail_zones.lock().expect("fail zones lock").get(zone) {
+            if let IssuedVia::Dns01 { zone, .. } = &via
+                && let Some(message) = self.fail_zones.lock().expect("fail zones lock").get(zone)
+            {
                 return Err(SslError::Acme(message.clone()));
             }
             let spec = self.spec.lock().expect("issuer spec lock").clone();
@@ -814,17 +858,31 @@ mod tests {
             site_id: site_id.to_string(),
             name: name.to_string(),
             domains: vec![zone.to_string(), format!("www.{zone}")],
-            zone: zone.to_string(),
-            dns: DnsConfig {
-                provider: "aliyun".to_string(),
-                access_key_id: "dns-ak".to_string(),
-                access_key_secret: "dns-super-secret-access".to_string(),
-                secret_id: "dns-id".to_string(),
-                secret_key: "dns-super-secret-key".to_string(),
-                endpoint: None,
-                ttl: 300,
+            challenge: CertificateChallenge::Dns01 {
+                zone: zone.to_string(),
+                dns: DnsConfig {
+                    provider: "aliyun".to_string(),
+                    access_key_id: "dns-ak".to_string(),
+                    access_key_secret: "dns-super-secret-access".to_string(),
+                    secret_id: "dns-id".to_string(),
+                    secret_key: "dns-super-secret-key".to_string(),
+                    endpoint: None,
+                    ttl: 300,
+                },
             },
             deploy,
+        }
+    }
+
+    fn make_http01_target(id: &str, zone: &str) -> SslTarget {
+        let (site_id, name) = id.split_once('/').expect("target id has slash");
+        SslTarget {
+            id: id.to_string(),
+            site_id: site_id.to_string(),
+            name: name.to_string(),
+            domains: vec![zone.to_string(), format!("www.{zone}")],
+            challenge: CertificateChallenge::Http01,
+            deploy: DeployConfig::Local,
         }
     }
 
@@ -924,6 +982,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http01_target_skips_dns_factory_and_issues() {
+        let env = TestEnv::new();
+        let target = make_http01_target("site/cert", "example.com");
+        let manager = env.manager(vec![target.clone()]);
+        let errors = manager.ensure(&CancellationToken::new()).await;
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(env.dns_factory.calls.load(Ordering::SeqCst), 0);
+        let issue_calls = env.issuer.calls.lock().expect("issuer calls");
+        assert_eq!(issue_calls.len(), 1);
+        assert_eq!(issue_calls[0].via, IssuedVia::Http01);
+        assert_eq!(issue_calls[0].domains, target.domains);
+        drop(issue_calls);
+        assert_eq!(
+            env.world
+                .provision_calls
+                .lock()
+                .expect("provision calls")
+                .as_slice(),
+            &["site/cert".to_string()]
+        );
+        let state = env.load_state().expect("state");
+        assert_eq!(state.certificates["site/cert"].cert_identifier, "cert-new");
+    }
+
+    #[tokio::test]
+    async fn valid_state_under_http01_only_syncs() {
+        let env = TestEnv::new();
+        let target = make_http01_target("site/cert", "example.com");
+        let cert = cert_state_for(&target, "cert-valid", env.now + TimeDuration::days(60));
+        env.save_state(&state_with(&target, cert));
+        let manager = env.manager(vec![target.clone()]);
+        let errors = manager.ensure(&CancellationToken::new()).await;
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert!(env.issuer.calls.lock().expect("issuer calls").is_empty());
+        assert_eq!(env.dns_factory.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            env.world
+                .validate_calls
+                .lock()
+                .expect("validate calls")
+                .as_slice(),
+            &[("site/cert".to_string(), "cert-valid".to_string())]
+        );
+        assert_eq!(env.world.sync_calls.lock().expect("sync calls").len(), 1);
+    }
+
+    #[tokio::test]
     async fn expiring_or_mismatched_state_issues_provisions_saves_then_syncs() {
         let cases = [
             "no-state",
@@ -992,9 +1097,15 @@ mod tests {
 
             let issue_calls = env.issuer.calls.lock().expect("issuer calls");
             assert_eq!(issue_calls.len(), 1, "case {case}");
-            assert_eq!(issue_calls[0].zone, "example.com", "case {case}");
+            assert_eq!(
+                issue_calls[0].via,
+                IssuedVia::Dns01 {
+                    zone: "example.com".to_string(),
+                    ttl: 300,
+                },
+                "case {case}"
+            );
             assert_eq!(issue_calls[0].domains, target.domains, "case {case}");
-            assert_eq!(issue_calls[0].ttl, 300, "case {case}");
             drop(issue_calls);
 
             assert_eq!(

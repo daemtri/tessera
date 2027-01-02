@@ -422,9 +422,8 @@ fn site_base_url_and_domain_rules() {
         "bad-.example.com",
         "bad_host.example.com",
     ] {
-        let src = format!(
-            "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n"
-        );
+        let src =
+            format!("base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"{bad_host}\"\n");
         assert!(
             parse_site_config("demo", &src, SiteEntryKind::Js).is_err(),
             "host {bad_host} should be rejected"
@@ -515,7 +514,8 @@ host = "*.example.com"
 
 #[test]
 fn wasm_schedule_interval_validation() {
-    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base =
+        "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
     assert_eq!(cfg.wasm.unwrap().schedule_interval, None);
@@ -550,7 +550,8 @@ fn wasm_schedule_interval_validation() {
 
 #[test]
 fn wasm_workers_validation() {
-    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base =
+        "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
     assert_eq!(cfg.wasm.unwrap().workers, 1);
@@ -702,19 +703,22 @@ driver = "local"
     with_edge_domain.push_str("[[domains]]\nhost = \"edge.example.com\"\ncertificate = \"edge\"\n");
     let cfg = parse_site_config("demo", &with_edge_domain, SiteEntryKind::Wasm).unwrap();
     let web = &cfg.certificates["web"];
-    assert_eq!(web.zone, "example.com");
+    let CertificateChallenge::Dns01 { zone, dns } = &web.challenge else {
+        panic!("expected dns-01 challenge");
+    };
+    assert_eq!(zone, "example.com");
     assert_eq!(
         web.extra_domains,
         vec!["*.demo.example.com", "static.demo.example.com"]
     );
-    assert_eq!(web.dns.provider, "aliyun");
-    assert_eq!(web.dns.access_key_id, "id");
-    assert_eq!(web.dns.access_key_secret, "secret");
+    assert_eq!(dns.provider, "aliyun");
+    assert_eq!(dns.access_key_id, "id");
+    assert_eq!(dns.access_key_secret, "secret");
     assert_eq!(
-        web.dns.endpoint.as_deref(),
+        dns.endpoint.as_deref(),
         Some("https://alidns.example.com/api")
     );
-    assert_eq!(web.dns.ttl, 120);
+    assert_eq!(dns.ttl, 120);
     match &web.deploy {
         DeployConfig::AliyunAlb {
             listener_id,
@@ -732,12 +736,15 @@ driver = "local"
         DeployConfig::Local => panic!("expected aliyun-alb"),
     }
     let edge = &cfg.certificates["edge"];
-    assert_eq!(edge.zone, "edge.example.com");
-    assert_eq!(edge.dns.provider, "dnspod");
-    assert_eq!(edge.dns.secret_id, "sid");
-    assert_eq!(edge.dns.secret_key, "skey");
-    assert_eq!(edge.dns.endpoint, None);
-    assert_eq!(edge.dns.ttl, 600);
+    let CertificateChallenge::Dns01 { zone, dns } = &edge.challenge else {
+        panic!("expected dns-01 challenge");
+    };
+    assert_eq!(zone, "edge.example.com");
+    assert_eq!(dns.provider, "dnspod");
+    assert_eq!(dns.secret_id, "sid");
+    assert_eq!(dns.secret_key, "skey");
+    assert_eq!(dns.endpoint, None);
+    assert_eq!(dns.ttl, 600);
     assert_eq!(edge.deploy, DeployConfig::Local);
     assert_eq!(cfg.domains.len(), 3);
 }
@@ -781,11 +788,17 @@ driver = "local"
     let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
     let web = &cfg.certificates["web"];
     let edge = &cfg.certificates["edge"];
+    let CertificateChallenge::Dns01 { dns: web_dns, .. } = &web.challenge else {
+        panic!("expected dns-01 challenge");
+    };
+    let CertificateChallenge::Dns01 { dns: edge_dns, .. } = &edge.challenge else {
+        panic!("expected dns-01 challenge");
+    };
 
     let debug_outputs = [
-        format!("{:?}", web.dns),
+        format!("{:?}", web_dns),
         format!("{:?}", web.deploy),
-        format!("{:?}", edge.dns),
+        format!("{:?}", edge_dns),
         format!("{:?}", edge.deploy),
         format!("{:?}", web),
         format!("{:?}", cfg),
@@ -814,8 +827,93 @@ driver = "local"
     );
     assert!(web_debug.contains("lsn-test-1"), "{web_debug}");
     assert!(web_debug.contains("cn-beijing"), "{web_debug}");
-    assert!(format!("{:?}", edge.dns).contains("dnspod"));
+    assert!(format!("{:?}", edge_dns).contains("dnspod"));
     assert_eq!(format!("{:?}", edge.deploy), "Local");
+}
+
+#[test]
+fn site_certificate_http01_parses_without_zone_or_dns() {
+    let src = r#"
+base_url = "https://demo.example.com"
+[[domains]]
+host = "demo.example.com"
+certificate = "web"
+[[domains]]
+host = "www.demo.example.com"
+certificate = "web"
+[certificates.web]
+challenge = " HTTP-01 "
+extra_domains = ["static.demo.example.com"]
+[certificates.web.deploy]
+driver = "local"
+"#;
+    let cfg = parse_site_config("demo", src, SiteEntryKind::Js).unwrap();
+    let web = &cfg.certificates["web"];
+    assert_eq!(web.challenge, CertificateChallenge::Http01);
+    assert_eq!(web.challenge.method(), "http-01");
+    assert_eq!(web.extra_domains, vec!["static.demo.example.com"]);
+    assert_eq!(web.deploy, DeployConfig::Local);
+}
+
+#[test]
+fn site_certificate_dns01_default_and_explicit() {
+    for text in ["", "challenge = \" DNS-01 \"\n"] {
+        let src = format!(
+            "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n[certificates.web]\n{text}zone = \"example.com\"\n[certificates.web.dns]\ntype = \"aliyun\"\naccess_key_id = \"id\"\naccess_key_secret = \"secret\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+        );
+        let cfg = parse_site_config("demo", &src, SiteEntryKind::Js).unwrap();
+        assert_eq!(cfg.certificates["web"].challenge.method(), "dns-01");
+        assert!(matches!(
+            cfg.certificates["web"].challenge,
+            CertificateChallenge::Dns01 { .. }
+        ));
+    }
+}
+
+#[test]
+fn site_certificate_http01_rejects_zone_dns_and_wildcards() {
+    let header = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
+    let zone_case = format!(
+        "{header}[certificates.web]\nchallenge = \"http-01\"\nzone = \"example.com\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+    );
+    let err = parse_site_config("demo", &zone_case, SiteEntryKind::Js).unwrap_err();
+    assert!(err.to_string().contains("HTTP-01 不需要 zone"), "{err}");
+
+    let dns_case = format!(
+        "{header}[certificates.web]\nchallenge = \"http-01\"\n[certificates.web.dns]\ntype = \"aliyun\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+    );
+    let err = parse_site_config("demo", &dns_case, SiteEntryKind::Js).unwrap_err();
+    assert!(err.to_string().contains("HTTP-01 不需要 dns 配置"), "{err}");
+
+    let wildcard_bound = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n[[domains]]\nhost = \"*.demo.example.com\"\ncertificate = \"web\"\n[certificates.web]\nchallenge = \"http-01\"\n[certificates.web.deploy]\ndriver = \"local\"\n";
+    let err = parse_site_config("demo", wildcard_bound, SiteEntryKind::Js).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("HTTP-01 不支持通配符域名 *.demo.example.com"),
+        "{err}"
+    );
+
+    let wildcard_extra = format!(
+        "{header}[certificates.web]\nchallenge = \"http-01\"\nextra_domains = [\"*.demo.example.com\"]\n[certificates.web.deploy]\ndriver = \"local\"\n"
+    );
+    let err = parse_site_config("demo", &wildcard_extra, SiteEntryKind::Js).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("HTTP-01 不支持通配符域名 *.demo.example.com"),
+        "{err}"
+    );
+}
+
+#[test]
+fn site_certificate_invalid_challenge_value_is_rejected() {
+    let header = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\ncertificate = \"web\"\n";
+    for bad in ["tls-alpn-01", ""] {
+        let src = format!(
+            "{header}[certificates.web]\nchallenge = \"{bad}\"\nzone = \"example.com\"\n[certificates.web.dns]\ntype = \"aliyun\"\n[certificates.web.deploy]\ndriver = \"local\"\n"
+        );
+        let err = parse_site_config("demo", &src, SiteEntryKind::Js).unwrap_err();
+        assert!(err.to_string().contains("challenge 无效"), "{bad}: {err}");
+    }
 }
 
 #[test]
@@ -1003,7 +1101,8 @@ default = true
 
 #[test]
 fn site_databases_defaults_names_and_validation() {
-    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base =
+        "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     let single =
         format!("{base}[databases.main]\ndriver = \"sqlite\"\ndsn = \" file:data/app.db \"\n");
@@ -1088,7 +1187,8 @@ max_open_conns = 4\nmax_idle_conns = 2\nconn_max_lifetime = \"1h\"\nconn_max_idl
 
 #[test]
 fn site_wasm_config_defaults_and_mounts() {
-    let base = "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
+    let base =
+        "base_url = \"https://demo.example.com\"\n[[domains]]\nhost = \"demo.example.com\"\n";
 
     // Wasm site without [wasm] gets defaults.
     let cfg = parse_site_config("demo", base, SiteEntryKind::Wasm).unwrap();
@@ -1271,7 +1371,11 @@ fn load_site_config_errors_on_missing_or_ambiguous_files() {
     std::fs::create_dir(&site).unwrap();
     assert!(load_site_config(&site).is_err());
 
-    std::fs::write(site.join("site.toml"), "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n").unwrap();
+    std::fs::write(
+        site.join("site.toml"),
+        "base_url = \"http://x.example.com\"\n[[domains]]\nhost = \"x.example.com\"\n",
+    )
+    .unwrap();
     assert!(load_site_config(&site).is_err());
 
     std::fs::write(site.join("index.js"), "").unwrap();

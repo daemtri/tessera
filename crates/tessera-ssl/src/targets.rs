@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use tessera_config::{AppConfig, DeployConfig, DnsConfig, load_site_config};
+use tessera_config::{AppConfig, CertificateChallenge, DeployConfig, load_site_config};
 
 /// A single certificate target derived from site configuration.
 ///
@@ -14,8 +14,7 @@ pub struct SslTarget {
     pub site_id: String,
     pub name: String,
     pub domains: Vec<String>,
-    pub zone: String,
-    pub dns: DnsConfig,
+    pub challenge: CertificateChallenge,
     pub deploy: DeployConfig,
 }
 
@@ -90,8 +89,7 @@ pub fn collect_targets(app: &AppConfig) -> Result<Vec<SslTarget>, SslTargetsErro
                 site_id: site.config.id.clone(),
                 name: cert_name.clone(),
                 domains,
-                zone: cert.zone.clone(),
-                dns: cert.dns.clone(),
+                challenge: cert.challenge.clone(),
                 deploy: cert.deploy.clone(),
             });
         }

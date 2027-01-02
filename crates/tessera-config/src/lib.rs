@@ -12,7 +12,7 @@ pub use duration::{MAX_RUNTIME_TIMEOUT, MIN_RUNTIME_TIMEOUT, parse_duration};
 pub use error::ConfigError;
 pub use settings::flatten_settings;
 pub use site::{
-    CertificateConfig, DatabaseConfig, DeployConfig, DnsConfig, DomainConfig, LoadedSite,
-    SharedKvConfig, SharedKvEvictionPolicy, SiteConfig, SiteEntryKind, WasmConfig, WasmMount,
-    WasmMountSource, detect_site_entry, load_site_config, parse_site_config,
+    CertificateChallenge, CertificateConfig, DatabaseConfig, DeployConfig, DnsConfig, DomainConfig,
+    LoadedSite, SharedKvConfig, SharedKvEvictionPolicy, SiteConfig, SiteEntryKind, WasmConfig,
+    WasmMount, WasmMountSource, detect_site_entry, load_site_config, parse_site_config,
 };

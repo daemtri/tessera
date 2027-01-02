@@ -300,15 +300,17 @@ mod tests {
             site_id: site_id.to_string(),
             name: name.to_string(),
             domains: vec!["example.com".to_string()],
-            zone: "example.com".to_string(),
-            dns: DnsConfig {
-                provider: "aliyun".to_string(),
-                access_key_id: "ak".to_string(),
-                access_key_secret: "sk".to_string(),
-                secret_id: String::new(),
-                secret_key: String::new(),
-                endpoint: None,
-                ttl: 0,
+            challenge: tessera_config::CertificateChallenge::Dns01 {
+                zone: "example.com".to_string(),
+                dns: DnsConfig {
+                    provider: "aliyun".to_string(),
+                    access_key_id: "ak".to_string(),
+                    access_key_secret: "sk".to_string(),
+                    secret_id: String::new(),
+                    secret_key: String::new(),
+                    endpoint: None,
+                    ttl: 0,
+                },
             },
             deploy: DeployConfig::Local,
         }

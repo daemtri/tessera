@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
-use tessera_config::{AppConfig, DeployConfig, DnsConfig, parse_app_config};
+use tessera_config::{AppConfig, CertificateChallenge, DeployConfig, DnsConfig, parse_app_config};
 use tessera_ssl::{SslTarget, SslTargetsError, collect_targets};
 
 struct Workspace {
@@ -31,8 +31,7 @@ fn write_site(root: &Path, dir: &str, name: &str, cert_toml: &str) {
     let site_dir = root.join(dir);
     fs::create_dir_all(&site_dir).expect("create site dir");
     fs::write(site_dir.join("index.js"), "export default {};\n").expect("write index.js");
-    let source =
-        format!("base_url = \"https://{name}.example.com\"\n\n{cert_toml}\n");
+    let source = format!("base_url = \"https://{name}.example.com\"\n\n{cert_toml}\n");
     fs::write(site_dir.join("site.toml"), source).expect("write site.toml");
 }
 
@@ -148,17 +147,19 @@ access_key_secret = "alb-sk"
     assert_eq!(zeta.site_id, "zeta");
     assert_eq!(zeta.name, "web");
     assert_eq!(zeta.domains, vec!["zeta.example.com", "*.zeta.example.com"]);
-    assert_eq!(zeta.zone, "zeta.example.com");
     assert_eq!(
-        zeta.dns,
-        DnsConfig {
-            provider: "aliyun".to_string(),
-            access_key_id: "ak-id".to_string(),
-            access_key_secret: "ak-secret".to_string(),
-            secret_id: String::new(),
-            secret_key: String::new(),
-            endpoint: Some("https://alidns.example.test".to_string()),
-            ttl: 120,
+        zeta.challenge,
+        CertificateChallenge::Dns01 {
+            zone: "zeta.example.com".to_string(),
+            dns: DnsConfig {
+                provider: "aliyun".to_string(),
+                access_key_id: "ak-id".to_string(),
+                access_key_secret: "ak-secret".to_string(),
+                secret_id: String::new(),
+                secret_key: String::new(),
+                endpoint: Some("https://alidns.example.test".to_string()),
+                ttl: 120,
+            },
         }
     );
     assert_eq!(
@@ -176,20 +177,48 @@ access_key_secret = "alb-sk"
     assert_eq!(alpha.site_id, "alpha");
     assert_eq!(alpha.name, "localcert");
     assert_eq!(alpha.domains, vec!["alpha.example.com"]);
-    assert_eq!(alpha.zone, "alpha.example.com");
     assert_eq!(
-        alpha.dns,
-        DnsConfig {
-            provider: "dnspod".to_string(),
-            access_key_id: String::new(),
-            access_key_secret: String::new(),
-            secret_id: "sid".to_string(),
-            secret_key: "skey".to_string(),
-            endpoint: None,
-            ttl: 600,
+        alpha.challenge,
+        CertificateChallenge::Dns01 {
+            zone: "alpha.example.com".to_string(),
+            dns: DnsConfig {
+                provider: "dnspod".to_string(),
+                access_key_id: String::new(),
+                access_key_secret: String::new(),
+                secret_id: "sid".to_string(),
+                secret_key: "skey".to_string(),
+                endpoint: None,
+                ttl: 600,
+            },
         }
     );
     assert_eq!(alpha.deploy, DeployConfig::Local);
+}
+
+#[test]
+fn collects_http01_target_without_dns_credentials() {
+    let ws = workspace();
+    write_site(
+        &ws.sites_root,
+        "http-site",
+        "http-site",
+        r#"[[domains]]
+host = "http-site.example.com"
+certificate = "web"
+[certificates.web]
+challenge = "http-01"
+extra_domains = ["www.http-site.example.com"]
+[certificates.web.deploy]
+driver = "local"
+"#,
+    );
+    let targets = collect_targets(&app_for(&ws)).expect("collect targets");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].challenge, CertificateChallenge::Http01);
+    assert_eq!(
+        targets[0].domains,
+        vec!["http-site.example.com", "www.http-site.example.com"]
+    );
 }
 
 #[test]
@@ -271,11 +300,7 @@ fn skips_invalid_site_directories_and_missing_roots_fail() {
     let broken = ws.sites_root.join("broken");
     fs::create_dir_all(&broken).expect("create broken dir");
     fs::write(broken.join("index.js"), "export default {};\n").expect("write broken index.js");
-    fs::write(
-        broken.join("site.toml"),
-        "this is not toml",
-    )
-    .expect("write broken site.toml");
+    fs::write(broken.join("site.toml"), "this is not toml").expect("write broken site.toml");
 
     let noentry = ws.sites_root.join("noentry");
     fs::create_dir_all(&noentry).expect("create noentry dir");

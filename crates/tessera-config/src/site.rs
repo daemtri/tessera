@@ -52,10 +52,24 @@ pub struct DomainConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateChallenge {
+    Dns01 { zone: String, dns: DnsConfig },
+    Http01,
+}
+
+impl CertificateChallenge {
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Dns01 { .. } => "dns-01",
+            Self::Http01 => "http-01",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertificateConfig {
-    pub zone: String,
+    pub challenge: CertificateChallenge,
     pub extra_domains: Vec<String>,
-    pub dns: DnsConfig,
     pub deploy: DeployConfig,
 }
 
@@ -224,6 +238,7 @@ struct RawDomain {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCertificate {
+    challenge: Option<String>,
     zone: Option<String>,
     extra_domains: Option<Vec<String>>,
     dns: Option<RawDns>,
@@ -536,10 +551,47 @@ fn parse_certificates(
             ));
         }
 
-        let zone_raw = raw.zone.as_deref().ok_or_else(|| {
-            ConfigError::invalid(format!("{cert_field}.zone"), "缺少必填字段 zone")
-        })?;
-        let zone = normalize_domain(zone_raw, &format!("{cert_field}.zone"), false)?;
+        let challenge_method = match raw.challenge.as_deref() {
+            None => "dns-01",
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "dns-01" => "dns-01",
+                "http-01" => "http-01",
+                _ => {
+                    return Err(ConfigError::invalid(
+                        format!("{cert_field}.challenge"),
+                        "challenge 无效（支持 dns-01、http-01）",
+                    ));
+                }
+            },
+        };
+        let is_http01 = challenge_method == "http-01";
+        if is_http01 {
+            if raw.zone.is_some() {
+                return Err(ConfigError::invalid(
+                    format!("{cert_field}.zone"),
+                    "HTTP-01 不需要 zone",
+                ));
+            }
+            if raw.dns.is_some() {
+                return Err(ConfigError::invalid(
+                    format!("{cert_field}.dns"),
+                    "HTTP-01 不需要 dns 配置",
+                ));
+            }
+        }
+
+        let zone = if is_http01 {
+            None
+        } else {
+            let zone_raw = raw.zone.as_deref().ok_or_else(|| {
+                ConfigError::invalid(format!("{cert_field}.zone"), "缺少必填字段 zone")
+            })?;
+            Some(normalize_domain(
+                zone_raw,
+                &format!("{cert_field}.zone"),
+                false,
+            )?)
+        };
 
         let mut extra_domains = Vec::new();
         if let Some(raw_extras) = &raw.extra_domains {
@@ -552,7 +604,9 @@ fn parse_certificates(
             for (index, raw_extra) in raw_extras.iter().enumerate() {
                 let field = format!("{cert_field}.extra_domains[{index}]");
                 let extra = normalize_domain(raw_extra, &field, true)?;
-                if !domain_in_zone(&extra, &zone) {
+                if let Some(zone) = &zone
+                    && !domain_in_zone(&extra, zone)
+                {
                     return Err(ConfigError::invalid(
                         field,
                         format!("域名 {extra:?} 不在 zone {zone:?} 内"),
@@ -567,10 +621,18 @@ fn parse_certificates(
         // SAN = bound domains (in declaration order) + extra_domains, deduped.
         let mut sans: Vec<String> = Vec::new();
         for host in bound_hosts.iter().chain(extra_domains.iter()) {
-            if !domain_in_zone(host, &zone) {
+            if let Some(zone) = &zone
+                && !domain_in_zone(host, zone)
+            {
                 return Err(ConfigError::invalid(
                     &cert_field,
                     format!("域名 {host:?} 不在 zone {zone:?} 内"),
+                ));
+            }
+            if is_http01 && host.starts_with("*.") {
+                return Err(ConfigError::invalid(
+                    &cert_field,
+                    format!("HTTP-01 不支持通配符域名 {host}"),
                 ));
             }
             if let Some(prev) = seen_cert_domains.get(host) {
@@ -594,11 +656,15 @@ fn parse_certificates(
             ));
         }
 
-        let raw_dns = raw
-            .dns
-            .as_ref()
-            .ok_or_else(|| ConfigError::invalid(format!("{cert_field}.dns"), "缺少 dns 配置"))?;
-        let dns = parse_dns(&format!("{cert_field}.dns"), raw_dns)?;
+        let challenge = if let Some(zone) = zone {
+            let raw_dns = raw.dns.as_ref().ok_or_else(|| {
+                ConfigError::invalid(format!("{cert_field}.dns"), "缺少 dns 配置")
+            })?;
+            let dns = parse_dns(&format!("{cert_field}.dns"), raw_dns)?;
+            CertificateChallenge::Dns01 { zone, dns }
+        } else {
+            CertificateChallenge::Http01
+        };
 
         let raw_deploy = raw.deploy.as_ref().ok_or_else(|| {
             ConfigError::invalid(format!("{cert_field}.deploy"), "缺少 deploy 配置")
@@ -612,9 +678,8 @@ fn parse_certificates(
         out.insert(
             name.clone(),
             CertificateConfig {
-                zone,
+                challenge,
                 extra_domains,
-                dns,
                 deploy,
             },
         );

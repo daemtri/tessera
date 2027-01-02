@@ -570,14 +570,22 @@ fn parse_leaf_not_after(cert_pem: &str) -> Result<OffsetDateTime, SslError> {
         .map_err(|_| SslError::Acme("issued certificate has invalid notAfter".to_string()))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum IssueChallenge<'a> {
+    Dns01 {
+        dns: &'a dyn DnsProvider,
+        zone: &'a str,
+        ttl: u32,
+    },
+    Http01,
+}
+
 #[async_trait]
 pub(crate) trait CertificateIssuer: Send + Sync {
     async fn issue(
         &self,
-        dns: &dyn DnsProvider,
-        zone: &str,
+        challenge: IssueChallenge<'_>,
         domains: &[String],
-        ttl: u32,
         cancel: &CancellationToken,
     ) -> Result<IssuedCertificate, SslError>;
 }
@@ -586,20 +594,13 @@ pub(crate) trait CertificateIssuer: Send + Sync {
 impl CertificateIssuer for AcmeIssuer {
     async fn issue(
         &self,
-        dns: &dyn DnsProvider,
-        zone: &str,
+        challenge: IssueChallenge<'_>,
         domains: &[String],
-        ttl: u32,
         cancel: &CancellationToken,
     ) -> Result<IssuedCertificate, SslError> {
         if domains.is_empty() {
             return Err(SslError::Acme(
                 "no domains requested for certificate issuance".to_string(),
-            ));
-        }
-        if zone.trim().is_empty() {
-            return Err(SslError::Acme(
-                "certificate zone must not be empty".to_string(),
             ));
         }
         if domains.iter().any(|domain| domain.trim().is_empty()) {
@@ -609,6 +610,16 @@ impl CertificateIssuer for AcmeIssuer {
         }
         if cancel.is_cancelled() {
             return Err(SslError::Cancelled);
+        }
+        let IssueChallenge::Dns01 { dns, zone, ttl } = challenge else {
+            return Err(SslError::Acme(
+                "http-01 issuance is not implemented".to_string(),
+            ));
+        };
+        if zone.trim().is_empty() {
+            return Err(SslError::Acme(
+                "certificate zone must not be empty".to_string(),
+            ));
         }
 
         let account = tokio::select! {
@@ -1905,7 +1916,15 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let issued = issuer
-            .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+            .issue(
+                IssueChallenge::Dns01 {
+                    dns: &dns,
+                    zone: "guizhouxinfu.com",
+                    ttl: 600,
+                },
+                &domains,
+                &cancel,
+            )
             .await
             .expect("issuance should succeed");
 
@@ -1999,7 +2018,15 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let issued = issuer
-            .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+            .issue(
+                IssueChallenge::Dns01 {
+                    dns: &dns,
+                    zone: "guizhouxinfu.com",
+                    ttl: 600,
+                },
+                &domains,
+                &cancel,
+            )
             .await
             .expect("issuance with valid authorizations should succeed");
 
@@ -2029,7 +2056,15 @@ mod tests {
 
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "challenge failure must fail issuance",
         );
@@ -2058,7 +2093,15 @@ mod tests {
 
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "invalid order must fail issuance",
         );
@@ -2077,7 +2120,15 @@ mod tests {
 
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "partial add failure must fail issuance",
         );
@@ -2114,7 +2165,15 @@ mod tests {
 
         let started = Instant::now();
         let result = issuer
-            .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+            .issue(
+                IssueChallenge::Dns01 {
+                    dns: &dns,
+                    zone: "guizhouxinfu.com",
+                    ttl: 600,
+                },
+                &domains,
+                &cancel,
+            )
             .await;
         let elapsed = started.elapsed();
         cancel_task.await.expect("cancel task");
@@ -2155,7 +2214,15 @@ mod tests {
 
         let started = Instant::now();
         let result = issuer
-            .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+            .issue(
+                IssueChallenge::Dns01 {
+                    dns: &dns,
+                    zone: "guizhouxinfu.com",
+                    ttl: 600,
+                },
+                &domains,
+                &cancel,
+            )
             .await;
         let elapsed = started.elapsed();
         cancel_task.await.expect("cancel task");
@@ -2186,7 +2253,15 @@ mod tests {
         let started = Instant::now();
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 300, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 300,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "missing TXT record must time out",
         );
@@ -2253,7 +2328,15 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let issued = issuer
-            .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+            .issue(
+                IssueChallenge::Dns01 {
+                    dns: &dns,
+                    zone: "guizhouxinfu.com",
+                    ttl: 600,
+                },
+                &domains,
+                &cancel,
+            )
             .await
             .expect("contact update failure must not block issuance");
 
@@ -2286,7 +2369,15 @@ mod tests {
 
             let started = Instant::now();
             let result = issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await;
             let elapsed = started.elapsed();
             cancel_task.await.expect("cancel task");
@@ -2323,7 +2414,15 @@ mod tests {
         let started = Instant::now();
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "never-ready order must time out",
         );
@@ -2361,7 +2460,15 @@ mod tests {
         let started = Instant::now();
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "stalled finalize must time out",
         );
@@ -2401,7 +2508,15 @@ mod tests {
         let started = Instant::now();
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "missing second record must time out",
         );
@@ -2438,7 +2553,15 @@ mod tests {
         let started = Instant::now();
         let err = expect_issue_error(
             issuer
-                .issue(&dns, "guizhouxinfu.com", &domains, 600, &cancel)
+                .issue(
+                    IssueChallenge::Dns01 {
+                        dns: &dns,
+                        zone: "guizhouxinfu.com",
+                        ttl: 600,
+                    },
+                    &domains,
+                    &cancel,
+                )
                 .await,
             "empty authoritative servers must fail",
         );

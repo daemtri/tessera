@@ -1538,7 +1538,12 @@ title = "before"
         assert_eq!(loaded.config.settings["title"], "after");
         assert_eq!(loaded.config.settings["nested"]["n"], 1);
         assert_eq!(loaded.config.databases["main"].driver, "sqlite");
-        assert_eq!(loaded.config.certificates["web"].zone, "example.com");
+        match &loaded.config.certificates["web"].challenge {
+            tessera_config::CertificateChallenge::Dns01 { zone, .. } => {
+                assert_eq!(zone, "example.com")
+            }
+            other => panic!("expected dns-01 challenge, got {other:?}"),
+        }
         assert!(config_toml.contains("[databases.main]"));
         assert!(config_toml.contains("[certificates.web]"));
         assert_eq!(

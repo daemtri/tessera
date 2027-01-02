@@ -441,31 +441,31 @@ pub(crate) struct DnspodProvider {
 
 impl DnspodProvider {
     pub fn from_target(target: &SslTarget) -> Result<Self, SslError> {
-        if !target.dns.provider.trim().eq_ignore_ascii_case("dnspod") {
+        let tessera_config::CertificateChallenge::Dns01 { dns, .. } = &target.challenge else {
+            return Err(SslError::Dns(
+                "http-01 targets do not use a DNS provider".to_string(),
+            ));
+        };
+        if !dns.provider.trim().eq_ignore_ascii_case("dnspod") {
             return Err(SslError::Dns(format!(
                 "unsupported DNS provider for dnspod: {}",
-                target.dns.provider.trim()
+                dns.provider.trim()
             )));
         }
-        let secret_id = target.dns.secret_id.trim();
-        let secret_key = target.dns.secret_key.trim();
+        let secret_id = dns.secret_id.trim();
+        let secret_key = dns.secret_key.trim();
         if secret_id.is_empty() || secret_key.is_empty() {
             return Err(SslError::Dns(
                 "dnspod DNS provider requires secret_id and secret_key".to_string(),
             ));
         }
-        let endpoint = target
-            .dns
+        let endpoint = dns
             .endpoint
             .as_deref()
             .map(str::trim)
             .filter(|endpoint| !endpoint.is_empty());
         let client = DnspodClient::new(secret_id, secret_key, endpoint)?;
-        let ttl = if target.dns.ttl == 0 {
-            DEFAULT_TTL
-        } else {
-            target.dns.ttl
-        };
+        let ttl = if dns.ttl == 0 { DEFAULT_TTL } else { dns.ttl };
         Ok(Self { client, ttl })
     }
 
@@ -615,15 +615,17 @@ mod tests {
             site_id: "site".to_string(),
             name: "cert".to_string(),
             domains: vec!["example.com".to_string()],
-            zone: "example.com".to_string(),
-            dns: DnsConfig {
-                provider: provider.to_string(),
-                access_key_id: String::new(),
-                access_key_secret: String::new(),
-                secret_id: secret_id.to_string(),
-                secret_key: secret_key.to_string(),
-                endpoint: endpoint.map(str::to_string),
-                ttl,
+            challenge: tessera_config::CertificateChallenge::Dns01 {
+                zone: "example.com".to_string(),
+                dns: DnsConfig {
+                    provider: provider.to_string(),
+                    access_key_id: String::new(),
+                    access_key_secret: String::new(),
+                    secret_id: secret_id.to_string(),
+                    secret_key: secret_key.to_string(),
+                    endpoint: endpoint.map(str::to_string),
+                    ttl,
+                },
             },
             deploy: DeployConfig::Local,
         }
